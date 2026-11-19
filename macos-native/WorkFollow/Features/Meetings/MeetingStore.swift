@@ -132,6 +132,13 @@ final class MeetingStore: ObservableObject, ModuleStoreFlushable {
     @discardableResult
     func delete(_ id: UUID) -> Bool {
         guard let index = meetings.firstIndex(where: { $0.id == id }), canDelete(id) else { return false }
+        // 录音随记录一起删：否则 meeting-audio 下留下孤儿目录（曾积到数 GB）。
+        for url in recordingFiles(for: meetings[index]) { try? FileManager.default.removeItem(at: url) }
+        let folder = storageDirectory.appendingPathComponent("meeting-audio/\(id.uuidString)").standardizedFileURL
+        if folder.path.hasPrefix(storageDirectory.standardizedFileURL.path + "/"),
+           let remaining = try? FileManager.default.contentsOfDirectory(atPath: folder.path), remaining.isEmpty {
+            try? FileManager.default.removeItem(at: folder)
+        }
         meetings.remove(at: index)
         streamDrafts.removeValue(forKey: id)
         if automaticMinutesMeetingID == id { stopAutomaticMinutes() }
@@ -347,12 +354,36 @@ final class MeetingStore: ObservableObject, ModuleStoreFlushable {
                             meeting.audio[index].duration = result.sourceDuration
                         }
                     }
+                    await compressChunk(saved.meetingID, chunkID: saved.chunkID)
                 } catch { self.error = "本地录音保存失败：\(error.localizedDescription)" }
             }
         }
         transport?.stopAccepting()
         if inputStream != nil { streamStopping = true; transport?.stopAccepting(); return }
         if let stoppedID { publishFinalizedMeeting(stoppedID) }
+    }
+
+    /// 保存窗口内把本分段 caf 转码为 m4a 并回写文件名；失败保留 caf，绝不丢录音。
+    /// 调用方处于 savingRecordingIDs 窗口内，删除/重转写/再录音都被挡在外面。
+    func compressChunk(_ meetingID: UUID, chunkID: UUID) async {
+        guard let chunk = meetings.first(where: { $0.id == meetingID })?.audio.first(where: { $0.id == chunkID }),
+              chunk.filename.hasSuffix(".caf") else { return }
+        let source = storageDirectory.appendingPathComponent(chunk.filename).standardizedFileURL
+        guard source.path.hasPrefix(storageDirectory.standardizedFileURL.path + "/") else { return }
+        let target = source.deletingPathExtension().appendingPathExtension("m4a")
+        do {
+            try await _Concurrency.Task.detached(priority: .utility) {
+                try MeetingRecordingCompressor.compress(source: source, target: target)
+            }.value
+            change(meetingID) { meeting in
+                if let index = meeting.audio.firstIndex(where: { $0.id == chunkID }) {
+                    meeting.audio[index].filename = (chunk.filename as NSString).deletingPathExtension + ".m4a"
+                }
+            }
+            try? FileManager.default.removeItem(at: source)
+        } catch {
+            try? FileManager.default.removeItem(at: target)
+        }
     }
 
     private func publishFinalizedMeeting(_ id: UUID) {

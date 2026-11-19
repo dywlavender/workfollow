@@ -127,4 +127,77 @@ final class MeetingRecordingFileTests: XCTestCase {
         XCTAssertEqual(restored.selected?.audio.first?.transcriptionFilename, chunk.transcriptionFilename)
         XCTAssertEqual(restored.selected?.duration, 0.1)
     }
+
+    func testCompressorShrinksCAFToPlayableM4A() async throws {
+        let root = try directory(), buffer = try input()
+        let source = root.appendingPathComponent("original.caf")
+        let writer = try MeetingRecordingWriter(sourceURL: source, transcriptionURL: root.appendingPathComponent("asr.wav"),
+                                                format: buffer.format)
+        let capture = try MeetingRecordingCapture(writer: writer, format: buffer.format, offset: 0,
+                                                  streaming: true, transport: nil)
+        for _ in 0..<11 { XCTAssertNil(try capture.consume(buffer)) }
+        capture.finishCapture(); _ = try await writer.finish()
+        let target = root.appendingPathComponent("original.m4a")
+        try MeetingRecordingCompressor.compress(source: source, target: target)
+        let compressed = try AVAudioFile(forReading: target)
+        XCTAssertEqual(compressed.fileFormat.sampleRate, 48_000)
+        XCTAssertEqual(compressed.fileFormat.channelCount, 2)
+        XCTAssertEqual(Double(compressed.length), 52_800, accuracy: 4_096)
+        let cafBytes = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: source.path)[.size] as? Int)
+        let m4aBytes = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: target.path)[.size] as? Int)
+        XCTAssertLessThan(m4aBytes, cafBytes / 4)
+    }
+
+    private func storedMeeting(root: URL) async throws -> (MeetingStore, MeetingRecord) {
+        struct Snapshot: Encodable { let meetings: [MeetingRecord]; let configuration: MeetingPiConfiguration }
+        let buffer = try input()
+        var meeting = MeetingRecord()
+        let base = "meeting-audio/\(meeting.id.uuidString)/test"
+        let chunk = MeetingAudioChunk(filename: base + ".caf", offset: 0, duration: 0.1,
+                                      transcriptionFilename: base + "-asr.wav", transcriptionModel: "test-model")
+        let writer = try MeetingRecordingWriter(sourceURL: root.appendingPathComponent(chunk.filename),
+            transcriptionURL: root.appendingPathComponent(chunk.transcriptionFilename!), format: buffer.format)
+        let capture = try MeetingRecordingCapture(writer: writer, format: buffer.format, offset: 0,
+                                                  streaming: true, transport: nil)
+        _ = try capture.consume(buffer); capture.finishCapture(); _ = try await writer.finish()
+        meeting.audio = [chunk]
+        try JSONEncoder().encode(Snapshot(meetings: [meeting], configuration: MeetingPiConfiguration()))
+            .write(to: root.appendingPathComponent("meetings.json"))
+        return (MeetingStore(directory: root, automaticallyUpdate: false), meeting)
+    }
+
+    func testDeleteRemovesRecordingFilesAndFolder() async throws {
+        let root = try directory()
+        let (store, meeting) = try await storedMeeting(root: root)
+        XCTAssertEqual(store.recordingFiles(for: try XCTUnwrap(store.selected)).count, 2)
+        XCTAssertTrue(store.delete(meeting.id))
+        XCTAssertTrue(store.meetings.isEmpty)
+        let folder = root.appendingPathComponent("meeting-audio/\(meeting.id.uuidString)")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path))
+    }
+
+    func testCompressChunkSwapsFilenameAndRemovesCAF() async throws {
+        let root = try directory()
+        let (store, meeting) = try await storedMeeting(root: root)
+        let chunk = try XCTUnwrap(store.selected?.audio.first)
+        await store.compressChunk(meeting.id, chunkID: chunk.id)
+        let updated = try XCTUnwrap(store.selected?.audio.first)
+        XCTAssertTrue(updated.filename.hasSuffix(".m4a"))
+        XCTAssertEqual(updated.duration, chunk.duration)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent(chunk.filename).path))
+        XCTAssertEqual(store.recordingFiles(for: try XCTUnwrap(store.selected)).count, 2)
+        XCTAssertNoThrow(try AVAudioFile(forReading: root.appendingPathComponent(updated.filename)))
+    }
+
+    func testCompressChunkKeepsCAFWhenSourceUnreadable() async throws {
+        let root = try directory()
+        let (store, meeting) = try await storedMeeting(root: root)
+        let chunk = try XCTUnwrap(store.selected?.audio.first)
+        let source = root.appendingPathComponent(chunk.filename)
+        try Data("not audio".utf8).write(to: source)
+        await store.compressChunk(meeting.id, chunkID: chunk.id)
+        XCTAssertEqual(store.selected?.audio.first?.filename, chunk.filename)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: source.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: source.deletingPathExtension().appendingPathExtension("m4a").path))
+    }
 }
