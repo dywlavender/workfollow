@@ -156,8 +156,8 @@ final class NotesNativeEditorIntegrationTests: XCTestCase {
 
         try InspectorPanelTestSupport.click(try XCTUnwrap(menuTriggers["笔记操作"]), in: host, window: window)
         let menu = try InspectorPanelTestSupport.panel(title: "笔记操作", below: window)
-        // Rows: 收藏 / 复制笔记正文 / 保存为笔记模板 / 转换为任务 / 移到垃圾桶.
-        XCTAssertEqual(menuRows.count, 5)
+        // Rows: 收藏 / 复制笔记正文 / 保存为笔记模板 / 导出为 / 转换为任务 / 移到垃圾桶.
+        XCTAssertEqual(menuRows.count, 6)
         let convert = try XCTUnwrap(menuRows.dropLast().last)
         try InspectorPanelTestSupport.click(convert.rect,
                                             in: try XCTUnwrap(menu.contentView), window: menu)
@@ -206,8 +206,8 @@ final class NotesNativeEditorIntegrationTests: XCTestCase {
         try rightClickFirstNoteRow(in: window)
         let menu = try InspectorPanelTestSupport.panel(title: "操作菜单", below: window)
         XCTAssertEqual(notes.selectedID, first, "右键先选中目标行")
-        // 打开笔记 / 收藏 / 移动到 / 更换图标 / 复制笔记正文 / 转换为任务 / 移到垃圾桶
-        XCTAssertEqual(menuRows.count, 7)
+        // 打开笔记 / 收藏 / 移动到 / 更换图标 / 复制笔记正文 / 导出为 / 转换为任务 / 移到垃圾桶
+        XCTAssertEqual(menuRows.count, 8)
         try InspectorPanelTestSupport.click(menuRows[1].rect,
                                             in: try XCTUnwrap(menu.contentView), window: menu)
         XCTAssertEqual(notes.notes.first { $0.id == first }?.favorite, true)

@@ -619,6 +619,13 @@ struct NotesFolderTreeListView: View {
         NoteDirectoryIconMenu(icon: note.icon) { notes.setNoteIcon($0, for: note.id) }
         Divider()
         Button("复制笔记正文") { copyPlainText(note) }
+        BusinessMenu("导出为") {
+            ForEach(NoteExportFormat.allCases, id: \.self) { format in
+                Button(format.menuTitle) {
+                    NoteExportService.export(note, as: format, feedback: environment.feedback)
+                }
+            }
+        }
         if note.hasPreservedRichContent {
             Button("创建纯文本副本") { _ = notes.createPlainTextCopy(note.id) }
         }

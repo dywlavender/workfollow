@@ -446,12 +446,26 @@ struct NotesWorkspaceView: View {
             BusinessMenu("移动到") { noteFolderMenu(note) }
             Divider()
             Button("复制笔记正文") { copyPlainText(note) }
+            BusinessMenu("导出为") { noteExportMenu(note) }
             if note.hasPreservedRichContent {
                 Button("创建纯文本副本") { _ = notes.createPlainTextCopy(note.id) }
             }
             Button("转换为任务") { _ = notes.convertToTask(note.id) }
             Divider()
             Button("移到垃圾桶", role: .destructive) { notes.delete(note.id) }
+        }
+    }
+
+    @ViewBuilder private func noteExportMenu(_ note: Note) -> some View {
+        ForEach(NoteExportFormat.allCases, id: \.self) { format in
+            Button(format.menuTitle) { exportNote(note, as: format) }
+        }
+    }
+
+    private func exportNote(_ note: Note, as format: NoteExportFormat) {
+        editorHandle.prepareForDocumentChange()
+        NoteExportService.export(note, as: format, feedback: environment.feedback) {
+            notes.notes.first { $0.id == note.id }
         }
     }
 
@@ -489,6 +503,7 @@ struct NotesWorkspaceView: View {
             }
             Button("复制笔记正文") { copyPlainText(note) }
             Button("保存为笔记模板") { saveAsNoteTemplate(note) }
+            BusinessMenu("导出为") { noteExportMenu(note) }
             if note.hasPreservedRichContent {
                 Button("创建纯文本副本") { _ = notes.createPlainTextCopy(note.id) }
             }
