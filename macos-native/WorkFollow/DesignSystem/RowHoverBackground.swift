@@ -117,6 +117,7 @@ final class RowHoverView: NSView {
         CATransaction.setDisableActions(true)
         insetMask.frame = bounds.insetBy(dx: horizontalInset, dy: 0)
         CATransaction.commit()
+        reconcileHoverWithPointer()
     }
 
     override func updateTrackingAreas() {
@@ -127,6 +128,21 @@ final class RowHoverView: NSView {
             options: [.mouseEnteredAndExited, activity, .inVisibleRect], owner: self, userInfo: nil)
         addTrackingArea(area)
         pointerArea = area
+        reconcileHoverWithPointer()
+    }
+
+    /// 滚动会把行从静止的指针底下移走，但 AppKit 不补发 mouseExited——悬停色
+    /// 会留在每一行路过的行上（侧栏曾因此整列涂满"选中"底色）。布局与追踪区
+    /// 重建时按真实指针位置核对一次：指针不在本行就清掉悬停。
+    private func reconcileHoverWithPointer() {
+        guard hovered, NSApp.isActive, let window else { return }
+        let pointer = convert(window.convertPoint(fromScreen: NSEvent.mouseLocation), from: nil)
+        clearHoverIfPointerOutside(pointer)
+    }
+
+    func clearHoverIfPointerOutside(_ pointer: NSPoint) {
+        guard hovered, !bounds.contains(pointer) else { return }
+        setHovered(false)
     }
 
     override func mouseEntered(with event: NSEvent) { setHovered(true) }
