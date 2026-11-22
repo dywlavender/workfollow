@@ -51,6 +51,10 @@ final class DocumentEditorHandle: ObservableObject {
     /// 编辑区当前是否为空（输入法的组合串也算已输入）。占位文案据此在
     /// 组合阶段就让位——模型要等上屏才会提交，只看文档会一直盖在拼音下面。
     @Published private(set) var liveTextIsEmpty = true
+    /// 语雀式大纲：webview 上报的标题列表（load/文档提交/重排时刷新）。
+    @Published private(set) var outline: [MilkdownOutlineEntry] = []
+    /// 当前阅读位置：原生滚动视口推算出的活动标题下标，随滚动更新。
+    @Published private(set) var outlineActiveIndex = 0
     private var viewUpdateDepth = 0
     private var styleRefreshScheduled = false
     private var liveTextSyncScheduled = false
@@ -74,12 +78,26 @@ final class DocumentEditorHandle: ObservableObject {
         setUndoState(canUndo: value.canUndo, canRedo: value.canRedo)
         syncLiveTextIsEmpty(value.empty)
         if let active = value.formatPainterActive, active != formatPainterActive { formatPainterActive = active }
+        // 选区驱动的大纲高亮：光标/选区落在哪个块，就点亮它所属的节。
+        // 与滚动几何驱动并存，谁最后发生谁生效。
+        if let index = value.outlineIndex { outlineActiveDidChange(index) }
     }
 
     // AppKit emits selection callbacks while SwiftUI installs/rebinds storage.
     // Publish the final toolbar style after that update, not its transient styles.
     func beginViewUpdate() { viewUpdateDepth += 1 }
     func endViewUpdate() { viewUpdateDepth -= 1 }
+
+    /// 大纲列表整体刷新（web 端 load/提交/重排）。只在内容变化时发布，
+    /// 避免滚动条每 tick 触发无意义的 SwiftUI 重渲染。
+    func outlineDidChange(_ entries: [MilkdownOutlineEntry]) {
+        if entries != outline { outline = entries }
+    }
+
+    /// 活动标题变化才发布；滚动事件高频，去重后大纲栏才不会抖。
+    func outlineActiveDidChange(_ index: Int) {
+        if index != outlineActiveIndex { outlineActiveIndex = index }
+    }
 
     /// 同步"编辑区里有没有字"。文本回调可能发生在 SwiftUI 更新途中，
     /// 一律排到本轮结束再发布，避免"Publishing changes from within view updates"。

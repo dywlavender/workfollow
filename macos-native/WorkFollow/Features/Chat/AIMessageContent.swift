@@ -1,23 +1,26 @@
 import AppKit
+import Markdown
 import SwiftUI
 
-/// AI 回复正文。
-///
-/// 为什么不是「每块一个 `Text`」：`.textSelection(.enabled)` 在 AppKit 上
-/// **一份文本视图一份选区**，逐块渲染会把一条回复切成 N 个互不相通的选区，
-/// 鼠标从第一段往下拖到段落末尾就断。这里改成整条消息一个只读 `NSTextView`，
-/// 选区跨段落/标题/列表/代码块连续。
-///
-/// 排版对齐主流 agent（ChatGPT / Claude）的消息口径：行距 ≈1.6、段落间距 8pt、
-/// 标题前留白大于后留白、代码块有底色面板、列表悬挂缩进。段落 14pt、
-/// 标题 20/17/15pt 半粗、代码 12pt 等宽；「一个块一段富文本」，`NSTextStorage` 统一持有。
 struct AIMessageContent: View {
     let text: String
 
     var body: some View {
-        AISelectableMessageText(text: text)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .accessibilityIdentifier("ai.message.body")
+        // 按段渲染：富文本段（标题/列表/表格/段落）走 NSAttributedString，
+        // 围栏代码块走独立的圆角面板——NSTextView 逐行底色做不出"一整个
+        // 代码块"（行间隙与行宽参差都是留白），独立面板才是正解。
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(Array(AIMessageRichText.segments(text).enumerated()), id: \.offset) { _, segment in
+                switch segment {
+                case .rich(let attributed):
+                    AISelectableMessageText(attributed: attributed)
+                case .code(let code, let language):
+                    AICodeBlockView(code: code, language: language)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityIdentifier("ai.message.body")
     }
 }
 
@@ -26,7 +29,7 @@ struct AIMessageContent: View {
 /// 高度交给 `sizeThatFits`：外层 `ScrollView` 负责滚动，这条消息本身不能
 /// 再套一层滚动视图，否则鼠标拖选到视图边缘就会被内部滚动劫持。
 private struct AISelectableMessageText: NSViewRepresentable {
-    let text: String
+    let attributed: NSAttributedString
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -62,13 +65,12 @@ private struct AISelectableMessageText: NSViewRepresentable {
     func updateNSView(_ view: NativeReadonlyTextView, context: Context) {
         let appearanceName = view.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua])
         let width = view.bounds.width
-        guard context.coordinator.renderedText != text
+        guard context.coordinator.renderedText != attributed.string
                 || context.coordinator.renderedAppearance != appearanceName else { return }
-        context.coordinator.renderedText = text
+        context.coordinator.renderedText = attributed.string
         context.coordinator.renderedAppearance = appearanceName
 
-        let rendered = AIMessageRichText.render(text)
-        view.textStorage?.setAttributedString(rendered)
+        view.textStorage?.setAttributedString(attributed)
         // 换文档后旧选区失效，必须清掉，否则可能提示「选区越界」。
         view.setSelectedRange(NSRange(location: 0, length: 0))
         context.coordinator.renderedWidth = 0
@@ -101,18 +103,72 @@ private final class NativeReadonlyTextView: NSTextView {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
+/// 围栏代码块的独立面板：圆角底色 + 语言标签 + 复制按钮 + 等宽正文。
+/// NSTextView 的逐行 run 背色做不出"一整个代码块"（行间隙留白、宽度参差），
+/// 独立视图才是唯一能做出块形态的方案。
+private struct AICodeBlockView: View {
+    let code: String
+    let language: String?
+    @State private var copied = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                SwiftUI.Text(language ?? "代码")
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .foregroundStyle(WFColors.secondaryText)
+                Spacer(minLength: 0)
+                Button {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(code, forType: .string)
+                    copied = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { copied = false }
+                } label: {
+                    SwiftUI.Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                        .font(.system(size: 11))
+                        .foregroundStyle(WFColors.secondaryText)
+                }
+                .buttonStyle(.plain)
+                .hoverTip("复制代码")
+                .accessibilityLabel(copied ? "已复制" : "复制代码")
+            }
+            .padding(.horizontal, 10)
+            .padding(.top, 6)
+            .padding(.bottom, 2)
+
+            SwiftUI.Text(code)
+                .font(.system(size: 12, design: .monospaced))
+                .foregroundStyle(Color(nsColor: WFColors.nsDocumentText))
+                .textSelection(.enabled)
+                .lineSpacing(2)
+                .padding(.horizontal, 10)
+                .padding(.bottom, 8)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(nsColor: WFColors.nsCodeFill), in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(WFColors.border, lineWidth: 1))
+    }
+}
+
 // MARK: - Markdown → 富文本
 
 /// 把 AI 回复的 Markdown 渲染成一段 `NSAttributedString`。
 ///
-/// 分块口径与改造前的 `AIMessageContent.blocks` 一致：
-/// 围栏代码块、`#` 标题、表格、列表、空行分段。
+/// 解析交给 Apple 官方 swift-markdown（CommonMark + GFM 扩展：表格、
+/// 删除线、任务列表）。此前是手写的行级切分，任务列表、引用块、嵌套列表
+/// 这些 AI 常输出的结构都覆盖不到；换库后行内/块级口径与主流 Markdown
+/// 对齐（含未闭合围栏的流式半截代码块）。渲染口径与库无关：围栏代码块
+/// 仍拆成独立面板（AICodeBlockView），其余块拼成一条富文本。
+///
+/// 注意本文件同时 import SwiftUI 与 Markdown：两个模块都导出 `Text`/`Image`/`Table`，
+/// 视图代码与节点映射里的 SwiftUI 类型一律带命名空间限定。
 enum AIMessageRichText {
     private enum Block {
         case paragraph(String)
         case heading(String, Int)
-        case code(String)
+        case code(String, language: String?)
         case list([Item])
+        case quote(String)
         case table([[String]])
         case divider
 
@@ -120,7 +176,15 @@ enum AIMessageRichText {
             let level: Int
             let marker: String
             var content: String
+            /// 任务列表项（GFM `- [ ]`）：nil = 普通项；true = 已勾选。
+            var taskDone: Bool? = nil
         }
+    }
+
+    /// 消息分段：正文富文本与代码面板分别渲染。
+    enum MessageSegment {
+        case rich(NSAttributedString)
+        case code(code: String, language: String?)
     }
 
     private static var bodyFont: NSFont { .systemFont(ofSize: 14) }
@@ -131,12 +195,44 @@ enum AIMessageRichText {
         .systemFont(ofSize: level == 1 ? 20 : level == 2 ? 17 : 15, weight: .semibold)
     }
 
+    /// 先分段再渲染：代码块成为独立面板，其余块拼成一条富文本。
+    static func segments(_ text: String) -> [MessageSegment] {
+        var runs: [MessageSegment] = []
+        var rich: [Block] = []
+        func flushRich() {
+            guard !rich.isEmpty else { return }
+            runs.append(.rich(render(rich, startsMessage: runs.isEmpty)))
+            rich = []
+        }
+        for block in parse(text) {
+            if case let .code(code, language) = block {
+                flushRich()
+                runs.append(.code(code: code, language: language))
+            } else {
+                rich.append(block)
+            }
+        }
+        flushRich()
+        return runs
+    }
+
     static func render(_ text: String) -> NSAttributedString {
         let result = NSMutableAttributedString()
-        let blocks = parse(text)
+        var first = true
+        for block in parse(text) {
+            if case .code = block { continue }   // 代码块由 AICodeBlockView 面板渲染
+            if !first { result.append(NSAttributedString(string: "\n")) }
+            result.append(render(block, startsMessage: first))
+            first = false
+        }
+        return result
+    }
+
+    private static func render(_ blocks: [Block], startsMessage: Bool) -> NSAttributedString {
+        let result = NSMutableAttributedString()
         for (index, block) in blocks.enumerated() {
             if index > 0 { result.append(NSAttributedString(string: "\n")) }
-            result.append(render(block, startsMessage: index == 0))
+            result.append(render(block, startsMessage: startsMessage && index == 0))
         }
         return result
     }
@@ -149,7 +245,8 @@ enum AIMessageRichText {
             let before: CGFloat = level == 1 ? 14 : level == 2 ? 12 : 10
             return spaced(inline(value, font: headingFont(level: level)), lineSpacing: 2,
                           before: startsMessage ? 0 : before, inner: 0, after: 8)
-        case let .code(value):
+        case let .code(value, _):
+            // 分段渲染路径里代码块走独立面板；这条兜底只服务直接 render(text:)。
             let content = NSMutableAttributedString()
             let lines = value.components(separatedBy: "\n")
             for (index, line) in lines.enumerated() {
@@ -164,6 +261,25 @@ enum AIMessageRichText {
                           inner: 0, after: 10, headIndent: 6)
         case let .list(items):
             return listContent(items, startsMessage: startsMessage)
+        case let .quote(value):
+            // 引用块：行首一道竖线字形 + 次级正文字色。NSTextView 画不出真
+            // 左边框，用竖线字符充当；正文缩进由 tab 位与悬挂缩进共同承担。
+            let style = NSMutableParagraphStyle()
+            style.lineSpacing = 6
+            style.paragraphSpacingBefore = startsMessage ? 0 : 2
+            style.paragraphSpacing = 8
+            style.firstLineHeadIndent = 0
+            style.headIndent = 12
+            style.tabStops = [NSTextTab(textAlignment: .left, location: 12)]
+            let result = NSMutableAttributedString()
+            result.append(NSAttributedString(string: "▍\t", attributes: [
+                .font: bodyFont,
+                .foregroundColor: WFColors.nsAccent
+            ]))
+            result.append(inline(value, font: bodyFont, color: .secondaryLabelColor))
+            result.addAttribute(.paragraphStyle, value: style,
+                                range: NSRange(location: 0, length: result.length))
+            return result
         case let .table(rows):
             // 表格在单个文本视图里没有真列宽，用制表符分隔保证可读且可整段选中；
             // 首行当表头：半粗 + 底色，扫一眼分得开。
@@ -209,9 +325,16 @@ enum AIMessageRichText {
             style.paragraphSpacingBefore = index == 0 && startsMessage ? 0 : 2
             style.paragraphSpacing = index == items.count - 1 ? 8 : 2
             let start = result.length
+            // 任务勾选框着色：已完成强调色、未完成次级灰，普通 marker 用正文色。
+            let markerColor: NSColor
+            switch item.taskDone {
+            case .some(true): markerColor = WFColors.nsAccent
+            case .some(false): markerColor = .secondaryLabelColor
+            case .none: markerColor = WFColors.nsDocumentText
+            }
             result.append(NSAttributedString(string: item.marker + "\t", attributes: [
                 .font: bodyFont,
-                .foregroundColor: WFColors.nsDocumentText
+                .foregroundColor: markerColor
             ]))
             result.append(inline(item.content, font: bodyFont))
             // 段落样式必须铺满整段（含续行），只挂在 marker 上排版不可靠。
@@ -259,12 +382,13 @@ enum AIMessageRichText {
     ///
     /// `AttributedString(markdown:)` 只产出 `inlinePresentationIntent` 标记，
     /// AppKit 不会据此自动换字体，所以这里把掩码解释成真实属性。
-    private static func inline(_ source: String, font: NSFont) -> NSAttributedString {
+    private static func inline(_ source: String, font: NSFont,
+                               color: NSColor = WFColors.nsDocumentText) -> NSAttributedString {
         guard let parsed = try? AttributedString(
             markdown: source,
             options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
         ) else {
-            return plain(source, font: font)
+            return plain(source, font: font, color: color)
         }
         let result = NSMutableAttributedString()
         for run in parsed.runs {
@@ -272,7 +396,7 @@ enum AIMessageRichText {
             guard !piece.isEmpty else { continue }
             var attributes: [NSAttributedString.Key: Any] = [
                 .font: font,
-                .foregroundColor: WFColors.nsDocumentText
+                .foregroundColor: color
             ]
             var resolved = font
             if let intent = run.inlinePresentationIntent {
@@ -290,14 +414,15 @@ enum AIMessageRichText {
             }
             result.append(NSAttributedString(string: piece, attributes: attributes))
         }
-        if result.length == 0 { return plain(source, font: font) }
+        if result.length == 0 { return plain(source, font: font, color: color) }
         return result
     }
 
-    private static func plain(_ source: String, font: NSFont) -> NSAttributedString {
+    private static func plain(_ source: String, font: NSFont,
+                              color: NSColor = WFColors.nsDocumentText) -> NSAttributedString {
         NSAttributedString(string: source, attributes: [
             .font: font,
-            .foregroundColor: WFColors.nsDocumentText
+            .foregroundColor: color
         ])
     }
 
@@ -311,90 +436,113 @@ enum AIMessageRichText {
 
     // MARK: 分块
 
+    /// 顶层块解析：swift-markdown 负责 CommonMark + GFM（表格/删除线/任务
+    /// 列表）解析，本函数只做 AST → Block 的降维映射。行内内容用 `format()`
+    /// 还原成 Markdown 源文（正确转义），再由 `inline(_:)` 统一渲染字体/链接。
+    /// 关掉 smart 引号/破折号转换，保证复制出的正文与源文逐字一致。
     private static func parse(_ text: String) -> [Block] {
-        let lines = text.components(separatedBy: "\n")
-        var result: [Block] = [], paragraph: [String] = [], index = 0
-        func flush() {
-            if !paragraph.isEmpty {
-                result.append(.paragraph(paragraph.joined(separator: "\n")))
-                paragraph = []
-            }
+        let document = Document(parsing: text, options: [.disableSmartOpts])
+        var result: [Block] = []
+        for node in document.children {
+            append(node, to: &result)
         }
-        func cells(_ line: String) -> [String] {
-            line.trimmingCharacters(in: .whitespaces)
-                .trimmingCharacters(in: CharacterSet(charactersIn: "|"))
-                .components(separatedBy: "|").map { $0.trimmingCharacters(in: .whitespaces) }
-        }
-        while index < lines.count {
-            let line = lines[index], trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.hasPrefix("```") {
-                flush(); index += 1
-                var code: [String] = []
-                while index < lines.count
-                        && !lines[index].trimmingCharacters(in: .whitespaces).hasPrefix("```") {
-                    code.append(lines[index]); index += 1
-                }
-                result.append(.code(code.joined(separator: "\n")))
-            } else if trimmed.hasPrefix("#"), let space = trimmed.firstIndex(of: " "),
-                      trimmed[..<space].allSatisfy({ $0 == "#" }) {
-                flush()
-                result.append(.heading(String(trimmed[trimmed.index(after: space)...]),
-                                       trimmed.distance(from: trimmed.startIndex, to: space)))
-            } else if line.contains("|"), index + 1 < lines.count,
-                      lines[index + 1].contains("-"),
-                      lines[index + 1].allSatisfy({ "|:- \t".contains($0) }) {
-                flush(); var rows = [cells(line)]; index += 2
-                while index < lines.count && lines[index].contains("|") {
-                    rows.append(cells(lines[index])); index += 1
-                }
-                result.append(.table(rows)); continue
-            } else if trimmed.isEmpty { flush() }
-            else if trimmed == "---" || trimmed == "***" || trimmed == "___" {
-                flush(); result.append(.divider)
-            } else if let (marker, content) = listItemMarker(trimmed) {
-                flush()
-                let level = min(leadingSpaces(line) / 2, 3)
-                var items = [Block.Item(level: level, marker: marker, content: content)]
-                index += 1
-                while index < lines.count {
-                    let next = lines[index]
-                    let nextTrimmed = next.trimmingCharacters(in: .whitespaces)
-                    if let (marker, content) = listItemMarker(nextTrimmed) {
-                        let nextLevel = min(leadingSpaces(next) / 2, 3)
-                        items.append(Block.Item(level: nextLevel, marker: marker, content: content))
-                        index += 1
-                    } else if !nextTrimmed.isEmpty, next.hasPrefix(" "),
-                              !nextTrimmed.hasPrefix("```"), !nextTrimmed.hasPrefix("#") {
-                        // 缩进续行归属上一个列表项；悬挂缩进下续行自动对齐正文。
-                        items[items.count - 1].content += "\n" + nextTrimmed
-                        index += 1
-                    } else { break }
-                }
-                result.append(.list(items))
-                continue
-            } else {
-                paragraph.append(line)
-            }
-            index += 1
-        }
-        flush()
         return result
     }
 
-    /// 识别列表行：`- `/`* ` 无序，`1. `/`1）式数字编号有序（保留原编号）。
-    private static func listItemMarker(_ trimmed: String) -> (marker: String, content: String)? {
-        if trimmed.hasPrefix("- ") { return ("•", String(trimmed.dropFirst(2))) }
-        if trimmed.hasPrefix("* ") { return ("•", String(trimmed.dropFirst(2))) }
-        let chars = Array(trimmed)
-        var digits = 0
-        while digits < chars.count, chars[digits].isNumber { digits += 1 }
-        guard digits > 0, digits + 1 < chars.count,
-              chars[digits] == "." || chars[digits] == ")",
-              chars[digits + 1] == " " else { return nil }
-        return (String(chars[...digits]), String(chars[(digits + 2)...]))
+    private static func append(_ node: Markup, to result: inout [Block]) {
+        switch node {
+        case let paragraph as Paragraph:
+            result.append(.paragraph(blockText(paragraph)))
+        case let heading as Heading:
+            result.append(.heading(inlineSource(heading.children), heading.level))
+        case let codeBlock as CodeBlock:
+            // 围栏/缩进代码块；围栏行上的语言标注在 language。围栏代码的
+            // 内容以换行结尾，渲染前削掉，与旧口径一致。
+            let language = codeBlock.language.flatMap { $0.isEmpty ? nil : $0 }
+            result.append(.code(codeBlock.code.trimmingCharacters(in: .newlines),
+                                language: language))
+        case let bullet as UnorderedList:
+            result.append(.list(listItems(of: bullet, baseLevel: 0, ordered: false)))
+        case let ordered as OrderedList:
+            result.append(.list(listItems(of: ordered, baseLevel: 0, ordered: true)))
+        case let quote as BlockQuote:
+            let content = quote.children.map { blockText($0) }.joined(separator: "\n")
+            if !content.isEmpty { result.append(.quote(content)) }
+        case let table as Markdown.Table:
+            result.append(.table(tableRows(table)))
+        case is ThematicBreak:
+            result.append(.divider)
+        case let html as HTMLBlock:
+            // AI 回复里偶见的裸 HTML（<br> 等）按原样当正文渲染，与旧口径一致。
+            result.append(.paragraph(blockText(html)))
+        default:
+            break
+        }
     }
 
-    private static func leadingSpaces(_ line: String) -> Int {
-        line.prefix(while: { $0 == " " }).count
+    /// 行内节点还原成 Markdown 源文；`format()` 会正确转义特殊字符，
+    /// `inline(_:)` 再解释一遍字体/链接，不丢任何一层语义。
+    private static func inlineSource(_ nodes: any Sequence<Markup>) -> String {
+        nodes.map { cleanText($0) }.joined()
+    }
+
+    /// 块级/行内内容还原成 Markdown 源文。
+    ///
+    /// 直接对树内节点调 `format()` 会带上祖先上下文：引用里的段落返回
+    /// `> 引用内容`，列表项里的段落带前导空格，文档里靠后的块还会被补上
+    /// `\n\n` 分隔符——formatter 自己的表格单元格实现也是先把节点
+    /// `detachedFromParent` 摘出来再打印。摘出后一律干净；trim 只兜底
+    /// 清掉块级首尾空白（不承载语义）。
+    private static func cleanText(_ node: Markup) -> String {
+        node.detachedFromParent.format().trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 块级内容还原成 Markdown 源文（见 cleanText 的上下文说明）。
+    private static func blockText(_ node: Markup) -> String {
+        cleanText(node)
+    }
+
+    /// 拍平嵌套列表：level 决定缩进档位（每档 14pt，封顶 3 层）。
+    /// 任务列表（GFM `- [ ]`）把勾选状态落回 item；有序列表按出现顺序编号。
+    private static func listItems(of list: Markup, baseLevel: Int, ordered: Bool) -> [Block.Item] {
+        var items: [Block.Item] = []
+        for (index, child) in list.children.enumerated() {
+            guard let item = child as? ListItem else { continue }
+            let content = item.children
+                .filter { !($0 is UnorderedList) && !($0 is OrderedList) }
+                .map { blockText($0) }
+                .joined(separator: "\n")
+            let marker: String
+            switch item.checkbox {
+            case .checked: marker = "☑"
+            case .unchecked: marker = "☐"
+            default: marker = ordered ? "\(index + 1)." : "•"
+            }
+            items.append(Block.Item(level: min(baseLevel, 3), marker: marker,
+                                    content: content,
+                                    taskDone: item.checkbox.map { $0 == .checked }))
+            for nested in item.children where nested is UnorderedList || nested is OrderedList {
+                items.append(contentsOf: listItems(of: nested, baseLevel: baseLevel + 1,
+                                                   ordered: nested is OrderedList))
+            }
+        }
+        return items
+    }
+
+    /// GFM 表格 → 行数组（表头 + 数据行）；列对齐交给渲染层统一处理。
+    /// 0.9 版把表格类型收进 `Table` 命名空间：head 是单行，body 里才是 Row。
+    private static func tableRows(_ table: Markdown.Table) -> [[String]] {
+        func cellText(_ cell: Markdown.Table.Cell) -> String {
+            cell.children.map { cleanText($0) }.joined()
+        }
+        var rows: [[String]] = []
+        let headCells = table.head.children.compactMap { $0 as? Markdown.Table.Cell }
+            .map(cellText)
+        rows.append(headCells)
+        for child in table.body.children {
+            guard let row = child as? Markdown.Table.Row else { continue }
+            rows.append(row.children.compactMap { $0 as? Markdown.Table.Cell }.map(cellText))
+        }
+        return rows
     }
 }

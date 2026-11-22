@@ -34,6 +34,8 @@ struct NotesWorkspaceView: View {
     @State private var detailOnly = false
     @State private var purgeID: UUID?
     @AppStorage("notes.ai.paneWidth") private var aiPaneWidth = Double(NoteAIPaneMetrics.defaultWidth)
+    /// 语雀式大纲栏显隐；只在宽布局（多栏）下真正渲染。
+    @AppStorage("notes.outline.visible") private var outlineVisible = true
     @State private var aiDragOrigin: CGFloat?
     @StateObject private var aiExpansion = AIPaneWindowExpansion()
     @State private var aiDraftEdit: NoteAIDraftEditTarget?
@@ -189,6 +191,13 @@ struct NotesWorkspaceView: View {
             }
             if layout.wide || (detailOnly && note != nil) {
                 inspector(compact: !layout.wide)
+                if layout.wide, outlineVisible, !trash, let note, !floatingNotes.isOpen(note.id) {
+                    Rectangle().fill(WFColors.border).frame(width: WFMetrics.divider)
+                    NoteOutlineRail(entries: editorHandle.outline,
+                                    activeIndex: editorHandle.outlineActiveIndex) { entry, index in
+                        editorHandle.webView?.scrollToOutlineTop(entry.top, index: index)
+                    }
+                }
                 if layout.aiVisible, let note {
                     aiDivider(width: layout.aiWidth)
                     aiPane(note: note, width: layout.aiWidth)
@@ -282,6 +291,7 @@ struct NotesWorkspaceView: View {
                         Button { notes.restore(note.id); detailOnly = false } label: { Image(systemName: "arrow.uturn.backward") }.hoverTip("恢复笔记")
                         Button(role: .destructive) { purgeID = note.id } label: { Image(systemName: "trash.slash") }.hoverTip("永久删除笔记")
                     } else {
+                        if !compact { noteOutlineButton }
                         noteAIButton
                         FloatingEditorButton { openFloatingNote(note) }
                     }
@@ -518,6 +528,28 @@ struct NotesWorkspaceView: View {
                 .accessibilityLabel("更多笔记操作")
         }.fixedSize()
         .hoverTip("更多操作")
+    }
+
+    private var noteOutlineButton: some View {
+        Button {
+            outlineVisible.toggle()
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "list.bullet.indent")
+                Text("大纲")
+            }
+            .font(WFType.supporting)
+            .foregroundStyle(outlineVisible ? WFColors.accent : WFColors.secondaryText)
+            .padding(.horizontal, 8)
+            .frame(height: 28)
+            .background(outlineVisible ? WFColors.selection : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 8))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(outlineVisible ? "关闭大纲" : "打开大纲")
+        .hoverTip(outlineVisible ? "关闭大纲" : "大纲")
+        .accessibilityIdentifier("note.outline")
     }
 
     private var noteAIButton: some View {

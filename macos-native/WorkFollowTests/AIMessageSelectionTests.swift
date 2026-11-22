@@ -3,7 +3,8 @@ import SwiftUI
 import XCTest
 @testable import WorkFollow
 
-/// AI 回复正文必须是**一个**可选文本视图：跨段落/标题/代码块的鼠标拖选要连续。
+/// AI 回复正文的可选性：标题/段落/列表等富文本块共享**一个**可选文本视图，
+/// 跨块鼠标拖选连续；围栏代码块由独立面板渲染（不进正文视图）。
 ///
 /// 回归背景：原来逐块 `Text` 渲染，`.textSelection(.enabled)` 每块各有一份选区，
 /// 鼠标从第一段往下拖到段落末尾就断——用户反馈「跨行内容不能多选中」。
@@ -55,8 +56,9 @@ final class AIMessageSelectionTests: XCTestCase {
         XCTAssertTrue(text.isSelectable, "正文必须可选中")
     }
 
-    /// 选区可以一次覆盖标题 + 段落 + 列表 + 代码块，且复制出来是连续正文。
-    func testSelectionSpansHeadingParagraphAndCodeBlock() throws {
+    /// 正文视图内（标题/段落/列表）跨块拖选必须连续；代码块由独立面板
+    /// 渲染（「一整个代码块」的形态修复），不进正文文本视图。
+    func testSelectionSpansHeadingAndParagraphWithCodeAsPanel() throws {
         let body = """
         ## 标题一
 
@@ -72,24 +74,27 @@ final class AIMessageSelectionTests: XCTestCase {
         defer { window.close() }
         InspectorPanelTestSupport.settle(window)
 
-        let text = try XCTUnwrap(textViews(in: host).first { $0.isSelectable && !$0.isEditable })
+        let views = textViews(in: host).filter { $0.isSelectable && !$0.isEditable }
+        // 代码面板把正文拆成两段：代码前一段、代码后一段。
+        XCTAssertEqual(views.count, 2, "代码面板两侧的正文各占一个可选文本视图")
+        let text = try XCTUnwrap(views.first)
         let full = text.string as NSString
         let heading = full.range(of: "标题一")
-        let tail = full.range(of: "第二段正文。")
+        let paragraph = full.range(of: "第一段正文。")
         XCTAssertNotEqual(heading.location, NSNotFound)
-        XCTAssertNotEqual(tail.location, NSNotFound)
-        XCTAssertLessThan(heading.location, tail.location)
+        XCTAssertNotEqual(paragraph.location, NSNotFound)
+        XCTAssertLessThan(heading.location, paragraph.location)
+        XCTAssertEqual(full.range(of: "let code = 1").location, NSNotFound,
+                       "代码行归代码面板，不进正文视图")
 
-        // 一次选区覆盖从标题到文末：跨越了段落、代码块与空行。
+        // 一次选区覆盖标题到段落：跨块拖选在正文视图内保持连续。
         let span = NSRange(location: heading.location,
-                           length: tail.location + tail.length - heading.location)
+                           length: paragraph.location + paragraph.length - heading.location)
         text.setSelectedRange(span)
         XCTAssertEqual(text.selectedRange(), span)
         let selected = full.substring(with: text.selectedRange())
         XCTAssertTrue(selected.contains("标题一"))
         XCTAssertTrue(selected.contains("第一段正文。"))
-        XCTAssertTrue(selected.contains("let code = 1"), "代码块也要落在同一选区里")
-        XCTAssertTrue(selected.contains("第二段正文。"))
     }
 
     /// 只读正文要随内容长高，而不是被裁成固定高度。
@@ -181,18 +186,19 @@ final class AIConversationSelectionIntegrationTests: XCTestCase {
         let assistant = try XCTUnwrap(selectable.first { ($0.string).contains("第一段正文") },
                                       "AI 回复要落在一个可选文本视图里")
         XCTAssertTrue(assistant.string.contains("一、现状"), "标题与正文同属一个文本视图")
-        XCTAssertTrue(assistant.string.contains("let code = 1"), "代码块同属一个文本视图")
+        XCTAssertFalse(assistant.string.contains("let code = 1"),
+                       "代码块由独立面板渲染，不进正文视图")
 
         let ns = assistant.string as NSString
         let from = ns.range(of: "一、现状")
-        let to = ns.range(of: "let code = 1")
+        let to = ns.range(of: "第一段正文。")
         let span = NSRange(location: from.location, length: to.location + to.length - from.location)
         assistant.setSelectedRange(span)
+        XCTAssertEqual(assistant.selectedRange(), span)
         let selected = ns.substring(with: assistant.selectedRange())
         XCTAssertTrue(selected.contains("第一段正文。"), "拖选能从标题一路覆盖到段落")
-        XCTAssertTrue(selected.contains("let code = 1"), "并继续覆盖到代码块")
 
-        // 不再按块炸开：AI 正文不应产生多个可选文本视图。
+        // 不再按块炸开：AI 正文不应产生多个可选文本视图（代码面板不算正文）。
         let assistantViews = selectable.filter { ($0.string).contains("结论分三块") || ($0.string).contains("第一段正文") }
         XCTAssertEqual(assistantViews.count, 1, "一条 AI 回复只应有一个可选文本视图")
     }

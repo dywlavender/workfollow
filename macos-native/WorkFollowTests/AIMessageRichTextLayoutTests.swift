@@ -40,18 +40,19 @@ final class AIMessageRichTextLayoutTests: XCTestCase {
         XCTAssertEqual(font.pointSize, 15)
     }
 
-    /// 代码块要有底色衬出来，块内行距贴紧（不再每行都垫 6pt 段距）。
-    func testCodeBlockFillAndTightLines() throws {
-        // 前面垫一段正文：代码块在消息首位时顶部不留空（before=0）。
+    /// 代码块不再走富文本渲染：分段层把整块围栏代码抽成独立面板段
+    /// （圆角底色 + 语言标签 + 复制按钮由 AICodeBlockView 承担）。
+    func testCodeBlockBecomesStandaloneSegment() throws {
+        let segments = AIMessageRichText.segments("说明正文。\n\n```swift\nlet a = 1\nlet b = 2\n```")
+        XCTAssertEqual(segments.count, 2, "正文段 + 代码段")
+        guard case let .code(code, language) = segments[1] else {
+            XCTFail("第二段应为代码段"); return
+        }
+        XCTAssertEqual(language, "swift")
+        XCTAssertEqual(code, "let a = 1\nlet b = 2")
+        // 富文本渲染不再包含代码行（代码行已移出，避免逐行色块）
         let rendered = AIMessageRichText.render("说明正文。\n\n```swift\nlet a = 1\nlet b = 2\n```")
-        let first = try paragraphStyle(rendered, of: "let a = 1")
-        XCTAssertEqual(first.paragraphSpacingBefore, 2, accuracy: 0.5)
-        let second = try paragraphStyle(rendered, of: "let b = 2")
-        XCTAssertEqual(second.paragraphSpacingBefore, 0, "代码块内部行不应再垫段距")
-        XCTAssertEqual(second.paragraphSpacing, 10, accuracy: 0.5)
-        let fill = rendered.attribute(.backgroundColor, at: (rendered.string as NSString)
-            .range(of: "let a = 1").location, effectiveRange: nil) as? NSColor
-        XCTAssertNotNil(fill, "代码块应有底色")
+        XCTAssertNil(rendered.string.range(of: "let a = 1"), "代码行已移出富文本渲染")
     }
 
     /// 列表要悬挂缩进：marker 在外、正文对齐到 tab 位，续行归并进上一项。
@@ -80,5 +81,61 @@ final class AIMessageRichTextLayoutTests: XCTestCase {
     func testEmptyAndBlankAreSafe() {
         XCTAssertEqual(AIMessageRichText.render("").length, 0)
         XCTAssertEqual(AIMessageRichText.render("   \n\n  ").length, 0)
+    }
+
+    /// 任务列表（GFM `- [ ]`）：勾选框落成真实字形，语法符号不残留。
+    func testTaskListRendersCheckboxes() throws {
+        let rendered = AIMessageRichText.render("- [ ] 待办甲\n- [x] 待办乙")
+        XCTAssertTrue(rendered.string.contains("☐\t待办甲"), "未勾项应是 ☐")
+        XCTAssertTrue(rendered.string.contains("☑\t待办乙"), "已勾项应是 ☑")
+        XCTAssertFalse(rendered.string.contains("[ ]"), "任务语法不应留在正文里")
+        XCTAssertFalse(rendered.string.contains("[x]"), "任务语法不应留在正文里")
+    }
+
+    /// 引用块：行首竖线 + 内容缩进，`>` 语法符号不残留。
+    func testBlockquoteRendersBarAndIndent() throws {
+        let rendered = AIMessageRichText.render("> 引用内容")
+        XCTAssertTrue(rendered.string.contains("▍\t引用内容"), "引用块应有行首竖线")
+        XCTAssertFalse(rendered.string.contains("> 引用"), "引用语法不应留在正文里")
+    }
+
+    /// 流式输出中的未闭合围栏要立即落成代码面板（不能等闭合才显示）。
+    func testUnclosedFenceBecomesCodePanel() throws {
+        let segments = AIMessageRichText.segments("先说结论：\n\n```swift\nlet a = 1")
+        XCTAssertEqual(segments.count, 2)
+        guard case let .code(code, language) = segments[1] else {
+            XCTFail("半截围栏也应成为代码段"); return
+        }
+        XCTAssertEqual(language, "swift")
+        XCTAssertEqual(code, "let a = 1")
+    }
+
+    /// 嵌套列表按层缩进：内层 marker 缩进一档。
+    func testNestedListIndent() throws {
+        let rendered = AIMessageRichText.render("- 甲\n  - 乙")
+        XCTAssertTrue(rendered.string.contains("•\t甲"))
+        XCTAssertTrue(rendered.string.contains("•\t乙"))
+        let nested = try paragraphStyle(rendered, of: "乙")
+        XCTAssertEqual(nested.firstLineHeadIndent, 14)
+        XCTAssertEqual(nested.headIndent, 28)
+    }
+
+    /// 显式 markdown 链接要落成真链接属性（NSTextView 据此可点开）。
+    func testMarkdownLinkBecomesLink() throws {
+        let rendered = AIMessageRichText.render("参考 [文档](https://example.com/doc) 一眼")
+        let range = (rendered.string as NSString).range(of: "文档")
+        XCTAssertNotEqual(range.location, NSNotFound)
+        XCTAssertNotNil(rendered.attribute(.link, at: range.location, effectiveRange: nil),
+                        "链接文字应带 .link 属性")
+    }
+
+    /// 删除线（GFM `~~`）落成真实的删除线属性。
+    func testStrikethroughBecomesAttribute() throws {
+        let rendered = AIMessageRichText.render("这句~~已作废~~请忽略")
+        let range = (rendered.string as NSString).range(of: "已作废")
+        XCTAssertNotEqual(range.location, NSNotFound)
+        let style = rendered.attribute(.strikethroughStyle, at: range.location, effectiveRange: nil)
+        XCTAssertNotNil(style, "删除线文字应带 strikethroughStyle")
+        XCTAssertFalse(rendered.string.contains("~~"), "删除线语法不应留在正文里")
     }
 }

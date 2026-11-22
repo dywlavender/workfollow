@@ -13,6 +13,7 @@
 			knownRegions = (en, Base, "zh-Hans");
 			mainGroup = A00000000000000000000002;
 			minimizedProjectReferenceProxies = 1;
+			packageReferences = (M00000000000000000000001);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = A00000000000000000000004;
 			projectDirPath = "";
@@ -52,13 +53,13 @@
 			dependencies = (D00000000000000000000009, F00000000000000000000009);
 			fileSystemSynchronizedGroups = (A00000000000000000000003, E00000000000000000000002, F00000000000000000000013);
 			name = WorkFollow;
-			packageProductDependencies = ();
+			packageProductDependencies = (M00000000000000000000002);
 			productName = WorkFollow;
 			productReference = A00000000000000000000005;
 			productType = "com.apple.product-type.application";
 		};
 		A00000000000000000000008 = { isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
-		A00000000000000000000009 = { isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		A00000000000000000000009 = { isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (M00000000000000000000003); runOnlyForDeploymentPostprocessing = 0; };
 		A00000000000000000000010 = { isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (C00000000000000000000002); runOnlyForDeploymentPostprocessing = 0; };
 		A10000000000000000000001 = {
 			isa = PBXShellScriptBuildPhase;
@@ -279,6 +280,17 @@
 		F00000000000000000000017 = { isa = PBXCopyFilesBuildPhase; buildActionMask = 2147483647; dstPath = Automation; dstSubfolderSpec = 7; files = (F00000000000000000000019); name = "Embed CLI Installer"; runOnlyForDeploymentPostprocessing = 0; };
 		F00000000000000000000018 = { isa = PBXFileReference; lastKnownFileType = text.script.sh; name = "CLI Installer"; path = "scripts/install-native-cli.sh"; sourceTree = "<group>"; };
 		F00000000000000000000019 = { isa = PBXBuildFile; fileRef = F00000000000000000000018; };
+		M00000000000000000000001 = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/swiftlang/swift-markdown.git";
+			requirement = { kind = exactVersion; version = 0.9.0; };
+		};
+		M00000000000000000000002 = {
+			isa = XCSwiftPackageProductDependency;
+			package = M00000000000000000000001;
+			productName = Markdown;
+		};
+		M00000000000000000000003 = { isa = PBXBuildFile; productRef = M00000000000000000000002; };
 	};
 	rootObject = A00000000000000000000001;
 }
