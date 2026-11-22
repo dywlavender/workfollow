@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EditorState, TextSelection } from '@milkdown/prose/state';
 import { history, undo, redo } from '@milkdown/prose/history';
-import { createSchema, fromNative, toNative, toNativeBlocks, wireKey, blockPlainText, plainText, plainOffset, positionForPlainOffset, selectionDocument, uuid, shiftedBlocks, listNumbers } from '../src/schema.js';
+import { createSchema, fromNative, toNative, toNativeBlocks, documentRows, wireKey, blockPlainText, plainText, plainOffset, positionForPlainOffset, selectionDocument, uuid, shiftedBlocks, listNumbers } from '../src/schema.js';
 
 const run = (text, marks = [], embed) => ({ text, marks, ...(embed ? { embed } : {}) });
 const block = (kind, runs = [run('中文🙂正文')], attrs = {}) => ({ id: uuid(), kind, indentLevel: 0, ...attrs, runs });
@@ -13,13 +13,18 @@ function roundtrip(blocks) {
 }
 
 test('all native block kinds retain IDs, layout and checklist business metadata', () => {
-  roundtrip([
+  const doc = roundtrip([
     block('paragraph', undefined, { align: 'justify', bodySize: '18', indentLevel: 3 }),
     ...[1, 2, 3, 4, 5, 6].map(level => block('heading', undefined, { level })),
     block('bullet', undefined, { indentLevel: 2 }), block('ordered', undefined, { listStart: 7 }),
     block('checklist', undefined, { checked: true, checklist: { completedAt: 8000, reminderAt: 9000, allDay: true } }),
     block('quote'), block('code', [run('const x = 1;\n第二行')]), block('divider', []),
   ]);
+  for (let level = 1; level <= 6; level++) {
+    const node = doc.child(level);
+    assert.equal(node.type, schema.nodes.heading);
+    assert.equal(node.type.spec.toDOM(node)[0], `h${level}`);
+  }
 });
 
 test('all thirteen marks and adjacent native run boundaries survive', () => {
@@ -49,6 +54,31 @@ test('UTF-16 selection offsets account for block boundaries, emoji and embeds', 
   assert.equal(plainOffset(doc, doc.content.size), '中文🙂\n下一段'.length);
   const state = EditorState.create({ doc, selection: TextSelection.create(doc, 2, 5) });
   assert.equal(selectionDocument(state).blocks[0].runs[0].text, '文🙂');
+});
+
+test('nested lists and code use their own nodes without changing saved rows or offsets', () => {
+  const doc = roundtrip([
+    block('ordered', [run('起始🙂')], { listStart: 7 }),
+    block('checklist', [run('子项')], { indentLevel: 2, checked: true, checklist: { reminderAt: 9000 } }),
+    block('bullet', [run('相邻子项')], { indentLevel: 2 }),
+    block('ordered', [run('继续')]),
+    block('code', [run('let x = 1')]),
+    block('paragraph', [run('后文')]),
+  ]);
+  assert.equal(doc.firstChild.type.name, 'ordered_list');
+  assert.equal(doc.firstChild.attrs.order, 7);
+  assert.equal(doc.firstChild.childCount, 2);
+  assert.equal(doc.firstChild.firstChild.lastChild.type.name, 'bullet_list');
+  assert.equal(doc.firstChild.firstChild.lastChild.childCount, 2);
+  assert.equal(doc.child(1).type.name, 'code_block');
+  assert.equal(doc.child(1).type.spec.code, true);
+  const [{ node, pos }, second] = documentRows(doc);
+  assert.equal(positionForPlainOffset(doc, node.textContent.length + 1), second.pos + 1);
+  assert.equal(plainOffset(doc, second.pos + 2), node.textContent.length + 2);
+  const selection = TextSelection.create(doc, pos + 2, second.pos + 3);
+  const fragment = selectionDocument(EditorState.create({ doc, selection }));
+  assert.deepEqual(fragment.blocks.map(block => block.runs.map(run => run.text).join('')), ['始🙂', '子项']);
+  assert.equal(fragment.blocks[1].checklist.reminderAt, 9000);
 });
 
 test('editor undo and redo preserve the native data rather than regenerating block IDs', () => {

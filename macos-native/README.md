@@ -153,6 +153,6 @@ xcodebuild -project macos-native/WorkFollow.xcodeproj -scheme WorkFollow -destin
 
 ## 正文编辑器
 
-生产正文统一使用离线 Milkdown / ProseMirror，原有 NativeDocument 与 Delta 持久化保持兼容。Xcode 会通过 `scripts/package-milkdown.py` 构建并打包静态资源；首次源码构建需要本机 Node/npm，依赖按前端锁文件安装。分发 App 不携带 Node 或 node_modules。
+生产正文统一使用离线 Milkdown / ProseMirror。正文标题使用 Milkdown CommonMark 的 `heading` 节点，段落把手使用 Milkdown 的 Block 插件，拖放落点使用 ProseMirror 的 DropCursor。列表重排保留检查状态、提醒和缩进；NativeDocument 与 Delta 持久化保持兼容。Xcode 会通过 `scripts/package-milkdown.py` 构建并打包静态资源；首次源码构建需要本机 Node/npm，依赖按前端锁文件安装。分发 App 不携带 Node 或 node_modules。
 
 架构、宿主适配与验证记录见 [Milkdown 全量替换](../docs/milkdown-migration-plan-2026-11-03.md)。

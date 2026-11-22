@@ -1,20 +1,27 @@
 import './workfollow.css';
 import 'katex/dist/katex.min.css';
 import { Editor, editorViewCtx, rootCtx, defaultValueCtx, editorViewOptionsCtx, nodeViewCtx } from '@milkdown/core';
+import { block } from '@milkdown/plugin-block';
 import { historyProviderConfig, historyProviderPlugin } from '@milkdown/plugin-history';
 import { $prose } from '@milkdown/utils';
-import { Plugin, EditorState, TextSelection } from '@milkdown/prose/state';
+import { Plugin, EditorState, NodeSelection, TextSelection } from '@milkdown/prose/state';
 import { Fragment, Slice } from '@milkdown/prose/model';
+import { ReplaceStep } from '@milkdown/prose/transform';
 import { toggleMark, splitBlock, deleteSelection, joinBackward, joinForward, selectAll } from '@milkdown/prose/commands';
+import { liftListItem, sinkListItem, splitListItemKeepMarks } from '@milkdown/prose/schema-list';
 import { undo, redo, undoDepth, redoDepth, closeHistory } from '@milkdown/prose/history';
+import { dropCursor } from '@milkdown/prose/dropcursor';
 import { inputRules, InputRule, undoInputRule } from '@milkdown/prose/inputrules';
 import { Decoration, DecorationSet } from '@milkdown/prose/view';
 import katex from 'katex';
 import hljs from 'highlight.js/lib/common';
-import { schemaPlugins, fromNative, toNative, toNativeBlocks, wireKey, plainText, plainOffset, positionForPlainOffset, selectionDocument, uuid, isList, shiftedBlocks, listNumbers, getSerializeCount } from './schema.js';
-import { HostHistoryStep, hostHistory, historyBoundary, clipboardBoundaries, synchronizeDocument } from './transactions.js';
-import { dropTarget, moveBlock } from './drag.js';
-import { isImeCommitEnter } from './ime.js';
+import { schemaPlugins, fromNative, toNative, toNativeBlocks, wireKey, plainText, plainOffset, positionForPlainOffset, selectionDocument, uuid, isList, shiftedBlocks, listNumbers, getSerializeCount, applyBlockDOMAttrs, blockType, documentFromRows, documentRows } from './schema.js';
+import { HostHistoryStep, hostHistory, historyBoundary, clipboardBoundaries, synchronizeDocument, replaceDocumentRows } from './transactions.js';
+import { configureBlockControls } from './block-controls.js';
+import { blockRow, blockDrop } from './drag.js';
+import { inputRuleSpecs, suppressed } from './input-rules.js';
+import { selectionPieces } from './selection-layer.js';
+import { isImeCommitEnter, isRecentImeCommit } from './ime.js';
 
 let editor, view, current, loading = false, revision = 0, height = -1, pendingCommit = false;
 let settings = { readOnly: false }, popup, painter, pendingHostToken, lastOperation, lastCommit;
@@ -31,12 +38,14 @@ let pointerAnchor;
 let hoverTimer, hoveredLink;
 let popupSession = 0;
 const syntaxCache = new Map();
-// 拖拽插入位置提示线：固定定位，不进 #root，避免影响 reportHeight 的滚动高度。
-const dropIndicator = document.createElement('div');
-dropIndicator.id = 'wf-drop-indicator'; dropIndicator.hidden = true;
-document.body.append(dropIndicator);
-let drag = null;
-let imeCommittedAt = 0; // 最近一次 compositionend 的时间，用于识别 IME 确认候选词的回车
+let compositionActive = false; // compositionstart→compositionend 的硬状态，不依赖任何时间窗
+let imeCommittedAt = 0; // 最近一次 compositionend 的时刻，供时间窗判据使用
+let compositionInput;
+// 输入法/回车事件时序追踪：过桥写日志文件，定位「空列表项被输入法确认回车降级」这类时序问题。
+const imeTrace = [];
+const traceIme = entry => { entry.t = Math.round(performance.now()); imeTrace.push(entry);
+  if (imeTrace.length > 80) imeTrace.shift();
+  post({ event: 'imeTrace', entries: [entry] }); };
 // 行内日期命中区间按块节点缓存：ProseMirror 结构共享，未改动块不再全文重扫正则。
 const dateSpansCache = new WeakMap();
 const emptyBlock = node => node.content.size === 0 || node.content.content.every(child => child.type.name === 'wf_empty');
@@ -61,8 +70,22 @@ const button = (text, title, fn) => {
   element.setAttribute('aria-label', title); element.addEventListener('mousedown', event => event.preventDefault());
   element.addEventListener('click', fn); return element;
 };
+// 选区所在节的标题下标：块本身是标题就取自己，否则取最近的前一个标题。
+// 语雀式大纲除了滚动几何驱动外，还有选区驱动——点选视口中部的标题时，
+// 焦点线没有越过它，几何口径答不出来，必须由选区直接点亮。
+function outlineIndexForBlock(block) {
+  let count = 0;
+  for (const { node } of documentRows(view.state.doc)) {
+    if (node.attrs.id === block.attrs.id) {
+      return node.type.name === 'heading' ? count : Math.max(0, count - 1);
+    }
+    if (node.type.name === 'heading') count += 1;
+  }
+  return null;
+}
 function snapshot() {
-  const state = view.state, selection = state.selection, block = selection.$from.parent;
+  const state = view.state, selection = state.selection;
+  const block = blockRow(selection.node) || selection.$from.parent;
   let marks = state.storedMarks || selection.$from.marks();
   if (!selection.empty) {
     let intersection;
@@ -78,7 +101,9 @@ function snapshot() {
     style: { blockToken: block.attrs.kind === 'heading' ? `h${block.attrs.level}` : block.attrs.kind === 'checklist' && block.attrs.checked ? 'checked' : block.attrs.kind,
       marks: marks.filter(mark => mark.type.name !== 'wf_run').map(mark => ({ type: mark.type.name, value: mark.attrs.value })),
       indentLevel: block.attrs.indentLevel || 0, align: block.attrs.align, bodySize: block.attrs.bodySize },
-    canUndo: undoDepth(state) > 0, canRedo: redoDepth(state) > 0, empty: state.doc.childCount === 1 && emptyBlock(state.doc.firstChild), formatPainterActive: !!painter,
+    canUndo: undoDepth(state) > 0, canRedo: redoDepth(state) > 0,
+    outlineIndex: outlineIndexForBlock(block),
+    empty: documentRows(state.doc).length === 1 && emptyBlock(documentRows(state.doc)[0].node), formatPainterActive: !!painter,
     ...(selection.empty ? {} : { fragment: selectionDocument(state) }) };
 }
 let sentBlocks = null, sentOrder = null; // 差量基线：load 后置空，下一次提交转全量
@@ -110,6 +135,7 @@ function commitNow() {
   }
   sentBlocks = new Map(parts.map(part => [part.id, wireKey(part.wire)]));
   sentOrder = order;
+  scheduleOutline();
   pendingHostToken = undefined; lastOperation = undefined;
 }
 function commitSoon() {
@@ -120,28 +146,72 @@ function commitSoon() {
 function updateUI() {
   if (!view || loading) return;
   post({ event: 'selectionChanged', selection: snapshot() });
-  updateNumbering(); updateToolbar(); updateSuggestions(); reportHeight();
+  updateNumbering(); updateToolbar(); updateSelectionLayer(); updateSuggestions(); reportHeight();
 }
 function revealSelection() {
   const rect = view.coordsAtPos(view.state.selection.head);
   post({ event: 'revealRect', rect: { x: rect.left, y: rect.top, width: Math.max(1, rect.right - rect.left), height: rect.bottom - rect.top } });
 }
+// 语雀式大纲：上报标题块（id/层级/文本/内容坐标）。块级 DOM 自带
+// data-block-id/data-kind/data-level（schema.js blockDOMAttrs），top 取
+// getBoundingClientRect 叠加内部滚动量，与原生 updateViewport 的
+// viewport.top 同一参考系——阅读位置判定与跳转都由原生完成，web 只报几何。
+// 刷新点：load / 文档提交 / configure（字号重排）/ #root 尺寸变化（图片加载、
+// 宽度重排都会走 ResizeObserver），统一 150ms 防抖。
+let outlineTimer = undefined;
+function collectOutline() {
+  if (!view || loading) return;
+  const scrollTop = window.scrollY || document.documentElement.scrollTop || 0;
+  const entries = [];
+  for (const el of document.querySelectorAll('.wf-block[data-kind="heading"]')) {
+    const rect = el.getBoundingClientRect();
+    entries.push({ id: el.dataset.blockId, level: Number(el.dataset.level) || 1,
+      text: (el.querySelector('.wf-block-content')?.textContent || '').trim(),
+      top: rect.top + scrollTop });
+  }
+  post({ event: 'outlineChanged', entries });
+}
+function scheduleOutline() {
+  clearTimeout(outlineTimer);
+  outlineTimer = setTimeout(collectOutline, 150);
+}
 function selectedBlocks(state = view.state) {
-  const blocks = [], end = state.selection.empty ? state.selection.to : state.selection.to - 1;
-  state.doc.forEach((node, pos, index) => {
-    if (pos + 1 <= end && pos + node.nodeSize - 1 >= state.selection.from) blocks.push({ node, pos, index });
-  });
-  return blocks;
+  const end = state.selection.empty ? state.selection.to : state.selection.to - 1;
+  return documentRows(state.doc).filter(({ node, pos }) =>
+    pos + 1 <= end && pos + node.nodeSize - 1 >= state.selection.from);
+}
+function wholeBlockSelection(state) {
+  const { from, to, empty } = state.selection;
+  return selectedBlocks(state).filter(({ node, pos }) =>
+    empty || (from <= pos + 1 && to >= pos + node.nodeSize - 1));
+}
+function withBlockAttrs(node, attrs) {
+  const next = { ...node.attrs, ...attrs };
+  if (attrs.kind && attrs.kind !== 'ordered') next.listStart = null;
+  if (attrs.kind && attrs.kind !== 'paragraph') next.bodySize = null;
+  return blockType(node.type.schema, next.kind).create(next, node.content);
+}
+function changeBlocks(tr, attrs, blocks = selectedBlocks(tr)) {
+  const changes = new Map(blocks.map(({ node, pos }) =>
+    [pos, withBlockAttrs(node, typeof attrs === 'function' ? attrs(node) : attrs)]));
+  return replaceDocumentRows(tr, documentRows(tr.doc).map(({ node, pos }) => changes.get(pos) || node));
 }
 function setBlock(attrs) {
-  const { state } = view, tr = closeHistory(state.tr);
-  for (const { node, pos } of selectedBlocks(state)) {
-    const next = { ...node.attrs, ...attrs };
-    if (attrs.kind && attrs.kind !== 'ordered') next.listStart = null;
-    if (attrs.kind && attrs.kind !== 'paragraph') next.bodySize = null;
-    tr.setNodeMarkup(pos, undefined, next);
-  }
+  const tr = changeBlocks(closeHistory(view.state.tr), attrs);
   view.dispatch(tr.scrollIntoView()); view.focus();
+}
+function replaceTypingStyles(tr, styles = []) {
+  const { from, to, empty } = tr.selection;
+  const marks = styles.flatMap(({ type, value }) => {
+    const mark = tr.doc.type.schema.marks[type];
+    return mark && type !== 'wf_run' ? [mark.create({ value })] : [];
+  });
+  if (empty) return tr.setStoredMarks(marks);
+  for (const [name, type] of Object.entries(tr.doc.type.schema.marks)) {
+    if (name !== 'wf_run') tr.removeMark(from, to, type);
+  }
+  for (const mark of marks) tr.addMark(from, to, mark);
+  return tr;
 }
 function format(id, toggle = true) {
   const mark = { bold: 'bold', italic: 'italic', underline: 'underline', strikethrough: 'strikethrough', highlight: 'highlight', inlineCode: 'code' }[id];
@@ -175,8 +245,13 @@ function insertFragment(wire, { whole = false, hostToken } = {}) {
   const doc = fromNative(view.state.schema, wire, { newIDs: !whole });
   let tr = closeHistory(view.state.tr);
   if (whole) tr.replaceWith(0, tr.doc.content.size, doc.content);
-  else if (doc.childCount === 1 && !wire.wholeBlocks) tr.replaceSelection(new Slice(doc.firstChild.content, 0, 0));
-  else tr.replaceSelection(new Slice(doc.content, wire.wholeBlocks ? 0 : 1, wire.wholeBlocks ? 0 : 1));
+  else {
+    const rows = documentRows(doc);
+    const slice = wire.wholeBlocks ? new Slice(doc.content, 0, 0)
+      : rows.length === 1 ? new Slice(rows[0].node.content, 0, 0)
+      : Slice.maxOpen(doc.content);
+    tr.replaceSelection(slice);
+  }
   view.dispatch(hostHistory(tr, hostToken).scrollIntoView()); view.focus();
 }
 function updateEmbed(id, value) {
@@ -188,7 +263,10 @@ function updateEmbed(id, value) {
   if (found.node.attrs.embed.type === 'diagram') {
     for (const duplicate of matches.slice(1).reverse()) {
       const resolved = tr.doc.resolve(duplicate.pos), parent = resolved.parent;
-      if (parent.childCount === 1 && tr.doc.childCount > 1) tr.delete(resolved.before(), resolved.before() + parent.nodeSize);
+      const rows = documentRows(tr.doc);
+      if (parent.childCount === 1 && rows.length > 1) {
+        replaceDocumentRows(tr, rows.filter(({ pos }) => pos !== resolved.before()).map(({ node }) => node));
+      }
       else tr.delete(duplicate.pos, duplicate.pos + duplicate.node.nodeSize);
     }
   }
@@ -200,9 +278,10 @@ function insertText(text) {
   if (lines.length === 1) { view.dispatch(closeHistory(view.state.tr).insertText(text)); return; }
   const { state } = view, attrs = state.selection.$from.parent.attrs;
   const marks = state.storedMarks || state.selection.$from.marks();
-  const blocks = lines.map(line => state.schema.nodes.wf_block.create({ ...attrs, id: uuid(), checklist: null,
+  const blocks = lines.map(line => blockType(state.schema, attrs.kind).create({ ...attrs, id: uuid(), checklist: null,
     checked: attrs.kind === 'checklist' ? false : attrs.checked }, line ? state.schema.text(line, marks) : null));
-  view.dispatch(closeHistory(state.tr).replaceSelection(new Slice(Fragment.from(blocks), 1, 1)).scrollIntoView());
+  const document = documentFromRows(state.schema, blocks);
+  view.dispatch(closeHistory(state.tr).replaceSelection(Slice.maxOpen(document.content)).scrollIntoView());
 }
 function positionNearPoint(x, y) {
   const blocks = Array.from(view.dom.querySelectorAll('.wf-block-content'));
@@ -218,30 +297,159 @@ function positionNearPoint(x, y) {
   const hit = view.posAtCoords({ left: Math.max(rect.left + .5, Math.min(rect.right - .5, x)), top: Math.max(rect.top + .5, Math.min(rect.bottom - .5, y)) });
   return hit?.pos ?? 1;
 }
-function enter(state, dispatch) {
+function enterTransaction(state) {
   const block = state.selection.$from.parent;
-  if (state.selection.empty && emptyBlock(block) && ['bullet', 'ordered', 'checklist', 'quote', 'code'].includes(block.attrs.kind)) {
-    if (isList(block.attrs) && block.attrs.indentLevel > 0) { adjustIndent(-1); return true; }
-    setBlock({ kind: 'paragraph', checked: null }); return true;
+  if (block.type === state.schema.nodes.heading) {
+    const tr = state.tr.deleteSelection(), { $from } = tr.selection;
+    const type = state.schema.nodes.wf_block;
+    const attrs = { id: uuid(), indentLevel: block.attrs.indentLevel, align: block.attrs.align, emptyRuns: true };
+    if ($from.parentOffset === 0 && !emptyBlock($from.parent)) return tr.insert($from.before(), type.create(attrs));
+    return tr.split($from.pos, 1, [{ type, attrs }]);
   }
-  return splitBlock(state, tr => {
-    const at = tr.selection.$from.before(1), node = tr.doc.nodeAt(at);
-    tr.setNodeMarkup(at, undefined, { ...block.attrs, id: uuid(),
-      kind: block.attrs.kind === 'heading' || block.attrs.kind === 'divider' ? 'paragraph' : block.attrs.kind,
-      level: ['heading', 'divider'].includes(block.attrs.kind) ? null : block.attrs.level,
-      checked: block.attrs.kind === 'checklist' ? false : null, listStart: null, checklist: null, emptyRuns: true });
-    dispatch(tr);
+  if (state.selection.empty && emptyBlock(block) && ['bullet', 'ordered', 'checklist', 'quote', 'code'].includes(block.attrs.kind)) {
+    if (isList(block.attrs) && block.attrs.indentLevel > 0) return indentTransaction(state, -1);
+    if (isList(block.attrs)) {
+      const rows = documentRows(state.doc).map(({ node }) => node === block
+        ? withBlockAttrs(node, { kind: 'paragraph', checked: null }) : node);
+      const lifted = standardListChange(state, liftListItem(state.schema.nodes.list_item), rows);
+      if (lifted) return closeHistory(lifted);
+    }
+    return changeBlocks(closeHistory(state.tr), { kind: 'paragraph', checked: null });
+  }
+  const split = isList(block.attrs) ? splitListItemKeepMarks(state.schema.nodes.list_item) : splitBlock;
+  let result;
+  split(state, tr => {
+    const reset = block.attrs.kind === 'divider';
+    const kind = reset ? 'paragraph' : block.attrs.kind;
+    const marks = tr.storedMarks;
+    tr.setNodeMarkup(tr.selection.$from.before(), blockType(state.schema, kind), { ...block.attrs, id: uuid(), kind,
+      level: reset ? null : block.attrs.level, checked: kind === 'checklist' ? false : null,
+      listStart: null, checklist: null, emptyRuns: true });
+    if (marks) tr.ensureMarks(marks);
+    result = tr;
   });
+  return result;
 }
-function adjustIndent(delta) {
-  const { state } = view, nodes = [], positions = [], selected = [];
-  const end = state.selection.empty ? state.selection.to : state.selection.to - 1;
-  state.doc.forEach((node, pos, index) => {
-    nodes.push(node.attrs); positions.push(pos);
-    if (pos + 1 <= end && pos + node.nodeSize - 1 >= state.selection.from) selected.push(index);
+
+function enter(state, dispatch) {
+  imeCommittedAt = 0;
+  const { $from, $to } = state.selection;
+  if ($from.sameParent($to)) {
+    const tr = enterTransaction(state);
+    if (!tr) return false;
+    dispatch(tr.scrollIntoView());
+  } else {
+    // Delete across rows first, then use the command for the surviving row.
+    const tr = state.tr.deleteSelection();
+    const result = enterTransaction(EditorState.create({ doc: tr.doc, selection: tr.selection }));
+    if (result) {
+      for (const step of result.steps) tr.step(step);
+      tr.setSelection(result.selection);
+      if (result.storedMarks) tr.ensureMarks(result.storedMarks);
+    }
+    dispatch(tr.scrollIntoView());
+  }
+  return true;
+}
+
+function isEmptyListItem(state) {
+  const { empty, $from } = state.selection;
+  return empty && isList($from.parent.attrs) && emptyBlock($from.parent);
+}
+
+function startComposition(owner) {
+  compositionActive = true;
+  compositionInput = undefined;
+  const { selection, storedMarks } = owner.state;
+  const { $from, $to, empty } = selection;
+  const blockID = $from.parent.attrs.id;
+  if ($from.parent.isTextblock && $from.sameParent($to) && blockID) {
+    const marks = storedMarks ?? (empty ? $from.marks() : $from.marksAcross($to));
+    compositionInput = { blockID, marks: marks ?? [] };
+  }
+  traceIme({ e: 'cs' });
+  return false;
+}
+
+function normalizeCompositionEdit(state, nativeEdit) {
+  const input = compositionInput;
+  const edit = input?.edit;
+  const composition = nativeEdit.getMeta('composition');
+  if (!edit || composition == null || !nativeEdit.docChanged || edit.doc !== state.doc) return nativeEdit;
+  input.edit = undefined;
+
+  const [step] = nativeEdit.steps;
+  if (nativeEdit.steps.length !== 1 || !(step instanceof ReplaceStep) ||
+      step.from > edit.from || step.to < edit.to) return nativeEdit;
+  // WebKit can remove the whole list item when clearing its marked text. Its
+  // input range identifies the text to change, even if the DOM diff spans rows.
+  const tr = state.tr;
+  if (edit.text) tr.replaceWith(edit.from, edit.to, state.schema.text(edit.text, input.marks));
+  else tr.delete(edit.from, edit.to);
+  if (tr.doc.eq(nativeEdit.doc)) return nativeEdit;
+  return tr.setSelection(TextSelection.create(tr.doc, edit.from + edit.text.length))
+    .setMeta('composition', composition).setTime(nativeEdit.time).scrollIntoView();
+}
+
+function handleBeforeInput(owner, event) {
+  if (!editable() || event.target !== owner.dom) return false;
+  if (event.inputType === 'deleteCompositionText' || event.inputType === 'insertFromComposition') {
+    const input = compositionInput;
+    if (!input) return false;
+    input.edit = undefined;
+    const text = event.inputType === 'deleteCompositionText' ? '' : event.data;
+    const range = event.getTargetRanges?.()[0];
+    if (!range || typeof text !== 'string') return false;
+    const { doc } = owner.state;
+    const from = owner.posAtDOM(range.startContainer, range.startOffset);
+    const to = owner.posAtDOM(range.endContainer, range.endOffset);
+    const $from = doc.resolve(from);
+    if (from <= to && $from.sameParent(doc.resolve(to)) && $from.parent.attrs.id === input.blockID) {
+      input.edit = { doc, from, to, text };
+    }
+    return false;
+  }
+  if (event.inputType !== 'insertParagraph' || !event.cancelable) return false;
+  // WKWebView 的原生回车可以直接到 beforeinput。由编辑器分段才能保留列表块和原有属性。
+  event.preventDefault();
+  if (compositionActive || owner.composing || event.isComposing) return true;
+  // 先让当前文字和光标进入编辑器状态，再判断是否应退出空列表。
+  owner.domObserver.forceFlush();
+  owner.domObserver.flush();
+  if (isEmptyListItem(owner.state) && isRecentImeCommit(imeCommittedAt)) return true;
+  if (popup) popupKey('Enter');
+  else enter(owner.state, owner.dispatch);
+  return true;
+}
+function standardListChange(state, command, rows) {
+  let result;
+  command(state, tr => {
+    const edited = documentRows(tr.doc);
+    if (edited.length !== rows.length || edited.some(({ node }, index) => node.attrs.id !== rows[index].attrs.id)) return;
+    for (const [index, { node, pos }] of edited.entries()) {
+      if (!node.sameMarkup(rows[index])) tr.setNodeMarkup(pos, rows[index].type, rows[index].attrs);
+    }
+    if (tr.doc.eq(documentFromRows(state.schema, rows))) result = tr;
   });
-  const changed = shiftedBlocks(nodes, selected, delta), tr = closeHistory(state.tr);
-  changed.forEach((attrs, index) => { if (attrs !== nodes[index]) tr.setNodeMarkup(positions[index], undefined, attrs); });
+  return result;
+}
+function indentTransaction(state, delta) {
+  const rows = documentRows(state.doc);
+  const positions = new Set(selectedBlocks(state).map(({ pos }) => pos));
+  const selected = rows.flatMap(({ pos }, index) => positions.has(pos) ? [index] : []);
+  const attrs = rows.map(({ node }) => node.attrs);
+  const changed = shiftedBlocks(attrs, selected, delta);
+  if (changed.every((value, index) => value === attrs[index])) return null;
+  const target = rows.map(({ node }, index) => changed[index] === attrs[index] ? node : withBlockAttrs(node, changed[index]));
+  const standard = delta > 0 ? sinkListItem : liftListItem;
+  const listEdit = selected.every(index => isList(attrs[index]))
+    ? standardListChange(state, standard(state.schema.nodes.list_item), target) : undefined;
+  return closeHistory(listEdit || replaceDocumentRows(state.tr, target));
+}
+
+function adjustIndent(delta) {
+  const tr = indentTransaction(view.state, delta);
+  if (!tr) return;
   view.dispatch(tr.scrollIntoView()); view.focus();
 }
 function clearGhost(redraw = true) {
@@ -286,15 +494,18 @@ function matchesShortcut(binding, event) {
     && event.metaKey === binding.meta && event.shiftKey === binding.shift
     && event.altKey === binding.alt && event.ctrlKey === binding.ctrl;
 }
-function handleKeyDown(_, event) {
-  // 中文输入法确认候选词的回车必须先吞掉：此时文字尚未上屏，空的检查项/列表块
-  // 会被判成「空块回车退出列表」而降级成普通段落，随后文字上屏就成了列表标记消失。
-  // WebKit 上这个 keydown 的 isComposing 与 view.composing 都可能已是 false，
-  // 只能靠 keyCode 229 或紧随 compositionend 的时序来认。
-  if (isImeCommitEnter(event, imeCommittedAt)) {
-    imeCommittedAt = 0;
-    event.preventDefault();
-    return true;
+function handleKeyDown(owner, event) {
+  if (event.key === 'Enter' && !event.shiftKey) {
+    const block = owner.state.selection.$from.parent;
+    traceIme({ e: 'kd', code: event.keyCode, ic: !!event.isComposing, comp: !!owner.composing,
+      act: compositionActive, kind: block.attrs.kind, empty: emptyBlock(block) });
+    // 组合结束但文字尚未落到空列表项时，普通回车也可能仍属于本次提交。
+    const pendingListInput = isEmptyListItem(owner.state) ? imeCommittedAt : 0;
+    if (compositionActive || event.isComposing || isImeCommitEnter(event, pendingListInput)) {
+      traceIme({ e: 'sw', code: event.keyCode, act: compositionActive });
+      event.preventDefault();
+      return true;
+    }
   }
   if (event.isComposing || view.composing) return false;
   if (editable()) {
@@ -337,42 +548,39 @@ function handleKeyDown(_, event) {
   return false;
 }
 function markdownRules() {
-  const block = (pattern, attrs) => new InputRule(pattern, (state, match, start, end) => {
-    if (state.selection.$from.parent.attrs.kind === 'code') return null;
-    const pos = state.selection.$from.before(1);
-    return closeHistory(state.tr).delete(start, end).setNodeMarkup(pos, undefined, { ...state.selection.$from.parent.attrs, ...attrs(match) });
-  });
-  const inline = (pattern, name) => new InputRule(pattern, (state, match, start, end) => {
-    if (state.selection.$from.parent.attrs.kind === 'code') return null;
-    if (['italic', 'underline'].includes(name) && start > state.selection.$from.start() && state.doc.textBetween(start - 1, start) === match[0][0]) return null;
-    const mark = state.schema.marks[name].create();
-    return closeHistory(state.tr).insertText(match[1], start, end).addMark(start, start + match[1].length, mark).addStoredMark(mark);
-  });
-  const divider = new InputRule(/^(?:-{3,}|\*{3,}|_{3,})$/, (state, match, start, end) => {
-    const parent = state.selection.$from.parent;
-    if (parent.attrs.kind === 'code' || end !== state.selection.$from.end()) return null;
-    const pos = state.selection.$from.before(1), next = pos + parent.nodeSize;
-    const line = state.schema.nodes.wf_block.create({ ...parent.attrs, kind: 'divider' }, state.schema.text('\uFFFC'));
-    const nodes = [line];
-    if (next === state.doc.content.size) nodes.push(state.schema.nodes.wf_block.create({ id: uuid(), kind: 'paragraph' }));
-    const tr = closeHistory(state.tr).replaceWith(pos, next, nodes);
-    return tr.setSelection(TextSelection.near(tr.doc.resolve(pos + line.nodeSize + 1)));
-  });
-  const link = new InputRule(/\[([^\]]+)\]\(([^\s()]+)\)$/, (state, match, start, end) => {
-    if (state.selection.$from.parent.attrs.kind === 'code') return null;
+  // 规则表与抑制谓词在 input-rules.js（纯模块，可单测）；这里只做 view 相关
+  // 的装配（取位置、写事务）。规则顺序有意义：** 必须先于 *，否则 **x** 会
+  // 先命中 italic。
+  return inputRules({ rules: inputRuleSpecs.map(spec => new InputRule(spec.pattern, (state, match, start, end) => {
+    const from = state.selection.$from;
+    const context = { parentKind: from.parent.attrs.kind,
+      atLineEnd: end === from.end(),
+      precedingChar: start > from.start() ? state.doc.textBetween(start - 1, start) : null,
+      match };
+    if (suppressed(spec, context)) return null;
+    if (spec.type === 'block') {
+      const pos = from.before();
+      const tr = closeHistory(state.tr).delete(start, end);
+      return changeBlocks(tr, spec.attrs(match), [{ node: tr.doc.nodeAt(pos), pos }]);
+    }
+    if (spec.type === 'divider') {
+      const pos = from.before();
+      const rows = documentRows(state.doc);
+      const index = rows.findIndex(row => row.pos === pos);
+      const line = state.schema.nodes.wf_block.create({ ...from.parent.attrs, kind: 'divider' }, state.schema.text('\uFFFC'));
+      const nodes = rows.map(row => row.pos === pos ? line : row.node);
+      if (index === rows.length - 1) nodes.push(state.schema.nodes.wf_block.create({ id: uuid(), kind: 'paragraph' }));
+      const tr = replaceDocumentRows(closeHistory(state.tr), nodes);
+      return tr.setSelection(TextSelection.create(tr.doc, documentRows(tr.doc)[index + 1].pos + 1));
+    }
+    if (spec.type === 'link') {
+      return closeHistory(state.tr).insertText(match[1], start, end)
+        .addMark(start, start + match[1].length, state.schema.marks.link.create({ value: match[2] }));
+    }
+    const mark = state.schema.marks[spec.mark].create();
     return closeHistory(state.tr).insertText(match[1], start, end)
-      .addMark(start, start + match[1].length, state.schema.marks.link.create({ value: match[2] }));
-  });
-  return inputRules({ rules: [
-    divider,
-    block(/^(#{1,6})\s$/, match => ({ kind: 'heading', level: match[1].length })),
-    block(/^[-*+]\s$/, () => ({ kind: 'bullet' })), block(/^(\d+)\.\s$/, match => ({ kind: 'ordered', listStart: Number(match[1]) })),
-    block(/^\[([ xX])\]\s$/, match => ({ kind: 'checklist', checked: match[1].toLowerCase() === 'x' })),
-    block(/^>\s$/, () => ({ kind: 'quote' })), block(/^`{3,}$/, () => ({ kind: 'code' })),
-    inline(/\*\*([^*]+)\*\*$/, 'bold'), inline(/__([^_]+)__$/, 'bold'), inline(/~~([^~]+)~~$/, 'strikethrough'),
-    inline(/`([^`]+)`$/, 'code'), inline(/==([^=]+)==$/, 'highlight'), inline(/::([^:]+)::$/, 'highlight'),
-    inline(/\*([^*]+)\*$/, 'italic'), inline(/_([^_]+)_$/, 'italic'), inline(/~([^~]+)~$/, 'underline'), link,
-  ] });
+      .addMark(start, start + match[1].length, mark).addStoredMark(mark);
+  })) });
 }
 // 代码块高亮按块缓存：highlightAuto 扫几十种语言，缓存键原来只是文本相等，
 // 代码块里每打一个字就全量重跑。检出语言后改用单语法高亮，命中快一个数量级。
@@ -408,24 +616,45 @@ const integration = $prose(() => new Plugin({
       if (step instanceof HostHistoryStep && !loading) { pendingHostToken = step.token; lastOperation = step.operation; }
     }
     if (!transactions.some(tr => tr.docChanged)) return null;
+    // WebKit can remove a block's DOM while replacing marked text, leaving an
+    // unstyled paragraph. Keep the identity and formatting of the edited block
+    // for every kind — list items lose their markers just like paragraphs lose text style.
+    const { $from, $to } = old.selection;
+    const originalBlock = $from.parent;
+    const rows = documentRows(state.doc);
+    const oldRows = documentRows(old.doc);
+    const composingBlockIndex = originalBlock.isTextblock && $from.sameParent($to) && originalBlock.attrs.id != null
+      && oldRows.length === rows.length
+      && transactions.some(tr => tr.docChanged && tr.getMeta('composition') != null)
+      ? oldRows.findIndex(({ pos }) => pos === $from.before()) : -1;
     const seen = new Set(), tr = state.tr;
     const empties = [];
-    state.doc.forEach((node, pos) => {
+    rows.forEach(({ node, pos }) => {
       if (!emptyBlock(node)) node.forEach((child, offset) => { if (child.type.name === 'wf_empty') empties.push({ from: pos + 1 + offset, to: pos + 1 + offset + child.nodeSize }); });
     });
     for (const range of empties.reverse()) tr.delete(range.from, range.to);
-    tr.doc.forEach((node, pos) => {
-      if (!node.attrs.id || seen.has(node.attrs.id)) tr.setNodeMarkup(pos, undefined, { ...node.attrs, id: uuid(), checklist: null, checked: node.attrs.kind === 'checklist' ? false : node.attrs.checked });
+    for (const { node, pos } of documentRows(tr.doc)) {
+      if (!node.attrs.id || seen.has(node.attrs.id)) {
+        tr.setNodeMarkup(pos, undefined, { ...node.attrs, id: uuid(), checklist: null, checked: node.attrs.kind === 'checklist' ? false : node.attrs.checked });
+      }
       seen.add(tr.doc.nodeAt(pos).attrs.id);
-    });
+    }
+    if (composingBlockIndex >= 0 && !rows[composingBlockIndex].node.attrs.id) {
+      const repaired = documentRows(tr.doc).map(({ node }, index) => index === composingBlockIndex
+        ? withBlockAttrs(node, originalBlock.attrs) : node);
+      replaceDocumentRows(tr, repaired);
+    }
     const boundary = historyBoundary(transactions, state);
     if (tr.docChanged) return (boundary ? closeHistory(tr) : tr).setMeta('addToHistory', false);
     return boundary;
   },
   props: {
     handleKeyDown,
+    dragCopies: () => false,
+    handleDrop: blockDrop,
     handleScrollToSelection() { if (!settings.grows) return false; revealSelection(); return true; },
     handleDOMEvents: {
+      beforeinput: handleBeforeInput,
       copy: (_, event) => copySelection(event, false), cut: (_, event) => copySelection(event, true),
       paste: (_, event) => { if (!editable()) return false; event.preventDefault(); action('paste'); return true; },
       drop: (_, event) => { if (!editable() || !event.dataTransfer?.files?.length) return false;
@@ -433,7 +662,15 @@ const integration = $prose(() => new Plugin({
         if (hit) view.dispatch(view.state.tr.setSelection(TextSelection.near(view.state.doc.resolve(hit.pos))));
         Promise.all(Array.from(event.dataTransfer.files).map(file => new Promise(resolve => { const reader = new FileReader(); reader.onload = () => resolve({ name: file.name, data: String(reader.result).split(',')[1] }); reader.readAsDataURL(file); })))
           .then(files => action('dropFiles', { files })); return true; },
-      compositionend: () => { imeCommittedAt = Date.now(); return false; },
+      compositionstart: startComposition,
+      compositionupdate: () => { compositionActive = true; traceIme({ e: 'cu' }); return false; },
+      compositionend: () => {
+        compositionActive = false;
+        imeCommittedAt = Date.now();
+        if (!compositionInput?.edit?.text) compositionInput = undefined;
+        traceIme({ e: 'ce' });
+        return false;
+      },
       focus: () => { post({ event: 'focusChanged', focused: true }); return false; },
       blur: () => { post({ event: 'focusChanged', focused: false }); return false; },
       contextmenu: (_, event) => { event.preventDefault(); showContextMenu(event.clientX, event.clientY); return true; },
@@ -441,13 +678,37 @@ const integration = $prose(() => new Plugin({
     decorations(state) {
       const head = state.selection.empty ? state.selection.head : -1;
       if (syntaxDocument === state.doc && renderedGhostVersion === ghostVersion && renderedGhostAnchor === head) return syntaxDecorations;
-      const decorations = [];
-      state.doc.forEach((node, pos) => {
-        if (node.attrs.kind === 'code' && node.textContent.trim() && node.textContent.length <= 100000) {
-          try {
-            for (const span of highlightSpans(node.attrs.id, node.textContent)) decorations.push(Decoration.inline(pos + 1 + span.from, pos + 1 + span.to, { class: span.classes }));
-          } catch (_) {}
+      const decorations = [], codeGroups = [];
+      const rows = documentRows(state.doc);
+      const tail = rows.at(-1);
+      if (tail) decorations.push(Decoration.node(tail.pos, tail.pos + tail.node.nodeSize, { 'data-wf-last': '' }));
+      let group;
+      rows.forEach(({ node, pos }) => {
+        if (node.attrs.kind !== 'code') { group = undefined; return; }
+        if (!group) { group = { id: node.attrs.id, lines: [], text: '' }; codeGroups.push(group); }
+        if (group.lines.length) group.text += '\n';
+        group.lines.push({ node, pos, offset: group.text.length });
+        group.text += node.textContent;
+      });
+      for (const group of codeGroups) {
+        let spans = [], spanIndex = 0;
+        if (group.text.trim() && group.text.length <= 100000) {
+          try { spans = highlightSpans(group.id, group.text); } catch (_) {}
         }
+        group.lines.forEach(({ node, pos, offset }, index) => {
+          decorations.push(Decoration.node(pos, pos + node.nodeSize, {
+            'data-code-group': group.id, 'data-code-start': String(index === 0),
+            'data-code-end': String(index === group.lines.length - 1),
+          }));
+          const end = offset + node.textContent.length;
+          while (spanIndex < spans.length && spans[spanIndex].to <= offset) spanIndex += 1;
+          for (let i = spanIndex; i < spans.length && spans[i].from < end; i += 1) {
+            const span = spans[i], from = Math.max(offset, span.from), to = Math.min(end, span.to);
+            if (from < to) decorations.push(Decoration.inline(pos + 1 + from - offset, pos + 1 + to - offset, { class: span.classes }));
+          }
+        });
+      }
+      rows.forEach(({ node, pos }) => {
         // 行内日期只加视图层装饰，不进文档模型，也不影响按块差量提交。
         if (settings.inlineDateReminders !== false) {
           let spans = dateSpansCache.get(node);
@@ -479,8 +740,7 @@ const integration = $prose(() => new Plugin({
       }
       // 顺带清掉已删除代码块的缓存条目：长会话里删块不攒垃圾。
       if (syntaxCache.size) {
-        const alive = new Set();
-        state.doc.forEach(node => { if (node.attrs.kind === 'code') alive.add(node.attrs.id); });
+        const alive = new Set(codeGroups.map(group => group.id));
         for (const id of syntaxCache.keys()) if (!alive.has(id)) syntaxCache.delete(id);
       }
       syntaxDocument = state.doc; renderedGhostVersion = ghostVersion; renderedGhostAnchor = head;
@@ -510,132 +770,24 @@ function deleteChecklistBlock(blockView) {
   const pos = blockView.getPos();
   const node = typeof pos === 'number' ? view.state.doc.nodeAt(pos) : null;
   if (!node || node.attrs.kind !== 'checklist') return;
-  const tr = closeHistory(view.state.tr);
-  if (view.state.doc.childCount === 1) {
-    // doc 的内容约束是 wf_block+：删掉唯一的块会得到非法文档。退化成清空这一项
-    // 并降级为普通段落，视觉上等价于「删掉这条检查项、留下一个空行」。
-    tr.setNodeMarkup(pos, undefined, { ...node.attrs, id: uuid(), kind: 'paragraph', level: null,
-      checked: null, checklist: null, listStart: null, align: null });
-    tr.delete(pos + 1, pos + 1 + node.content.size);
-    tr.setSelection(TextSelection.near(tr.doc.resolve(pos + 1)));
-  } else {
-    tr.delete(pos, pos + node.nodeSize);
-  }
+  const rows = documentRows(view.state.doc).filter(row => row.pos !== pos).map(row => row.node);
+  const tr = replaceDocumentRows(closeHistory(view.state.tr), rows);
   view.dispatch(tr.scrollIntoView());
   view.focus();
-}
-
-// 块拖拽重排：块把手同时充当拖拽源。刻意不用 HTML5 DnD —— gutter 是 button，
-// button() 的 mousedown preventDefault 会压掉原生 dragstart；也不复用
-// handleDOMEvents.drop，那条通道专供宿主文件拖入。移动只在 pointerup 提交一次，
-// 期间不改文档，NodeView 不会被重建，指示线坐标始终对应同一份 DOM。
-const DRAG_THRESHOLD = 4;
-let dragClickGuardUntil = 0;
-const consumeDragClick = () => {
-  const swallow = Date.now() < dragClickGuardUntil;
-  dragClickGuardUntil = 0;
-  return swallow;
-};
-function blockRects() {
-  return Array.from(view.dom.querySelectorAll('[data-wf-block]')).map(element => {
-    const rect = element.getBoundingClientRect();
-    return { top: rect.top, bottom: rect.bottom, left: rect.left, right: rect.right };
-  });
-}
-function updateDropIndicator(state, y) {
-  const target = dropTarget(blockRects(), y);
-  if (!target) { dropIndicator.hidden = true; state.target = null; return; }
-  state.target = target.index;
-  // 放回原位（自己前面 / 紧跟自己后面）是 no-op，不画线以免误导。
-  const noop = target.index === state.fromIndex || target.index === state.fromIndex + 1;
-  dropIndicator.hidden = noop;
-  if (noop) return;
-  dropIndicator.style.top = `${Math.round(target.lineY)}px`;
-  dropIndicator.style.left = `${Math.round(target.left - 4)}px`;
-  dropIndicator.style.width = `${Math.max(24, Math.round(target.right - target.left + 8))}px`;
-}
-function applyBlockMove(state) {
-  if (!view || state.target == null) return;
-  // 按块 id 重新定位：拖拽期间若宿主同步过文档，索引可能已经偏移。
-  const from = view.state.doc.content.content.findIndex(node => node.attrs.id === state.blockId);
-  if (from < 0) return;
-  const tr = moveBlock(view.state, from, state.target);
-  if (!tr) return;
-  view.dispatch(tr);
-  view.focus();
-}
-function cancelDrag(commit = false) {
-  if (!drag) return;
-  const state = drag; drag = null;
-  state.handle.removeEventListener('pointermove', state.onMove);
-  state.handle.removeEventListener('pointerup', state.onUp);
-  state.handle.removeEventListener('pointercancel', state.onCancel);
-  try { state.handle.releasePointerCapture(state.pointerId); } catch (_) {}
-  state.source.classList.remove('wf-drag-source');
-  document.body.classList.remove('wf-dragging');
-  dropIndicator.hidden = true;
-  // 拖完紧跟的 click 不该再打开块菜单；超时自动失效，避免吃掉下一次正常点击。
-  if (state.moved) dragClickGuardUntil = Date.now() + 300;
-  if (commit && state.moved) applyBlockMove(state);
-}
-function startBlockDrag(event, blockView) {
-  if (!editable() || !view || drag || event.button !== 0 || event.isPrimary === false) return;
-  const pos = blockView.getPos();
-  if (typeof pos !== 'number') return;
-  const nodes = view.state.doc.content.content;
-  let fromIndex = -1, offset = 0;
-  for (let i = 0; i < nodes.length; i++) {
-    if (offset === pos) { fromIndex = i; break; }
-    offset += nodes[i].nodeSize;
-  }
-  if (fromIndex < 0 || nodes.length < 2) return;
-  const handle = blockView.gutter;
-  const state = {
-    handle, pointerId: event.pointerId, startX: event.clientX, startY: event.clientY, lastY: event.clientY,
-    fromIndex, blockId: nodes[fromIndex].attrs.id, target: null, moved: false, source: blockView.dom,
-  };
-  state.onMove = e => {
-    if (drag !== state || e.pointerId !== state.pointerId) return;
-    if (!state.moved && Math.hypot(e.clientX - state.startX, e.clientY - state.startY) < DRAG_THRESHOLD) return;
-    e.preventDefault();
-    if (!state.moved) {
-      state.moved = true;
-      // 只在真正进入拖拽时才收菜单：单击把手照旧由 click 打开块菜单，
-      // 不能多发一次 popupChanged 让原生面板闪一下。
-      closePopups();
-      document.body.classList.add('wf-dragging');
-      state.source.classList.add('wf-drag-source');
-    }
-    state.lastY = e.clientY;
-    updateDropIndicator(state, e.clientY);
-  };
-  state.onUp = e => { if (drag === state && e.pointerId === state.pointerId) cancelDrag(true); };
-  state.onCancel = () => {
-    if (drag !== state) return;
-    cancelDrag(false);
-    pointerSelecting = false; updateToolbar();
-  };
-  drag = state;
-  try { handle.setPointerCapture(event.pointerId); } catch (_) { drag = null; return; }
-  handle.addEventListener('pointermove', state.onMove);
-  handle.addEventListener('pointerup', state.onUp);
-  handle.addEventListener('pointercancel', state.onCancel);
 }
 
 class BlockView {
   constructor(node, _, getPos) {
     this.node = node; this.getPos = getPos;
     this.dom = document.createElement('div'); this.dom.dataset.wfBlock = '';
-    this.gutter = button('⋮⋮', '段落操作', () => { if (!consumeDragClick()) showBlockMenu(this); });
-    this.gutter.className = 'wf-block-handle';
-    this.gutter.addEventListener('pointerdown', event => startBlockDrag(event, this));
     this.marker = button('', '切换检查项', () => {
       if (!editable() || this.node.attrs.kind !== 'checklist') return;
       const checked = !this.node.attrs.checked;
       view.dispatch(closeHistory(view.state.tr).setNodeMarkup(getPos(), undefined, { ...this.node.attrs, checked,
         checklist: { ...(this.node.attrs.checklist || {}), completedAt: checked ? nativeTime() : null } }));
     }); this.marker.className = 'wf-marker';
-    this.contentDOM = document.createElement('div'); this.contentDOM.className = 'wf-block-content';
+    const tag = node.type.name === 'heading' ? node.type.spec.toDOM(node)[0] : 'div';
+    this.contentDOM = document.createElement(tag); this.contentDOM.className = 'wf-block-content';
     this.reminder = button('♧', '设置检查项提醒', () => {
       if (!editable()) return;
       const rect = this.reminder.getBoundingClientRect();
@@ -647,15 +799,15 @@ class BlockView {
     this.deleteButton = button('', '删除检查事项', () => deleteChecklistBlock(this));
     this.deleteButton.className = 'wf-delete';
     this.deleteButton.innerHTML = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 4h11M6 4V2.4h4V4M4.2 4l.65 9.1h6.3L11.8 4M6.5 6.6v4.4M9.5 6.6v4.4"/></svg>';
-    this.dom.append(this.gutter, this.marker, this.contentDOM, this.reminder, this.deleteButton); this.update(node);
+    this.dom.append(this.marker, this.contentDOM, this.reminder, this.deleteButton); this.update(node);
   }
   update(node) {
-    if (node.type.name !== 'wf_block') return false;
+    if (node.type !== this.node.type || (node.type.name === 'heading' && node.attrs.level !== this.node.attrs.level)) return false;
     this.node = node;
     const attrs = node.attrs;
     if (this.boundID !== attrs.id) { if (this.boundID) markerRegistry.delete(this.boundID); this.boundID = attrs.id; }
     if (attrs.id) markerRegistry.set(attrs.id, this.marker);
-    this.dom.dataset.blockId = attrs.id || ''; this.dom.dataset.kind = attrs.kind;
+    applyBlockDOMAttrs(this.dom, attrs);
     this.dom.className = `wf-block wf-${attrs.kind}${attrs.checked ? ' wf-checked' : ''}${emptyBlock(node) ? ' wf-is-empty' : ''}`;
     this.dom.style.setProperty('--indent', attrs.indentLevel || 0);
     this.dom.style.textAlign = attrs.align || 'left';
@@ -667,8 +819,6 @@ class BlockView {
     this.marker.setAttribute('role', attrs.kind === 'checklist' ? 'checkbox' : 'presentation');
     this.marker.setAttribute('aria-checked', String(!!attrs.checked));
     this.marker.setAttribute('aria-label', `${attrs.checked ? '取消完成' : '完成'}：${node.textContent || '空白检查项'}`);
-    this.gutter.textContent = node.content.size === 0 ? '+' : attrs.kind === 'heading' ? `H${attrs.level}` : '⋮⋮';
-    this.gutter.hidden = !editable();
     this.reminder.hidden = !editable() || attrs.kind !== 'checklist' || !settings.checklistReminders;
     this.reminder.classList.toggle('has-reminder', attrs.checklist?.reminderAt != null);
     // 只依赖同步的 attrs.kind。不能挂 editable()：NodeView 首次构造可能早于
@@ -789,7 +939,7 @@ function updateNumbering() {
   const doc = view.state.doc;
   if (numberedDocument === doc) return;
   numberedDocument = doc;
-  const nodes = doc.content.content, blocks = nodes.map(node => node.attrs), numbers = listNumbers(blocks);
+  const nodes = documentRows(doc).map(({ node }) => node), blocks = nodes.map(node => node.attrs), numbers = listNumbers(blocks);
   // 编号向后传播：只有第一个节点变化的块及其之后的编号才可能改动。
   let firstChanged = -1;
   for (let index = 0; index < nodes.length; index++) {
@@ -812,12 +962,58 @@ function updateNumbering() {
 }
 const toolbar = document.createElement('div'); toolbar.id = 'wf-selection'; toolbar.hidden = true;
 document.body.append(toolbar);
+// 选区高亮层：WebKit 的 ::selection 绘制在块边界/自绘元素/按钮上行为不一致
+// （黑块、两种深浅、白缺口、突出块——修不胜修）。改为自绘：原生选区全部
+// 透明，这个绝对定位图层按选区的行矩形 + 块间隙补条画底色，单次绘制、
+// 与元素类型无关。图层在 body 里排在 #root 之前，正文压在它上面。
+const selectionLayer = document.createElement('div'); selectionLayer.id = 'wf-selection-layer'; selectionLayer.hidden = true;
+document.body.prepend(selectionLayer);
+function updateSelectionLayer() {
+  // 文档选区为空时收起。失焦后仍绘制编辑器保留的选区。
+  if (!view || loading || view.state.selection.empty || view.state.selection instanceof NodeSelection) {
+    selectionLayer.hidden = true;
+    return;
+  }
+  const { from, to } = view.state.selection;
+  const contentLeft = view.dom.firstElementChild.getBoundingClientRect().left;
+  // 按块绘制：整块选中的块直接涂块盒（padding 化后相邻块盒相接，覆盖
+  // 圆点/序号列与段落间距）；首尾部分选中的块用子范围的行矩形（文字精确，
+  // 不给未选中的行首涂色）。不依赖 DOM selection——失焦/无焦点也可绘制。
+  const rects = [];
+  view.state.doc.nodesBetween(from, to, (node, pos) => {
+    if (!node.isTextblock) return true;
+    const dom = view.nodeDOM(pos);
+    if (!dom?.getBoundingClientRect) return false;
+    const blockFrom = Math.max(from, pos + 1), blockTo = Math.min(to, pos + node.nodeSize - 1);
+    if (blockFrom > blockTo) return false;
+    if (blockFrom === pos + 1 && blockTo === pos + node.nodeSize - 1) {
+      rects.push(dom.getBoundingClientRect());
+      return false;
+    }
+    const startLoc = view.domAtPos(blockFrom, 1), endLoc = view.domAtPos(blockTo, -1);
+    const sub = document.createRange();
+    try { sub.setStart(startLoc.node, startLoc.offset); sub.setEnd(endLoc.node, endLoc.offset); }
+    catch { return false; }
+    for (const rect of Array.from(sub.getClientRects())) rects.push(rect);
+    return false;
+  });
+  const pieces = selectionPieces(rects, { contentLeft });
+  selectionLayer.hidden = pieces.length === 0;
+  selectionLayer.replaceChildren(...pieces.map(band => {
+    const div = document.createElement('div');
+    div.style.left = `${Math.round(band.left)}px`; div.style.top = `${Math.round(band.top)}px`;
+    div.style.width = `${Math.max(0, Math.round(band.width))}px`;
+    div.style.height = `${Math.max(0, Math.round(band.height))}px`;
+    return div;
+  }));
+}
 // 拖动选字期间压住浮条：selectionChanged 在拖动中持续触发，松开鼠标才算选完。
 let pointerSelecting = false;
 let dismissedToolbarSelection;
 function updateToolbar() {
   if (dismissedToolbarSelection && !view?.state.selection.eq(dismissedToolbarSelection)) dismissedToolbarSelection = undefined;
-  if (!view || view.state.selection.empty || !editable() || !settings.selectionToolbar || view.composing ||
+  if (!view || view.state.selection.empty || view.state.selection instanceof NodeSelection ||
+      !editable() || !settings.selectionToolbar || view.composing ||
       pointerSelecting || dismissedToolbarSelection) { toolbar.hidden = true; reportRegions(); return; }
   toolbar.replaceChildren();
   for (const [text, name, title] of [['B', 'bold', '加粗'], ['I', 'italic', '斜体'], ['U', 'underline', '下划线'], ['S', 'strikethrough', '删除线'], ['▰', 'highlight', '高亮']]) toolbar.append(button(text, title, () => format(name)));
@@ -871,10 +1067,10 @@ function runMenuCommand(item, range) {
   else if (item.id === 'shared.divider') command('insertDivider');
   else action('command', { id: item.id });
 }
-function showBlockMenu(blockView) {
+function showBlockMenu(position, handle) {
   if (!editable()) return;
-  const pos = blockView.getPos(); view.dispatch(view.state.tr.setSelection(TextSelection.near(view.state.doc.resolve(pos + 1))));
-  openMenu(settings.blockCommands || [], () => blockView.gutter.getBoundingClientRect(), item => runMenuCommand(item));
+  view.dispatch(view.state.tr.setSelection(TextSelection.near(view.state.doc.resolve(position))));
+  openMenu(settings.blockCommands || [], () => handle.getBoundingClientRect(), item => runMenuCommand(item));
 }
 function updateSuggestions() {
   if (!editable() || view.composing || !view.state.selection.empty) { if (popup?.query) closePopups(); return; }
@@ -920,11 +1116,10 @@ function reportHeight() {
 }
 function configure(next) {
   if (Object.keys(next).length === 1 && next.viewport) {
-    settings.viewport = next.viewport; updateToolbar(); return;
+    settings.viewport = next.viewport; updateToolbar(); updateSelectionLayer(); return;
   }
   const readOnlyChanged = Object.hasOwn(next, 'readOnly') && !!next.readOnly !== !!settings.readOnly;
   settings = { ...settings, ...next };
-  if (settings.readOnly) cancelDrag(false);
   document.body.classList.toggle('wf-grows', !!settings.grows); document.body.classList.toggle('wf-readonly', !!settings.readOnly);
   const css = document.documentElement.style;
   css.setProperty('--wf-body-size', `${settings.bodyFontSize || 14}px`);
@@ -940,18 +1135,19 @@ function configure(next) {
       attributes: { ...view.props.attributes, spellcheck: String(!!settings.spellChecking) } };
     if (readOnlyChanged) props.nodeViews = { ...view.props.nodeViews,
       wf_block: (node, owner, getPos) => new BlockView(node, owner, getPos),
+      heading: (node, owner, getPos) => new BlockView(node, owner, getPos),
+      code_block: (node, owner, getPos) => new BlockView(node, owner, getPos),
       wf_embed: (node, owner, getPos) => new EmbedView(node, owner, getPos) };
     view.setProps(props);
     view.dom.spellcheck = !!settings.spellChecking;
     for (const field of document.querySelectorAll('.wf-embed input, .wf-embed textarea')) {
       field.readOnly = !!settings.readOnly; field.spellcheck = field.tagName === 'TEXTAREA' && !!settings.spellChecking;
     }
-    const blocks = new Map(view.state.doc.content.content.map(node => [node.attrs.id, node]));
+    const blocks = new Map(documentRows(view.state.doc).map(({ node }) => [node.attrs.id, node]));
     for (const element of document.querySelectorAll('[data-wf-block]')) {
       const desc = blocks.get(element.dataset.blockId);
       if (desc) {
         element.querySelector('.wf-marker').disabled = !!settings.readOnly;
-        element.querySelector('.wf-block-handle').hidden = !!settings.readOnly;
         element.querySelector('.wf-reminder').hidden = !!settings.readOnly || !settings.checklistReminders || desc.attrs.kind !== 'checklist';
         // 与上面三项一起刷新：漏掉这一项会让首次构造时被 hidden 的删除按钮永远不再出现。
         const deleteButton = element.querySelector('.wf-delete');
@@ -959,7 +1155,7 @@ function configure(next) {
       }
     }
   }
-  reportHeight();
+  reportHeight(); scheduleOutline();
 }
 function command(name, payload = {}) {
   if (!view) return false;
@@ -974,13 +1170,15 @@ function command(name, payload = {}) {
   if (name === 'focus') { view.focus(); return true; }
   // 标题回车接力：光标落到正文第一行末尾；第一行没字时就是第一行的行首。
   if (name === 'focusFirstLine') {
-    const first = view.state.doc.firstChild, end = first ? 1 + first.content.size : 1;
+    const { node, pos } = documentRows(view.state.doc)[0];
+    const end = pos + 1 + node.content.size;
     view.dispatch(view.state.tr.setSelection(TextSelection.near(view.state.doc.resolve(end))).scrollIntoView());
     view.focus(); if (settings.grows) revealSelection(); return true;
   }
   // 标题右方向键接力：光标落到正文第一行行首。
   if (name === 'focusFirstLineStart') {
-    view.dispatch(view.state.tr.setSelection(TextSelection.near(view.state.doc.resolve(1))).scrollIntoView());
+    const { pos } = documentRows(view.state.doc)[0];
+    view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, pos + 1)).scrollIntoView());
     view.focus(); if (settings.grows) revealSelection(); return true;
   }
   // 原生差量缓存缺口时的恢复通道：作废基线并重发全量。
@@ -992,9 +1190,8 @@ function command(name, payload = {}) {
       positionForPlainOffset(view.state.doc, payload.from), positionForPlainOffset(view.state.doc, payload.to ?? payload.from)))); return true;
   }
   if (name === 'revealBlock') {
-    let position = 0;
-    for (let index = 0; index < Math.min(payload.index, view.state.doc.childCount - 1); index++) position += view.state.doc.child(index).nodeSize;
-    view.dispatch(view.state.tr.setSelection(TextSelection.near(view.state.doc.resolve(position + 1))).scrollIntoView());
+    const rows = documentRows(view.state.doc), { pos } = rows[Math.min(Math.max(0, payload.index ?? 0), rows.length - 1)];
+    view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, pos + 1)).scrollIntoView());
     if (settings.grows) revealSelection(); return true;
   }
   if (name === 'search') {
@@ -1023,7 +1220,13 @@ function command(name, payload = {}) {
     case 'color': setMark('textColor', payload.value); break;
     case 'highlight': setMark('highlightColor', payload.value); break;
     case 'link': setMark('link', payload.value); break;
-    case 'clear': { const { from, to } = view.state.selection; view.dispatch(closeHistory(view.state.tr).removeMark(from, to)); setBlock({ kind: 'paragraph', level: null, checked: null, bodySize: null, align: null, indentLevel: 0, listStart: null }); break; }
+    case 'clear': {
+      const { state } = view;
+      const tr = changeBlocks(closeHistory(state.tr), { kind: 'paragraph', level: null, checked: null,
+        bodySize: null, align: null, indentLevel: 0, listStart: null }, wholeBlockSelection(state));
+      view.dispatch(replaceTypingStyles(tr).scrollIntoView());
+      break;
+    }
     case 'insertText': insertText(payload.text); break;
     case 'insertDivider': {
       const schema = view.state.schema;
@@ -1034,16 +1237,26 @@ function command(name, payload = {}) {
     case 'insertFragment': insertFragment(payload.doc, payload); break;
     case 'replaceDocument': insertFragment(payload.doc, { ...payload, whole: true }); break;
     case 'updateEmbed': return updateEmbed(payload.id, payload.value);
-    case 'captureStyle': painter = snapshot().style; return true;
-    case 'cancelPainter': painter = undefined; return true;
+    case 'captureStyle': {
+      const { state } = view, style = snapshot().style;
+      painter = wholeBlockSelection(state).length === selectedBlocks(state).length ? style : { marks: style.marks };
+      updateUI();
+      return true;
+    }
+    case 'cancelPainter': painter = undefined; updateUI(); return true;
     case 'applyStyle': {
       const style = payload.style || painter; if (!style) return false;
-      setBlock({ kind: style.blockToken?.startsWith('h') ? 'heading' : style.blockToken === 'checked' ? 'checklist' : style.blockToken, level: Number(style.blockToken?.slice(1)) || null,
-        checked: style.blockToken === 'checked' ? true : style.blockToken === 'checklist' ? false : null,
-        align: style.align, bodySize: style.bodySize, indentLevel: style.indentLevel || 0 });
-      const { from, to } = view.state.selection; let tr = view.state.tr.removeMark(from, to);
-      for (const mark of style.marks || []) if (view.state.schema.marks[mark.type]) tr.addMark(from, to, view.state.schema.marks[mark.type].create({ value: mark.value }));
-      view.dispatch(tr); painter = undefined; break;
+      const { state } = view;
+      const tr = closeHistory(state.tr);
+      if (style.blockToken) {
+        const level = /^h[1-6]$/.test(style.blockToken) ? Number(style.blockToken.slice(1)) : null;
+        const kind = level ? 'heading' : style.blockToken === 'checked' ? 'checklist' : style.blockToken;
+        changeBlocks(tr, node => ({ kind, level, checked: kind === 'checklist' ? !!node.attrs.checked : null,
+          align: style.align, bodySize: style.bodySize, indentLevel: style.indentLevel || 0 }), wholeBlockSelection(state));
+      }
+      painter = undefined;
+      view.dispatch(replaceTypingStyles(tr, style.marks).scrollIntoView());
+      break;
     }
     default: return false;
   }
@@ -1052,19 +1265,23 @@ function command(name, payload = {}) {
 window.workfollowEditor = {
   load(packet) {
     if (!view) return false;
-    loading = true; pendingCommit = false; closePopups(); painter = undefined; cancelDrag(false);
+    loading = true; pendingCommit = false; closePopups(); painter = undefined; view.dragging = null;
     clearTimeout(ghostTimer); clearGhost(false);
     sentBlocks = null; sentOrder = null; // 基线作废：下一次提交转全量，原生同步重建块缓存
     const same = current?.documentID === packet.documentID;
     pendingHostToken = undefined; lastOperation = undefined;
-    if (!same) { syntaxCache.clear(); syntaxDocument = undefined; syntaxDecorations = undefined; }
+    compositionInput = undefined;
+    if (!same) {
+      compositionActive = false; imeCommittedAt = 0;
+      syntaxCache.clear(); syntaxDocument = undefined; syntaxDecorations = undefined;
+    }
     current = { documentID: packet.documentID, epoch: packet.epoch }; revision = 0; lastCommit = undefined;
     const doc = fromNative(view.state.schema, packet.doc);
     if (same) {
       view.updateState(view.state.apply(synchronizeDocument(view.state, doc)));
     } else view.updateState(EditorState.create({ schema: view.state.schema, doc, plugins: view.state.plugins }));
     configure(packet.settings || {}); loading = false;
-    post({ event: 'loaded', revision }); updateUI(); return true;
+    post({ event: 'loaded', revision }); updateUI(); scheduleOutline(); return true;
   },
   configure, command,
   flush() {
@@ -1074,10 +1291,12 @@ window.workfollowEditor = {
   getDoc() { return view ? toNative(view.state.doc) : null; },
   getSelection() { return view ? snapshot() : null; },
   getMenu: menuState,
+  outline: collectOutline,
   ghostState: () => ({ request: ghostRequest, anchor: view?.state.selection.head ?? -1,
     documentID: current?.documentID, epoch: current?.epoch, text: ghost.text }),
   serializeCount: getSerializeCount,
   highlightCount: () => highlightRuns, highlightAutoCount: () => highlightAutos,
+  imeLog: () => imeTrace,
   applyGhost,
   applySelection(payload) {
     if (!editable() || payload.documentID !== current.documentID || payload.epoch !== current.epoch || payload.revision !== revision) return false;
@@ -1087,12 +1306,6 @@ window.workfollowEditor = {
     else command('insertText', { text: (payload.inserting ? '\n' : '') + payload.text }); return true;
   },
 };
-// 拖拽把手是 button，焦点未必在编辑器上，Esc 必须在捕获阶段拦住；
-// 同时阻止冒泡，避免 ProseMirror 再把 escapePressed 发给宿主。
-document.addEventListener('keydown', event => {
-  if (!drag || event.key !== 'Escape') return;
-  event.preventDefault(); event.stopPropagation(); cancelDrag(false);
-}, true);
 document.addEventListener('pointerdown', event => {
   if (!event.target.closest('.wf-menu,.wf-block-handle,#wf-selection')) closePopups();
   // 工具条/菜单/块把手自身不算选字起点，否则点击浮条按钮也会压住它。
@@ -1166,25 +1379,33 @@ document.addEventListener('pointerup', () => {
   // 选区完成：松开时浮条才允许出现（拖动中 selectionChanged 已被压住，
   // 最后一帧定型后不再触发 selectionChanged，需要这里显式刷新）。
   if (pointerSelecting) { pointerSelecting = false; updateToolbar(); }
-  if (painter && view && !view.state.selection.empty) command('applyStyle');
+  if (painter && view && !view.state.selection.empty && !(view.state.selection instanceof NodeSelection)) command('applyStyle');
 });
-window.addEventListener('resize', () => { paintMenu(); updateToolbar(); reportHeight(); });
+window.addEventListener('resize', () => { paintMenu(); updateToolbar(); updateSelectionLayer(); reportHeight(); });
 window.addEventListener('scroll', () => {
-  // 指示线用视口坐标，滚动后要按同一指针位置重算，否则线会停在旧位置。
-  if (drag?.moved) updateDropIndicator(drag, drag.lastY);
   if (popup && typeof popup.anchor === 'function') paintMenu(); else closePopups();
-  if (view && !view.state.selection.empty) updateToolbar();
+  if (view && !view.state.selection.empty) { updateToolbar(); updateSelectionLayer(); }
 }, true);
 async function boot() {
   try {
     editor = await Editor.make().config(ctx => {
       ctx.set(rootCtx, document.getElementById('root'));
       ctx.set(defaultValueCtx, { type: 'json', value: { type: 'doc', content: [{ type: 'wf_block', attrs: { id: uuid() } }] } });
-      ctx.set(editorViewOptionsCtx, { attributes: { role: 'textbox', 'aria-label': '正文编辑器', 'aria-multiline': 'true', spellcheck: 'false' } });
-      ctx.set(nodeViewCtx, [['wf_block', (node, owner, getPos) => new BlockView(node, owner, getPos)], ['wf_embed', (node, owner, getPos) => new EmbedView(node, owner, getPos)]]);
+      ctx.set(editorViewOptionsCtx, {
+        attributes: { role: 'textbox', 'aria-label': '正文编辑器', 'aria-multiline': 'true', spellcheck: 'false' },
+        dispatchTransaction(transaction) {
+          const state = this.state;
+          this.updateState(state.apply(normalizeCompositionEdit(state, transaction)));
+        },
+      });
+      configureBlockControls(ctx, showBlockMenu);
+      const blockView = (node, owner, getPos) => new BlockView(node, owner, getPos);
+      ctx.set(nodeViewCtx, [['wf_block', blockView], ['heading', blockView], ['code_block', blockView],
+        ['wf_embed', (node, owner, getPos) => new EmbedView(node, owner, getPos)]]);
     }).use(schemaPlugins()).use([historyProviderConfig, historyProviderPlugin])
+      .use(block).use($prose(() => dropCursor({ color: false, class: 'wf-drop-cursor', width: 2 })))
       .use($prose(markdownRules)).use(integration).create();
-    view = editor.ctx.get(editorViewCtx); new ResizeObserver(reportHeight).observe(document.getElementById('root'));
+    view = editor.ctx.get(editorViewCtx); new ResizeObserver(() => { reportHeight(); scheduleOutline(); }).observe(document.getElementById('root'));
     post({ event: 'ready' }); reportHeight();
   } catch (error) { console.error(error); post({ event: 'error', message: String(error) }); }
 }

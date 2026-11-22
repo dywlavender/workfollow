@@ -6,34 +6,39 @@ body { overflow-y:auto; }
 body.wf-grows { height:auto; overflow:hidden; }
 #root { padding:6px 8px 6px 5px; min-height:56px; }
 .milkdown,.ProseMirror { outline:none; }
-/* 跨段落选区时 WebKit 会在块边界补画一条横带让选区连续，但它从容器左边缘
-   起算，会伸进 20pt 行首沟槽。把容器左边缘移到文字起点、沟槽改由块外负偏移
-   承载：横带保留且左端正好落在文字起点，也不必为遮挡层匹配主题画布色。 */
-.ProseMirror { font-size:var(--wf-body-size); line-height:1.5; min-height:44px; overflow-wrap:anywhere; white-space:pre-wrap; word-break:normal; margin-left:20px; }
+.ProseMirror { font-size:var(--wf-body-size); line-height:1.5; min-height:44px; overflow-wrap:anywhere; white-space:pre-wrap; word-break:normal; --wf-gutter-width:20px; padding-left:var(--wf-gutter-width); }
 .ProseMirror-focused { outline:none; }
-.wf-block { position:relative; padding-left:calc(var(--indent,0)*20px); margin:0 0 var(--wf-paragraph-spacing) 0; min-height:22px; }
-.wf-block:last-child { margin-bottom:0; }
+/* 块间距用 padding 而不是 margin：margin 区域 WebKit 永不绘制选区（露出
+   编辑器底色，形成第二种色的横带）；padding 属于块盒，高亮层的块矩形
+   一并盖住。 */
+.wf-block { position:relative; padding-left:calc(var(--indent,0)*20px); padding-bottom:var(--wf-paragraph-spacing); min-height:22px; }
+.wf-block[data-wf-last] { padding-bottom:0; }
+.wf-list, .wf-list > li { list-style:none; padding:0; margin:0; }
 .wf-block-content { min-height:1.6em; outline:none; }
-.wf-is-empty .wf-block-content:before { content:attr(data-placeholder); color:var(--wf-muted); pointer-events:none; position:absolute; }
-.wf-block:not(:first-child) .wf-block-content:before { content:''; }
-.wf-block-handle { position:absolute; left:calc(var(--wf-marker-left,0px) - 20px); top:1px; width:16px; height:22px; padding:0; opacity:0; color:var(--wf-muted); font-size:10px; }
-.wf-block:hover>.wf-block-handle,.wf-is-empty>.wf-block-handle { opacity:1; }
-.wf-heading>.wf-block-content { font-weight:700; line-height:1.6; }
-.wf-heading { margin-bottom:8px; }
-.wf-marker { display:none; position:absolute; left:calc(var(--indent,0)*20px); top:1px; padding:0; font-size:inherit; line-height:inherit; width:17px; text-align:left; }
-.wf-bullet,.wf-ordered,.wf-quote { margin-bottom:2px; }
+.ProseMirror > .wf-paragraph.wf-is-empty:first-child > .wf-block-content:before { content:attr(data-placeholder); color:var(--wf-muted); pointer-events:none; position:absolute; }
+.wf-block-handle { position:absolute; width:16px; height:22px; padding:0; color:var(--wf-muted); font-size:10px; display:grid; place-items:center; z-index:2; }
+.wf-block-handle > svg { width:16px; height:16px; pointer-events:none; }
+.wf-block-handle:not([data-show=true]) { visibility:hidden; }
+.wf-heading>.wf-block-content { margin:0; font-weight:700; line-height:1.6; }
+.wf-heading { padding-bottom:8px; }
+/* marker 选区盒必须与文字行盒像素一致（top:0 + height/line-height 18px）：
+   marker 放开选区绘制后，它的 ::selection 矩形若和行的文字选区矩形差 1px，
+   就会在圆点/序号下露出突出的小色块（用户截图）。checklist 用自己的
+   checkbox 尺寸覆盖（在后面的规则里）。 */
+.wf-marker { display:none; position:absolute; left:calc(var(--indent,0)*20px); top:0; height:18px; line-height:18px; padding:0; font-size:inherit; width:17px; text-align:left; }
+.wf-bullet,.wf-ordered,.wf-quote { padding-bottom:2px; }
 .wf-bullet,.wf-ordered,.wf-quote { font-size:14px; line-height:18px; }
 .wf-bullet>.wf-block-content,.wf-ordered>.wf-block-content { margin-left:17px; }
 .wf-bullet>.wf-marker,.wf-ordered>.wf-marker { display:block; }
 /* 行尾操作区常驻预留两个按钮位（删除 22pt + 铃铛 22pt + 间距）。
    固定预留而不按铃铛显隐切换：NodeView 首次构造可能早于 bridge 配置，
    且 hover 只切 opacity，文字不会因悬停重排（布局跳动契约）。 */
-.wf-checklist { --wf-checklist-line-height:18px; --wf-checkbox-size:17px; font-size:14px; line-height:var(--wf-checklist-line-height); margin-bottom:19px; padding-right:50px; }
+.wf-checklist { --wf-checklist-line-height:18px; --wf-checkbox-size:17px; font-size:14px; line-height:var(--wf-checklist-line-height); padding-bottom:19px; padding-right:50px; }
 .wf-checklist>.wf-block-content { margin-left:24px; }
 .wf-checklist>.wf-marker { display:grid; place-items:center; top:calc((var(--wf-checklist-line-height) - var(--wf-checkbox-size))/2); width:var(--wf-checkbox-size); height:var(--wf-checkbox-size); border:1.5px solid var(--wf-border); border-radius:4px; line-height:1; font-size:13px; cursor:pointer; }
 .wf-checked>.wf-marker { color:white; background:var(--wf-accent); border-color:var(--wf-accent); }
 .wf-checked>.wf-block-content { color:var(--wf-muted); text-decoration:line-through; }
-.wf-checklist:after { content:''; position:absolute; left:24px; right:0; bottom:-9px; height:1px; background:var(--wf-border); opacity:.45; }
+.wf-checklist:after { content:''; position:absolute; left:24px; right:0; bottom:9px; height:1px; background:var(--wf-border); opacity:.45; }
 .wf-reminder { position:absolute; right:26px; top:1px; width:22px; height:22px; padding:0; color:var(--wf-muted); opacity:0; }
 .wf-block:hover>.wf-reminder,.wf-reminder.has-reminder { opacity:1; }
 .wf-reminder.has-reminder { color:var(--wf-accent); }
@@ -46,7 +51,11 @@ body.wf-grows { height:auto; overflow:hidden; }
 .wf-readonly .wf-delete { display:none; }
 .wf-quote>.wf-block-content { border-left:2px solid var(--wf-border); padding-left:14px; }
 .wf-code>.wf-block-content { background:var(--wf-fill); border:1px solid var(--wf-border); border-radius:6px; padding:7px 12px; font:13px/1.5 'SFMono-Regular',Menlo,monospace; tab-size:4; white-space:pre-wrap; }
-.wf-code { margin-bottom:2px; }
+.wf-code { min-height:0; padding-bottom:0; }
+.wf-code[data-code-start=false]>.wf-block-content { border-top:0; border-top-left-radius:0; border-top-right-radius:0; padding-top:0; }
+.wf-code[data-code-end=false]>.wf-block-content { border-bottom:0; border-bottom-left-radius:0; border-bottom-right-radius:0; padding-bottom:0; }
+.wf-code[data-code-end=true]:not([data-wf-last]) { padding-bottom:var(--wf-paragraph-spacing); }
+.wf-code.wf-is-empty>.wf-block-content:before { content:''; }
 .wf-divider>.wf-block-content { border-top:1px solid var(--wf-border); font-size:0; min-height:10px; margin-top:10px; }
 .wf-divider { min-height:22px; }
 .wf-empty-run { font-size:0; line-height:0; }
@@ -88,16 +97,33 @@ button:hover { background:var(--wf-fill); } button:disabled { cursor:default; }
 .wf-inline-date-reminded::after { content:"♧"; color:var(--wf-reminder-ink, var(--wf-accent)); font-size:.68em; margin-left:2px; vertical-align:.1em; }
 .wf-ghost { color:var(--wf-muted); opacity:.7; pointer-events:none; user-select:none; }
 
-/* 块拖拽重排：把手兼作拖拽源；指示线固定定位，画在两块共用的间隙里。 */
-.wf-block-handle { cursor:grab; user-select:none; -webkit-user-select:none; -webkit-user-drag:none; touch-action:none; }
-/* 块外操作件（序号/提醒/删除/图片缩放/表格增删）不参与选区：跨行拖选的 DOM
-   range 会途经这些元素，WebKit 可能把字形也画上选区底色；直选由 user-select
-   拦下，跨块 range 途经时再由 ::selection 透明兜底。color 必须继承，否则
-   WebKit 默认选中色会把字形涂白。复制走文档模型，与此无关。 */
+/* 选区绘制全部交给 #wf-selection-layer（见 editor.js）：WebKit 的原生
+   ::selection 在块边界/自绘元素/按钮上的绘制行为不一致——黑块（失焦时的
+   隐藏选区样式）、两种深浅（容器 + 行内双层叠加）、白缺口（user-select:none
+   不绘制）、突出块（marker 选区盒与行盒差 1px）——修不胜修，一律透明，
+   底色由高亮层单次绘制。color 必须继承，否则默认选中色会把字形涂白。
+   图层在 body 里排在 #root 之前，#root 抬进 z-index:1 的层叠上下文压住它。 */
+.ProseMirror::selection, .ProseMirror ::selection, .ProseMirror-hideselection *::selection { background:transparent; color:inherit; }
+.ProseMirror-hideselection { caret-color:transparent; }
+/* 必须 absolute 而非 fixed：fixed 强制合成，叠在其上的 #root 会被提升为
+   合成层，长文档下整层尺寸超出 WebKit 栅格上限、精度被钳制，正文整体发糊
+   （选区存在期间一直糊）。absolute 不触发合成；坐标为文档坐标，editor.js
+   补滚动偏移。 */
+#wf-selection-layer { position:absolute; inset:0; pointer-events:none; z-index:0; }
+#wf-selection-layer div { position:absolute; background:var(--wf-selection-tint); border-radius:2px; }
+:root { --wf-selection-tint: rgba(99,137,245,.32); }
+:root[data-appearance=dark] { --wf-selection-tint: rgba(122,150,240,.4); }
+#root { position:relative; z-index:1; }
+/* 原子节点（附件/表格/公式图）点选时的视觉反馈：ProseMirror 会在选中的
+   atom 节点 DOM 上加 .ProseMirror-selectednode，未样式化时点击附件毫无反应。 */
+.ProseMirror-selectednode { outline:2px solid var(--wf-accent); outline-offset:2px; border-radius:4px; }
+
+.wf-block-handle { cursor:grab; user-select:none; -webkit-user-select:none; -webkit-user-drag:element; }
+/* 块外操作件（圆点/序号/复选框/提醒/删除/图片缩放/表格增删）全部
+   user-select:none：none 内容 WebKit 直接不绘制选区，且 marker 可选中会
+   破坏 IME 组合流（回车新增回归）。圆点/序号列的选区底色改由高亮层的
+   块矩形覆盖（editor.js updateSelectionLayer 对整块选中的块把左缘扩到
+   块盒左缘），白缺口与突出块由同一机制消除。 */
 .wf-marker,.wf-reminder,.wf-delete,.wf-image-resize,.wf-embed-controls { user-select:none; -webkit-user-select:none; }
-.wf-block-handle::selection,.wf-marker::selection,.wf-reminder::selection,.wf-delete::selection,.wf-image-resize::selection,.wf-embed-controls::selection { background:transparent; color:inherit; }
-body.wf-dragging, body.wf-dragging * { user-select:none!important; -webkit-user-select:none!important; cursor:grabbing!important; }
-.wf-block.wf-drag-source { opacity:.4; }
-#wf-drop-indicator { position:fixed; z-index:110; height:2px; border-radius:1px; background:var(--wf-accent); pointer-events:none; }
-#wf-drop-indicator:before { content:''; position:absolute; left:-3px; top:-3px; width:8px; height:8px; border-radius:50%; background:var(--wf-accent); }
-.wf-readonly .wf-block-handle { cursor:default; }
+.wf-block-handle::selection,.wf-reminder::selection,.wf-delete::selection,.wf-image-resize::selection,.wf-embed-controls::selection { background:transparent; color:inherit; }
+.wf-drop-cursor { border-radius:1px; background:var(--wf-accent); }

@@ -75,6 +75,7 @@ final class InspectorWalkthroughTests: XCTestCase {
         try capture(window, "04-after-deadline")
 
         let body = try MilkdownTestSupport.editor(in: host, id: id)
+        try MilkdownTestSupport.hoverBlock(body)
         try MilkdownTestSupport.script(body, "document.querySelector('.wf-block-handle').click()")
         try capture(window, "05-block-menu")
         try MilkdownTestSupport.script(body, "document.body.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}))")

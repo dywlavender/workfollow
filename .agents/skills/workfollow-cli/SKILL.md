@@ -35,7 +35,8 @@ App 内对话会提供 `WORKFOLLOW_CLI` 和 `WORKFOLLOW_APP` 环境变量，优�
 - 列表默认返回元数据。按关键词、清单或文件夹缩小范围，再按 ID `get` 读取需要的正文。
 - 修改、追加、完成或恢复现有待办或笔记前，使用 `get` 返回的 `version`。遇到 `version_conflict` 重新读取，结合最新内容执行用户原意。只改分组也需要最新版本。
 - 使用 `--json`，读取返回的 `ok`；只有 `ok=true` 才表示写入已保存。向用户提供实际返回的记录链接。
-- 长正文写入 UTF-8 临时文件，再用 `--content-file`；`--content-file -` 接收标准输入。正文按纯文本保存，Markdown 标记会保持字面形式。追加保留已有段落格式。
+- 长正文写入 UTF-8 临时文件，再用 `--content-file`；`--content-file -` 接收标准输入。笔记 `create/update/append` 写入 Markdown 时必须加 `--format markdown`，将标题、列表、引用、行内样式、代码块和管道表格转为可编辑格式；不指定或使用 `--format text` 时仍按纯文本保存，仅使用 `.md` 扩展名不会解析。表格单元格保存显示文字，不保留单元格内样式。
+- `note get` 的 `content` 是正文纯文本投影，不是 Markdown 源码；回读文字一致不能证明格式正确。不要把富文本笔记的 `content` 原样全量写回以免丢失格式；补充内容用 `note append --format markdown`，只转换新增部分并保留原有格式。
 - `--date` 是安排日期，`--due` 是独立的截止日期；支持 YYYY-MM-DD 和带时区 ISO8601。优先级为 none、low、medium、high。
 - 安排时间不等于提醒。用户明确要求提醒时，同时设置安排日期和 `--reminder ISO8601`，或使用 `--reminder-offsets 0`（准时）、`-10,0`（提前十分钟及准时）。不要仅保存日期后声称提醒已经设置。更新时 `--clear-reminder` 清除提醒。
 - 重复任务使用 `--repeat daily|weekly|monthly|yearly|weekdays|weekends`，可带 `--repeat-interval N`、`--repeat-weekdays 2,4`（1=周日，2=周一）、`--repeat-until DATE`、`--repeat-count N`；需要明确的 `--date` 起点。重复提醒优先使用相对偏移。更新时 `--clear-repeat` 取消重复。成功后从返回值核对 reminder、reminderOffsets 和 repeat，不猜测是否生效。
@@ -57,13 +58,13 @@ App 内调用（路径由 App 注入）：
 "$WORKFOLLOW_CLI" task add --title "整理周会纪要" --priority high --app "$WORKFOLLOW_APP" --json
 ```
 
-以下使用已加入 PATH 的 CLI；正文按纯文本组织，不用 Markdown 标记冒充富文本格式：
+以下使用已加入 PATH 的 CLI；笔记 Markdown 显式指定格式，待办正文仍用纯文本：
 
 ```sh
 workfollowctl task add --title "整理周会纪要" --priority high --json
-workfollowctl note create --title "周会纪要" --content-file /tmp/minutes.txt --json
+workfollowctl note create --title "周会纪要" --content-file /tmp/minutes.md --format markdown --json
 workfollowctl note get --id RECORD_ID --json
-workfollowctl note append --id RECORD_ID --version VERSION --content-file /tmp/addition.txt --json
+workfollowctl note append --id RECORD_ID --version VERSION --content-file /tmp/addition.md --format markdown --json
 workfollowctl group create --name "工作" --json
 workfollowctl list create --name "项目 A" --group "工作" --json
 workfollowctl section create --list "项目 A" --title "待处理" --json

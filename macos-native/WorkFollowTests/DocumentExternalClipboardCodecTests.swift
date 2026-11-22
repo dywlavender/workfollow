@@ -25,6 +25,139 @@ final class DocumentExternalClipboardCodecTests: XCTestCase {
         XCTAssertEqual(value.document.blocks.last?.plainText, "")
     }
 
+    func testMarkdownPipeTableUsesDisplayTextAndKeepsSurroundingParagraphs() throws {
+        let markdown = "前段\r\n\r\n| **名称** | `字段` | [说明](https://example.test) |\r\n"
+            + "| :--- | :---: | ---: |\r\n| *项目* | `a * b` | ~~旧~~ |\r\n\r\n尾段\r\n"
+        let value = try XCTUnwrap(DocumentExternalClipboardCodec.fragment(fromMarkdown: markdown))
+        XCTAssertEqual(value.document.blocks.map(\.kind), Array(repeating: .paragraph, count: 6))
+        XCTAssertEqual(value.document.plainText, "前段\n\n\u{FFFC}\n\n尾段\n")
+        let block = value.document.blocks[2]
+        XCTAssertEqual(block.runs.count, 1)
+        let run = try XCTUnwrap(block.runs.first)
+        XCTAssertEqual(run.text, "\u{FFFC}")
+        XCTAssertTrue(run.marks.isEmpty)
+        XCTAssertEqual(try XCTUnwrap(run.table).rows,
+            [["名称", "字段", "说明"], ["项目", "a * b", "旧"]])
+        XCTAssertTrue(value.startsAtParagraphBoundary)
+        XCTAssertTrue(value.endsAtParagraphBoundary)
+        XCTAssertNil(DocumentExternalClipboardCodec.fragment(fromMarkdown: markdown, destinationKind: .code))
+    }
+
+    func testMarkdownPipeTablesAllowOptionalBordersAndHeaderOnlyTables() throws {
+        for markdown in [
+            "甲 | 乙\n--- | ---\n一 | 二",
+            "| 甲 | 乙\n| --- | ---\n| 一 | 二",
+            "甲 | 乙 |\n--- | --- |\n一 | 二 |",
+            "  | 甲 | 乙 |\n   --- | ---\n  一 | 二 |"
+        ] {
+            let value = try XCTUnwrap(DocumentExternalClipboardCodec.fragment(fromMarkdown: markdown))
+            XCTAssertEqual(value.document.blocks.count, 1, markdown)
+            XCTAssertEqual(value.document.blocks.first?.runs.first?.table?.rows,
+                [["甲", "乙"], ["一", "二"]], markdown)
+        }
+        // GFM delimiters need at least one hyphen, not necessarily three.
+        let headerOnly = try XCTUnwrap(DocumentExternalClipboardCodec.fragment(fromMarkdown: "甲 | 乙\n- | :-:"))
+        XCTAssertEqual(headerOnly.document.blocks.first?.runs.first?.table?.rows, [["甲", "乙"]])
+        let singleColumn = try XCTUnwrap(DocumentExternalClipboardCodec.fragment(fromMarkdown: "| |\n| --- |\n| 值 |"))
+        XCTAssertEqual(singleColumn.document.blocks.first?.runs.first?.table?.rows, [[""], ["值"]])
+    }
+
+    func testMarkdownPipeTablePadsRaggedRowsWithoutDroppingExtraCells() throws {
+        let markdown = "| 甲 | | 丙 |\n| --- | --- | --- |\n一 || 三\n| 短 |\n"
+            + "| 多 | 二 | 三 | 不丢 |\n|||\n结束"
+        let value = try XCTUnwrap(DocumentExternalClipboardCodec.fragment(fromMarkdown: markdown))
+        XCTAssertEqual(value.document.blocks.count, 2)
+        XCTAssertEqual(value.document.blocks.first?.runs.first?.table?.rows, [
+            ["甲", "", "丙", ""], ["一", "", "三", ""], ["短", "", "", ""],
+            ["多", "二", "三", "不丢"], ["", "", "", ""]
+        ])
+        XCTAssertEqual(value.document.blocks.last?.plainText, "结束")
+    }
+
+    func testMarkdownPipeTableUnescapesPipesBeforeParsingInlineDisplayText() throws {
+        let markdown = #"""
+        | f\|oo | `code\|pipe` |
+        | --- | --- |
+        | \|edges\| | **a\|b** |
+        | [a\|b](https://example.test) | `*literal*\|value` |
+        | left | right\|
+        """#
+        let value = try XCTUnwrap(DocumentExternalClipboardCodec.fragment(fromMarkdown: markdown))
+        XCTAssertEqual(value.document.blocks.first?.runs.first?.table?.rows, [
+            ["f|oo", "code|pipe"], ["|edges|", "a|b"],
+            ["a|b", "*literal*|value"], ["left", "right|"]
+        ])
+    }
+
+    func testMarkdownPipeTableSplitsUnescapedCodePipesAndHonorsEscapeParity() throws {
+        let markdown = #"""
+        | 左 | 右 |
+        | --- | --- |
+        | `a|b` | c |
+        | `a\\|b` | c |
+        | `a\\\|b` | c |
+        """#
+        let value = try XCTUnwrap(DocumentExternalClipboardCodec.fragment(fromMarkdown: markdown))
+        // GFM splits even inside code spans; unmatched ticks remain literal.
+        XCTAssertEqual(value.document.blocks.first?.runs.first?.table?.rows, [
+            ["左", "右", ""], ["`a", "b`", "c"],
+            [#"`a\\"#, "b`", "c"], [#"a\\|b"#, "c", ""]
+        ])
+    }
+
+    func testMarkdownRejectsMalformedTableDelimitersAndNonTablePipeText() throws {
+        for markdown in [
+            "甲 | 乙\n--- | --- | ---", "甲 | 乙\n--- |", "甲 | 乙\n--- | :",
+            "甲 | 乙\n--- | --x", "甲 | 乙\n--- | -- --", "甲 | 乙\n--- | ::---",
+            "甲 | 乙\n--- | ---::", "甲 | 乙\n--- | --- trailing",
+            "普通段落\n--- | ---", "甲\\|乙\n--- | ---", "甲 | 乙\n普通 | 文字",
+            "    甲 | 乙\n    --- | ---", "\t甲 | 乙\n\t--- | ---"
+        ] {
+            XCTAssertNil(DocumentExternalClipboardCodec.fragment(fromMarkdown: markdown), markdown)
+            let value = try XCTUnwrap(DocumentExternalClipboardCodec.fragment(fromMarkdown: "# 保留\n" + markdown))
+            XCTAssertTrue(value.document.blocks.flatMap(\.runs).allSatisfy { $0.table == nil }, markdown)
+            XCTAssertEqual(value.document.plainText, "保留\n" + markdown, markdown)
+        }
+        // A pipe header followed by a regular divider still uses the old syntax.
+        let divider = try XCTUnwrap(DocumentExternalClipboardCodec.fragment(fromMarkdown: "甲 | 乙\n---"))
+        XCTAssertEqual(divider.document.blocks.map(\.kind), [.paragraph, .divider])
+        XCTAssertTrue(divider.document.blocks.flatMap(\.runs).allSatisfy { $0.table == nil })
+    }
+
+    func testMarkdownTableDoesNotConsumeFollowingFenceOrParseTablesInsideCode() throws {
+        let code = ["| **原文** | `字段` |", "| --- | --- |", #"| a\|b | c |"#, "", "```"]
+        let markdown = "甲 | 乙\n--- | ---\n````markdown|literal\n"
+            + code.joined(separator: "\n") + "\n````\n尾段"
+        let value = try XCTUnwrap(DocumentExternalClipboardCodec.fragment(fromMarkdown: markdown))
+        XCTAssertEqual(value.document.blocks.map(\.kind), [.paragraph] + Array(repeating: .code, count: 5) + [.paragraph])
+        XCTAssertEqual(value.document.blocks.first?.runs.first?.table?.rows, [["甲", "乙"]])
+        let codeBlocks = value.document.blocks.dropFirst().dropLast()
+        XCTAssertEqual(codeBlocks.map(\.plainText), code)
+        XCTAssertTrue(codeBlocks.flatMap(\.runs).allSatisfy { $0.table == nil && $0.marks.isEmpty })
+        XCTAssertEqual(value.document.blocks.last?.plainText, "尾段")
+    }
+
+    func testMarkdownTablesPreserveExistingBlockSyntaxWithPipes() throws {
+        let cases: [(String, DocumentBlockKind, String)] = [
+            ("# 标题 | 内容", .heading(1), "标题 | 内容"),
+            ("- **粗** | 项", .bullet, "粗 | 项"),
+            ("4. 四 | 项", .ordered, "四 | 项"),
+            ("  - [x] 完成 | 项", .checklist(true), "完成 | 项"),
+            ("> 引用 | 内容", .quote, "引用 | 内容")
+        ]
+        for (line, kind, text) in cases {
+            let value = try XCTUnwrap(DocumentExternalClipboardCodec.fragment(fromMarkdown:
+                "甲 | 乙\n--- | ---\n" + line + "\n"))
+            XCTAssertEqual(value.document.blocks.map(\.kind), [.paragraph, kind, .paragraph], line)
+            XCTAssertEqual(value.document.blocks[1].plainText, text, line)
+            // A block prefix cannot become the header of a new table either.
+            let notTable = try XCTUnwrap(DocumentExternalClipboardCodec.fragment(fromMarkdown:
+                line + "\n--- | ---"))
+            XCTAssertEqual(notTable.document.blocks.first?.kind, kind, line)
+            XCTAssertTrue(notTable.document.blocks.flatMap(\.runs).allSatisfy { $0.table == nil }, line)
+        }
+    }
+
     func testInlineOnlyMarkdownKeepsDestinationTypeAndPlainTextFallsThrough() throws {
         XCTAssertNil(DocumentExternalClipboardCodec.fragment(fromMarkdown: "普通文字\n另一行"))
         let value = try XCTUnwrap(DocumentExternalClipboardCodec.fragment(fromMarkdown: "**加粗**"))

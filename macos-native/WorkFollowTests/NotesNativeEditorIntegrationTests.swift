@@ -68,6 +68,152 @@ final class NotesNativeEditorIntegrationTests: XCTestCase {
         XCTAssertTrue((window.firstResponder as? NSView)?.isDescendant(of: editor.webView) == true || window.firstResponder === editor.webView)
     }
 
+    func testOfficialBlockHandleOpensHeadingMenuAndMovesOneNestedChecklistRow() throws {
+        let heading = DocumentBlock(kind: .heading(2), runs: [.init(text: "项目进展")])
+        let parent = DocumentBlock(kind: .bullet, runs: [.init(text: "评审清单")])
+        let first = DocumentBlock(kind: .checklist(false), runs: [.init(text: "核对正文")], indentLevel: 1)
+        let reminder = ChecklistItemMeta(reminderAt: Date(timeIntervalSinceReferenceDate: 9000), allDay: true)
+        let second = DocumentBlock(kind: .checklist(true), runs: [.init(text: "发送纪要")], indentLevel: 1, checklist: reminder)
+        let tail = DocumentBlock(kind: .paragraph, runs: [.init(text: "保留后文")])
+        let original = NativeDocument(blocks: [heading, parent, first, second, tail])
+        let environment = fixture()
+        let notes = environment.notesWorkspace
+        notes.create()
+        let id = try XCTUnwrap(notes.selectedID)
+        notes.edit(id) { $0.title = "拖动段落测试"; $0.document = original }
+        let host = host(environment)
+        let window = InspectorPanelTestSupport.ownerWindow(for: host, width: 1100, height: 720)
+        defer { window.close() }
+        let view = try editor(in: host)
+        try MilkdownTestSupport.hoverBlock(view)
+        XCTAssertEqual(try MilkdownTestSupport.script(view, "!!document.querySelector('.wf-block-handle > .icon-tabler-h-2')") as? Bool, true)
+        try MilkdownTestSupport.script(view, "document.querySelector('.wf-block-handle').click()")
+        try MilkdownTestSupport.wait("二级标题的段落菜单未出现") { view.menuPanel?.isVisible == true }
+        try MilkdownTestSupport.chooseMenu(view, title: "三级标题")
+        XCTAssertEqual(view.document.blocks.first?.kind, .heading(3))
+        try MilkdownTestSupport.command(view, "undo")
+        XCTAssertEqual(view.document, original)
+
+        try MilkdownTestSupport.hoverBlock(view, at: 3)
+        let drag = try XCTUnwrap(MilkdownTestSupport.script(view, """
+            (() => {
+              const handle = document.querySelector('.wf-block-handle');
+              const target = document.querySelectorAll('.wf-checklist')[0];
+              const rect = target.getBoundingClientRect();
+              const source = handle.getBoundingClientRect();
+              const point = { clientX: source.left + source.width / 2, clientY: source.top + source.height / 2 };
+              const destination = { clientX: point.clientX, clientY: rect.top + 5 };
+              const dataTransfer = new DataTransfer();
+              const event = (type, coords) => new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer, ...coords });
+              handle.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0, ...point }));
+              handle.dispatchEvent(event('dragstart', point));
+              const draggedText = dataTransfer.getData('text/plain');
+              const hit = document.elementFromPoint(destination.clientX, destination.clientY);
+              const gutterHitsEditor = !!hit?.closest('.ProseMirror');
+              hit?.dispatchEvent(event('dragover', destination));
+              const hasDropCursor = !!document.querySelector('.wf-drop-cursor');
+              hit?.dispatchEvent(event('drop', destination));
+              handle.dispatchEvent(event('dragend', destination));
+              return { draggedText, gutterHitsEditor, hasDropCursor, draggable: handle.draggable };
+            })()
+            """) as? [String: Any])
+        XCTAssertEqual(drag["draggable"] as? Bool, true)
+        XCTAssertEqual((drag["draggedText"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), "发送纪要")
+        XCTAssertEqual(drag["gutterHitsEditor"] as? Bool, true)
+        XCTAssertEqual(drag["hasDropCursor"] as? Bool, true)
+        try MilkdownTestSupport.wait("检查项调整顺序后未写回笔记") {
+            notes.notes.first { $0.id == id }?.document.blocks.map(\.id) == [heading.id, parent.id, second.id, first.id, tail.id]
+        }
+        XCTAssertEqual(view.document.blocks, [heading, parent, second, first, tail])
+        try MilkdownTestSupport.command(view, "undo")
+        XCTAssertEqual(view.document, original)
+    }
+
+    func testContinuingAListInASavedNotePreservesItsItemsAndFollowingParagraphs() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("notes-existing-list-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let notes = [DocumentBlockKind.bullet, .ordered, .checklist(true)].map { kind in
+            Note(id: UUID(), title: "已有正文", document: NativeDocument(blocks: [
+                .init(kind: .paragraph, runs: [.init(text: "前文")]),
+                .init(kind: kind, runs: [.init(text: "已有一项")], listStart: kind == .ordered ? 7 : nil,
+                      checklist: kind.isChecklist ? .init(reminderAt: Date(timeIntervalSinceReferenceDate: 9000)) : nil),
+                .init(kind: kind, runs: [.init(text: "已有二项")]),
+                .init(kind: .paragraph, runs: []),
+                .init(kind: .paragraph, runs: [.init(text: "后续正文")]),
+                .init(kind: .paragraph, runs: []),
+            ]), folder: "未归档", updatedAt: Date())
+        }
+        try NativePreviewRepository(directory: directory).save(.init(tasks: notes.map { $0.migratedTask() }, notes: []))
+        let environment = AppEnvironment(directory: directory)
+        environment.navigation.destination = .notes
+        let host = host(environment)
+        let window = InspectorPanelTestSupport.ownerWindow(for: host, width: 1100, height: 720)
+        defer { window.contentView = nil; window.close() }
+        var savedDocuments: [UUID: NativeDocument] = [:]
+        for note in notes {
+            environment.notesWorkspace.selectedID = note.id
+            let view = try MilkdownTestSupport.editor(in: host, id: note.id)
+            let client = try MilkdownTestSupport.inputClient(view)
+            let blocks = view.document.blocks
+            let existingIndex = 2
+            let offset = blocks.prefix(existingIndex + 1).map(\.plainText).joined(separator: "\n").utf16.count
+            try MilkdownTestSupport.select(view, NSRange(location: offset, length: 0))
+            func newline() throws {
+                try MilkdownTestSupport.script(view, """
+                    document.querySelector('.ProseMirror').dispatchEvent(new InputEvent('beforeinput', {
+                      inputType: 'insertParagraph', bubbles: true, cancelable: true
+                    }))
+                    """)
+            }
+            try newline()
+            let newIndex = existingIndex + 1
+            let existingKind = blocks[existingIndex].kind
+            let kind = existingKind.isChecklist ? DocumentBlockKind.checklist(false) : existingKind
+            try MilkdownTestSupport.wait("第一次回车应续出空列表项", timeout: 2) {
+                view.document.blocks.count == blocks.count + 1 && view.document.blocks[newIndex].kind == kind
+            }
+            let newItem = view.document.blocks[newIndex]
+            let implicitRange = NSRange(location: NSNotFound, length: 0)
+            client.setMarkedText("ceshi", selectedRange: NSRange(location: 5, length: 0),
+                                 replacementRange: implicitRange)
+            try MilkdownTestSupport.wait("没有收到新项的组合输入", timeout: 2) {
+                view.document.blocks.dropFirst(newIndex).first?.plainText == "ceshi"
+            }
+            client.insertText("测试内容", replacementRange: implicitRange)
+            try MilkdownTestSupport.wait("没有收到新项的候选词", timeout: 2) {
+                view.document.plainText.contains("测试内容") &&
+                    (try? MilkdownTestSupport.script(view, "workfollowEditor.imeLog().some(event => event.e === 'ce')")) as? Bool == true
+            }
+            let committed = try XCTUnwrap(view.document.blocks.dropFirst(newIndex).first)
+            XCTAssertEqual(committed.id, newItem.id, "\(kind)")
+            XCTAssertEqual(committed.kind, kind, "新文字刚上屏就应保留列表格式")
+            XCTAssertEqual(committed.plainText, "测试内容", "新文字应留在新列表项")
+            XCTAssertEqual(Array(view.document.blocks.prefix(newIndex)), Array(blocks.prefix(newIndex)))
+            XCTAssertEqual(Array(view.document.blocks.dropFirst(newIndex + 1)), Array(blocks.dropFirst(newIndex)))
+            try newline()
+            try MilkdownTestSupport.wait("文字上屏后回车应继续列表", timeout: 2) {
+                view.document.blocks.count == blocks.count + 2
+            }
+            XCTAssertEqual(view.document.blocks[newIndex + 1].kind, kind)
+            XCTAssertEqual(view.document.blocks[newIndex + 1].plainText, "")
+            XCTAssertEqual(Array(view.document.blocks.prefix(newIndex + 1)), Array(blocks.prefix(newIndex)) + [committed])
+            XCTAssertEqual(Array(view.document.blocks.dropFirst(newIndex + 2)), Array(blocks.dropFirst(newIndex)))
+            savedDocuments[note.id] = view.document
+        }
+        let saved = expectation(description: "列表和相邻段落已保存")
+        environment.flush { error in
+            XCTAssertNil(error)
+            saved.fulfill()
+        }
+        wait(for: [saved], timeout: 5)
+        let snapshot = try XCTUnwrap(NativePreviewRepository(directory: directory).load())
+        for (id, document) in savedDocuments {
+            let stored = try XCTUnwrap(snapshot.tasks.first { $0.id == id }?.document)
+            XCTAssertEqual(QuillDeltaCodec.delta(from: stored), QuillDeltaCodec.delta(from: document))
+        }
+    }
+
     func testSwitchingNotesFlushesOutgoingCompositionAndPersistsEachDocument() throws {
         let environment = fixture()
         let notes = environment.notesWorkspace

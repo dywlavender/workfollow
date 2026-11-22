@@ -11,9 +11,12 @@
   },
   "dependencies": {
     "@milkdown/core": "7.23.0",
+    "@milkdown/plugin-block": "7.23.0",
     "@milkdown/plugin-history": "7.23.0",
+    "@milkdown/preset-commonmark": "7.23.0",
     "@milkdown/prose": "7.23.0",
     "@milkdown/utils": "7.23.0",
+    "@tabler/icons": "3.46.0",
     "highlight.js": "11.11.1",
     "katex": "0.19.1"
   },

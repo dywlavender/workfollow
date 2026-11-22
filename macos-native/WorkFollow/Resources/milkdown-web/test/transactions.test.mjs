@@ -30,9 +30,28 @@ test('external checklist metadata preserves typing undo, redo and selection', ()
   f.dispatch(synchronizeDocument(f.state, fromNative(schema, next)));
   assert.equal(f.state.selection.from, selected);
   assert(undo(f.state, f.dispatch)); assert.equal(text(f.state), '原文');
-  assert.equal(f.state.doc.firstChild.attrs.checklist.reminderAt, 9000);
+  assert.equal(toNative(f.state.doc).blocks[0].checklist.reminderAt, 9000);
   assert(redo(f.state, f.dispatch)); assert.equal(text(f.state), '原文补充');
-  assert.equal(f.state.doc.firstChild.attrs.checklist.reminderAt, 9000);
+  assert.equal(toNative(f.state.doc).blocks[0].checklist.reminderAt, 9000);
+});
+
+test('switching the same synced block between paragraph and heading keeps local typing history', () => {
+  const original = block('项目进展');
+  const f = fixture([original]);
+  f.dispatch(f.state.tr.insertText('补充', 3));
+  const selection = f.state.selection.from;
+  const [edited] = toNative(f.state.doc).blocks;
+  const heading = { ...edited, kind: 'heading', level: 2 };
+  f.dispatch(synchronizeDocument(f.state, doc([heading])));
+  assert.equal(f.state.selection.from, selection);
+  assert.deepEqual(toNative(f.state.doc).blocks, [heading]);
+  assert(undo(f.state, f.dispatch));
+  assert.deepEqual(toNative(f.state.doc).blocks, [{ ...original, kind: 'heading', level: 2 }]);
+  assert(redo(f.state, f.dispatch));
+  assert.deepEqual(toNative(f.state.doc).blocks, [heading]);
+  f.dispatch(synchronizeDocument(f.state, doc([edited])));
+  assert(undo(f.state, f.dispatch));
+  assert.deepEqual(toNative(f.state.doc).blocks, [original]);
 });
 
 test('host transaction is isolated from rapid typing and redo followed by typing', () => {

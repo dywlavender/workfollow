@@ -12,7 +12,7 @@ const result = await esbuild.build({
   outfile: join(dist, 'milkdown.js'),
   mainFields: ['module', 'main'], conditions: ['import', 'browser', 'default'],
   minify: true, metafile: true, sourcemap: false, legalComments: 'none',
-  loader: { '.css': 'css', '.woff2': 'file', '.woff': 'file', '.ttf': 'file' },
+  loader: { '.css': 'css', '.svg': 'text', '.woff2': 'file', '.woff': 'file', '.ttf': 'file' },
   assetNames: 'fonts/[name]',
 });
 copyFileSync(join(root, 'index.html'), join(dist, 'index.html'));

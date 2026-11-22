@@ -73,6 +73,33 @@ enum MilkdownTestSupport {
         let value = try selection(view)
         return NSRange(location: value.plainFrom, length: value.plainTo - value.plainFrom)
     }
+
+    static func hoverBlock(_ view: MilkdownWebView, at index: Int = 0) throws {
+        try command(view, "focus")
+        try wait("官方段落把手未初始化", timeout: 5) {
+            (try? script(view, "document.querySelector('.wf-block-handle')?.draggable")) as? Bool == true
+        }
+        let hover = """
+            (() => {
+              const row = document.querySelectorAll('[data-wf-block]')[\(index)];
+              const rect = row.getBoundingClientRect();
+              const clientX = rect.left + rect.width / 2, clientY = rect.top + 3;
+              const hit = document.elementFromPoint(clientX, clientY);
+              (hit || row).dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX, clientY }));
+              return JSON.stringify({ clientX, clientY, hit: hit?.className, size: [innerWidth, innerHeight] });
+            })()
+            """
+        let geometry = try script(view, hover) as? String ?? ""
+        try wait("段落把手未出现：\(geometry)", timeout: 3) {
+            (try? script(view, """
+                (() => {
+                  const handle = document.querySelector('.wf-block-handle'), row = document.querySelectorAll('[data-wf-block]')[\(index)];
+                  return handle.dataset.show === 'true' && Math.abs(handle.getBoundingClientRect().top - row.getBoundingClientRect().top - 1) < 2;
+                })()
+                """)) as? Bool == true
+        }
+    }
+
     static func chooseMenu(_ view: MilkdownWebView, title: String) throws {
         let menu = try XCTUnwrap(call(view, "getMenu") as? [String: Any])
         let items = try XCTUnwrap(menu["items"] as? [[String: Any]])

@@ -23,10 +23,10 @@ struct AutomationInvocation {
         "task.update": ["id", "version", "title", "list", "section", "clear-section", "priority", "date", "due", "clear-date", "clear-due", "content", "reminder", "reminder-offsets", "clear-reminder", "repeat", "repeat-interval", "repeat-weekdays", "repeat-until", "repeat-count", "clear-repeat"],
         "task.complete": ["id", "version"], "task.reopen": ["id", "version"],
         "task.trash": ["id"],
-        "note.create": ["title", "folder", "content"],
+        "note.create": ["title", "folder", "content", "format"],
         "note.list": ["query", "folder", "limit", "offset"], "note.folders": [], "note.get": ["id"],
-        "note.update": ["id", "version", "title", "folder", "content"],
-        "note.append": ["id", "version", "content"],
+        "note.update": ["id", "version", "title", "folder", "content", "format"],
+        "note.append": ["id", "version", "content", "format"],
         "list.list": ["query", "group", "archived", "limit", "offset"],
         "list.get": ["name"], "list.create": ["name", "group"],
         "list.rename": ["name", "to"], "list.move": ["name", "group", "clear-group"],
@@ -69,12 +69,12 @@ struct AutomationInvocation {
       meeting get --id UUID [--query TEXT]
       knowledge search --query TEXT [--kind task|note|meeting] [--list NAME] [--folder NAME] [--tag NAME]
       operation undo --id UNDO_ID
-      note create [--title TEXT] [--folder NAME] [--content TEXT]
+      note create [--title TEXT] [--folder NAME] [--content TEXT] [--format text|markdown]
       note list [--query TEXT] [--folder NAME] [--limit N] [--offset N]
       note folders
       note get --id UUID
-      note update --id UUID --version VERSION [--title TEXT] [--folder NAME] [--content TEXT]
-      note append --id UUID --version VERSION --content TEXT
+      note update --id UUID --version VERSION [--title TEXT] [--folder NAME] [--content TEXT] [--format text|markdown]
+      note append --id UUID --version VERSION --content TEXT [--format text|markdown]
 
       list list [--query TEXT] [--group NAME] [--archived true|false] [--limit N] [--offset N]
       list get --name NAME
@@ -97,13 +97,25 @@ struct AutomationInvocation {
     task add/update 还支持：--reminder ISO8601（绝对提醒时间）或 --reminder-offsets 0,-10（准时/提前分钟）。
     --repeat never|daily|weekly|monthly|yearly|weekdays|weekends；--repeat-interval N、--repeat-weekdays 2,4、--repeat-until DATE、--repeat-count N。
     task update 使用 --clear-reminder / --clear-repeat 清除；task list 支持 --from / --to（含结束当天）。
-    --content-file PATH 可替代 --content，UTF-8 纯文本；PATH 为 - 时读取标准输入。
+    --content-file PATH 可替代 --content，UTF-8 文本；PATH 为 - 时读取标准输入。
+    笔记正文默认 --format text；--format markdown 解析标题、列表、行内样式、代码块和表格，文件扩展名不决定格式。
+    --format 须与正文一起提供；note get 的 content 为纯文本投影，不含格式标记。
     --date 是安排日期，--due 是截止日期。待办和笔记的版本从各自 get 返回值取得。
     group 是侧边栏清单分组；section 是清单内任务分组，--section 使用 section list 返回的 ID。
     删除清单把任务移回收集箱；解散 group 或删除 section 保留内容并移出该分组。
     通用选项：--json（单行 JSON）、--app PATH（指定 App）、--timeout SECONDS（默认 20）。
     App 未运行时会在后台启动。待办/笔记写入返回 ID、版本及打开链接；分类命令返回对应元数据或移除结果。
     """
+
+    static func validateContentFormat(_ arguments: [String: String]) throws {
+        guard let format = arguments["format"] else { return }
+        guard ["text", "markdown"].contains(format) else {
+            throw AutomationFailure.argument("--format 可选 text、markdown。")
+        }
+        guard arguments["content"] != nil else {
+            throw AutomationFailure.argument("--format 须与 --content 或 --content-file 一起使用。")
+        }
+    }
 
     static func parse(_ tokens: [String], readContent: (String) throws -> String) throws -> Self {
         var invocation = Self(), words: [String] = [], values: [String: String] = [:]
@@ -141,6 +153,7 @@ struct AutomationInvocation {
             }
             values["content"] = try readContent(file)
         }
+        try validateContentFormat(values)
         var required: [String] = []
         if ["memory.add", "memory.update"].contains(operation) { required.append("content") }
         if operation == "schedule.add" { required += ["content", "at"] }

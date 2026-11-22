@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { EditorState, TextSelection } from '@milkdown/prose/state';
+import { EditorState, NodeSelection } from '@milkdown/prose/state';
 import { history, undo } from '@milkdown/prose/history';
-import { createSchema, fromNative, toNative, toNativeBlocks, wireKey, uuid } from '../src/schema.js';
-import { dropTarget, moveBlock } from '../src/drag.js';
+import { createSchema, documentRows, fromNative, toNative, uuid } from '../src/schema.js';
+import { blockDrop, moveBlock } from '../src/drag.js';
 
 const schema = createSchema();
 const block = (text, attrs = {}) => ({ id: uuid(), kind: 'paragraph', indentLevel: 0, runs: [{ text, marks: [] }], ...attrs });
@@ -14,72 +14,53 @@ function fixture(blocks) {
   return { get state() { return state; }, dispatch(tr) { state = state.apply(tr); } };
 }
 
-test('drop target picks the gap nearest to the pointer', () => {
-  const rects = [
-    { top: 10, bottom: 30, left: 20, right: 200 },
-    { top: 40, bottom: 60, left: 20, right: 200 },
-    { top: 70, bottom: 90, left: 20, right: 200 },
-  ];
-  assert.equal(dropTarget([], 40), null);
-  assert.equal(dropTarget(rects, 0).index, 0);
-  assert.equal(dropTarget(rects, 25).index, 1);
-  assert.equal(dropTarget(rects, 35).index, 1);
-  assert.equal(dropTarget(rects, 55).index, 2);
-  assert.equal(dropTarget(rects, 200).index, 3);
-  assert.equal(dropTarget(rects, 35).lineY, 35);
-  assert.equal(dropTarget(rects, 0).lineY, 8);
-  assert.equal(dropTarget(rects, 200).lineY, 92);
-  assert.equal(dropTarget(rects, 35).left, 20);
-});
+const item = (text, indentLevel, attrs = {}) => block(text, { kind: 'checklist', checked: false, indentLevel, ...attrs });
+const selectRow = (doc, index) => {
+  const { pos } = documentRows(doc)[index], resolved = doc.resolve(pos);
+  return NodeSelection.create(doc, resolved.parent.type.name === 'list_item' ? resolved.before() : pos);
+};
 
-test('move block preserves ids, business attrs and wire keys', () => {
-  const first = block('首段', { kind: 'checklist', checked: true, indentLevel: 2, align: 'right',
-    checklist: { reminderAt: 123, reminderTaskID: 'TASK' } });
-  const second = block('中段'), third = block('尾段');
-  const f = fixture([first, second, third]);
-  const before = new Map(toNativeBlocks(f.state.doc).map(part => [part.id, wireKey(part.wire)]));
-  f.dispatch(moveBlock(f.state, 0, 3));
-  assert.deepEqual(ids(f.state), [second.id, third.id, first.id]);
-  assert.deepEqual(toNative(f.state.doc).blocks.at(-1), toNative(doc([first])).blocks[0]);
-  for (const part of toNativeBlocks(f.state.doc)) assert.equal(wireKey(part.wire), before.get(part.id));
-});
-
-test('move block supports forward, backward and no-op positions', () => {
-  const [a, b, c] = [block('A'), block('B'), block('C')];
-  assert.deepEqual(ids(fixture([a, b, c]).state), [a.id, b.id, c.id]);
-  const forward = fixture([a, b, c]);
-  forward.dispatch(moveBlock(forward.state, 0, 2));
-  assert.deepEqual(ids(forward.state), [b.id, a.id, c.id]);
-  const backward = fixture([a, b, c]);
-  backward.dispatch(moveBlock(backward.state, 2, 0));
-  assert.deepEqual(ids(backward.state), [c.id, a.id, b.id]);
-  const state = fixture([a, b]).state;
-  assert.equal(moveBlock(state, 0, 0), null);
-  assert.equal(moveBlock(state, 0, 1), null);
-  assert(moveBlock(state, 1, 0));
-  assert.equal(moveBlock(state, -1, 1), null);
-  assert.equal(moveBlock(state, 0, 9), null);
-  const single = fixture([a]).state;
-  assert.equal(moveBlock(single, 0, 0), null);
-  assert.equal(moveBlock(single, 0, 1), null);
-});
-
-test('move block is a single undo step', () => {
-  const [a, b, c] = [block('A'), block('B'), block('C')];
-  const f = fixture([a, b, c]);
-  f.dispatch(moveBlock(f.state, 2, 0));
-  assert.deepEqual(ids(f.state), [c.id, a.id, b.id]);
+test('moving a nested checklist item retains its reminder and siblings, and is undoable', () => {
+  const before = [block('标题', { kind: 'heading', level: 2 }), item('父项', 0),
+    item('子项甲', 2), item('子项乙', 2, { checked: true, checklist: { reminderAt: 123, reminderTaskID: 'TASK' } }),
+    item('后续列表项', 0), block('后文')];
+  const f = fixture(before);
+  const source = selectRow(f.state.doc, 3), target = selectRow(f.state.doc, 2);
+  f.dispatch(moveBlock(f.state, source, target.from + 2, source.content()));
+  f.state.doc.check();
+  assert.deepEqual(toNative(f.state.doc).blocks, [before[0], before[1], before[3], before[2], ...before.slice(4)]);
+  assert.equal(f.state.selection.$from.parent.attrs.id, before[3].id);
   assert(undo(f.state, f.dispatch));
-  assert.deepEqual(ids(f.state), [a.id, b.id, c.id]);
+  assert.deepEqual(toNative(f.state.doc).blocks, before);
 });
 
-test('caret inside the moved block travels with it', () => {
-  const [a, b] = [block('ABCDE'), block('尾段')];
-  const value = doc([a, b]);
-  let state = EditorState.create({ doc: value, selection: TextSelection.create(value, 3, 3), plugins: [history()] });
-  const tr = moveBlock(state, 0, 2);
-  state = state.apply(tr);
-  assert.deepEqual(ids(state), [b.id, a.id]);
-  assert.equal(state.selection.from, state.doc.child(0).nodeSize + 3);
-  assert.equal(state.doc.textBetween(state.selection.from, state.selection.from + 2), 'CD');
+test('moving a list item with children keeps the subtree and explicit numbering', () => {
+  const parent = block('父项', { kind: 'ordered', listStart: 7 });
+  const child = item('子项', 1);
+  const sibling = block('下一项', { kind: 'ordered' });
+  const f = fixture([parent, child, sibling]);
+  const source = selectRow(f.state.doc, 0), target = selectRow(f.state.doc, 2);
+  f.dispatch(moveBlock(f.state, source, target.to - 2, source.content()));
+  assert.deepEqual(toNative(f.state.doc).blocks, [sibling, parent, child]);
+  assert.equal(f.state.doc.lastChild.firstChild.lastChild.firstChild.firstChild.attrs.id, child.id);
+  assert.equal(f.state.doc.lastChild.attrs.order, 7);
+});
+
+test('dropping a heading keeps it a heading and never inserts into another block’s text', () => {
+  const heading = block('标题', { kind: 'heading', level: 1 }), paragraph = block('尾段');
+  const f = fixture([heading, paragraph]);
+  const source = selectRow(f.state.doc, 0);
+  assert.equal(moveBlock(f.state, source, source.from + 2, source.content()), null);
+  f.dispatch(moveBlock(f.state, source, f.state.doc.content.size, source.content()));
+  assert.deepEqual(ids(f.state), [paragraph.id, heading.id]);
+  assert.equal(f.state.doc.lastChild.type.name, 'heading');
+});
+
+test('a drag that started in another document cannot insert old rows after switching notes', () => {
+  const old = doc([block('旧笔记'), block('下一段')]);
+  const source = selectRow(old, 0);
+  const f = fixture([block('新笔记')]);
+  const view = { state: f.state, dragging: { node: source }, dispatch: f.dispatch };
+  assert(blockDrop(view, {}, source.content(), true));
+  assert.equal(f.state.doc.textContent, '新笔记');
 });

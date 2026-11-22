@@ -37,6 +37,7 @@ final class NativeAutomationService {
             throw AutomationFailure.argument("不支持的操作或协议版本，请更新 CLI 与 App。")
         }
         let args = request.arguments
+        try AutomationInvocation.validateContentFormat(args)
         if let result = try executeMemory(request) { return result }
         if let result = try executeSchedule(request) { return result }
         if let result = try executeOrganization(request) { return result }
@@ -113,10 +114,11 @@ final class NativeAutomationService {
         case "note.get": return try noteValue(note(args), body: true)
         case "note.create":
             let folder = try noteFolder(args["folder"] ?? "未归档")
+            let document = noteDocument(args["content"] ?? "", format: args["format"])
             let id = notes.create(folder: folder, select: false)
             notes.edit(id) {
                 $0.title = args["title"] ?? ""
-                $0.document = NativeDocument(plainText: args["content"] ?? "")
+                $0.document = document
             }
             return try noteValue(try requiredNote(id), body: true)
         case "note.update", "note.append":
@@ -132,9 +134,9 @@ final class NativeAutomationService {
                 let existing = try current.document.materialized()
                 if request.operation == "note.append" {
                     guard !content.isEmpty else { throw AutomationFailure.argument("追加内容不能为空。") }
-                    let addition = NativeDocument(plainText: content)
+                    let addition = noteDocument(content, format: args["format"])
                     document = existing.isEmpty ? addition : NativeDocument(blocks: existing.blocks + addition.blocks)
-                } else { document = NativeDocument(plainText: content) }
+                } else { document = noteDocument(content, format: args["format"]) }
             } else if request.operation == "note.append" { throw AutomationFailure.argument("请提供追加内容。") }
             notes.edit(current.id) {
                 if let title = args["title"] { $0.title = title }
@@ -257,6 +259,12 @@ final class NativeAutomationService {
             "version": .string(String(task.updatedAt.timeIntervalSinceReferenceDate)), "url": .string(NativeResourceLink.task(task.id).url.absoluteString)]
         if body { value["content"] = .string(try task.document.materialized().plainText) }
         return .object(value)
+    }
+    private func noteDocument(_ content: String, format: String?) -> NativeDocument {
+        if format == "markdown", let fragment = DocumentExternalClipboardCodec.fragment(fromMarkdown: content) {
+            return fragment.document
+        }
+        return NativeDocument(plainText: content)
     }
     private func noteValue(_ note: Note, body: Bool) throws -> AutomationValue {
         var value: [String: AutomationValue] = ["id": .string(note.id.uuidString), "title": .string(note.title),

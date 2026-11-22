@@ -40,6 +40,51 @@ final class MilkdownEditorRuntimeTests: XCTestCase {
         return (model, try XCTUnwrap(model.handle.webView), window)
     }
 
+    func testMultilineSelectionPaintsVisibleHighlight() async throws {
+        let document = NativeDocument(blocks: [
+            .init(kind: .paragraph, runs: [.init(text: "第一行正文")]),
+            .init(kind: .bullet, runs: [.init(text: "第二行列表")]),
+            .init(kind: .paragraph, runs: [.init(text: "第三行正文")]),
+        ])
+        let (_, view, window) = try await fixture(document: document)
+        window.makeFirstResponder(view)
+        try MilkdownTestSupport.command(view, "focus")
+        let sample = try XCTUnwrap(MilkdownTestSupport.script(view, """
+            (() => {
+              const row = document.querySelector('.wf-bullet')?.getBoundingClientRect();
+              if (!row) return null;
+              return { x: row.left + row.width * .75, y: row.top + row.height / 2 };
+            })()
+            """) as? [String: CGFloat])
+        let x = try XCTUnwrap(sample["x"]), y = try XCTUnwrap(sample["y"])
+        func colorInMiddleRow() async throws -> NSColor {
+            let image: NSImage = try await withCheckedThrowingContinuation { continuation in
+                view.webView.takeSnapshot(with: nil) { image, error in
+                    if let error { continuation.resume(throwing: error) }
+                    else { continuation.resume(with: Result { try XCTUnwrap(image) }) }
+                }
+            }
+            let bitmap = try XCTUnwrap(NSBitmapImageRep(data: try XCTUnwrap(image.tiffRepresentation)))
+            let bounds = view.webView.bounds
+            return try XCTUnwrap(bitmap.colorAt(x: Int(x * CGFloat(bitmap.pixelsWide) / bounds.width),
+                y: Int(y * CGFloat(bitmap.pixelsHigh) / bounds.height))?.usingColorSpace(.sRGB))
+        }
+        let unselected = try await colorInMiddleRow()
+        let selection = NSRange(location: 2, length: 13)
+        try MilkdownTestSupport.select(view, selection)
+        XCTAssertEqual(try MilkdownTestSupport.range(view), selection)
+        let selected = try await colorInMiddleRow()
+        XCTAssertGreaterThan(
+            abs(selected.redComponent - unselected.redComponent) +
+            abs(selected.greenComponent - unselected.greenComponent) +
+            abs(selected.blueComponent - unselected.blueComponent) +
+            abs(selected.alphaComponent - unselected.alphaComponent),
+            0.08, "跨行选中后，中间列表行应在 WebKit 快照中出现底色"
+        )
+        try MilkdownTestSupport.select(view, NSRange(location: 2, length: 0))
+        XCTAssertEqual(try MilkdownTestSupport.script(view, "document.getElementById('wf-selection-layer').hidden") as? Bool, true)
+    }
+
     /// 标题回车接力：光标落在正文第一行末尾；第一行空着时就是行首。
     func testFocusFirstLineLandsAtFirstLineEnd() async throws {
         let (model, view, _) = try await fixture(document: NativeDocument(plainText: "第一行正文\n第二行正文"))
@@ -164,6 +209,137 @@ final class MilkdownEditorRuntimeTests: XCTestCase {
         _ = try await view.call("command", ["name": "redo"]); await view.flush()
         XCTAssertTrue(model.document.blocks[0].runs.contains { $0.marks.contains(.bold) })
         XCTAssertEqual(model.document.blocks[0].id, original.blocks[0].id)
+    }
+
+    func testSavedHeadingKeepsIdentityAndStylesWhenChangingLevelOrInsertingParagraph() async throws {
+        let persisted = NativeDocument(blocks: [
+            .init(kind: .heading(2), runs: [.init(text: "项目进展", marks: [.bold, .textColor("#aa3311")])],
+                  indentLevel: 1, align: .center),
+            .init(kind: .paragraph, runs: [.init(text: "原有后文")]),
+        ])
+        let original = try JSONDecoder().decode(NativeDocument.self, from: JSONEncoder().encode(persisted))
+        let heading = try XCTUnwrap(original.blocks.first)
+        let (model, view, _) = try await fixture(document: original)
+        let headingTag = "document.querySelector('.wf-heading > .wf-block-content')?.tagName"
+        XCTAssertEqual(try MilkdownTestSupport.script(view, headingTag) as? String, "H2")
+
+        try MilkdownTestSupport.select(view, NSRange(location: 2, length: 0))
+        try MilkdownTestSupport.command(view, "format", ["id": "heading3"])
+        await view.flush()
+        var thirdLevel = heading
+        thirdLevel.kind = .heading(3)
+        XCTAssertEqual(model.document.blocks, [thirdLevel, original.blocks[1]])
+        XCTAssertEqual(try MilkdownTestSupport.range(view), NSRange(location: 2, length: 0))
+        XCTAssertEqual(try MilkdownTestSupport.script(view, headingTag) as? String, "H3")
+        try MilkdownTestSupport.command(view, "undo")
+        await view.flush()
+        XCTAssertEqual(model.document, original)
+
+        try MilkdownTestSupport.select(view, NSRange(location: 0, length: 0))
+        try dispatchNewline(view)
+        await view.flush()
+        XCTAssertEqual(model.document.blocks.count, 3)
+        XCTAssertEqual(model.document.blocks.first?.kind, .paragraph)
+        XCTAssertEqual(model.document.blocks.first?.plainText, "")
+        XCTAssertEqual(Array(model.document.blocks.dropFirst()), original.blocks)
+        try MilkdownTestSupport.command(view, "undo")
+        await view.flush()
+        XCTAssertEqual(model.document, original)
+        XCTAssertEqual(try MilkdownTestSupport.script(view, headingTag) as? String, "H2")
+    }
+
+    func testFormatBrushOnlyChangesSelectedTextAndUndoesWholeParagraphInOneStep() async throws {
+        let sourceMarks: Set<DocumentMark> = [.bold, .textColor("#aa3311")]
+        let source = DocumentBlock(kind: .heading(2), runs: [.init(text: "标题颜色", marks: sourceMarks)],
+                                   indentLevel: 1, align: .center)
+        let reminder = ChecklistItemMeta(reminderAt: Date(timeIntervalSinceReferenceDate: 9000), allDay: true)
+        let target = DocumentBlock(kind: .checklist(true), runs: [.init(text: "保留前后", marks: [.italic])],
+                                   align: .right, checklist: reminder)
+        let original = NativeDocument(blocks: [source, target])
+        let (_, view, _) = try await fixture(document: original)
+        try MilkdownTestSupport.command(view, "focus")
+
+        for range in [NSRange(location: 6, length: 2), NSRange(location: 5, length: 4)] {
+            try MilkdownTestSupport.select(view, NSRange(location: 0, length: 4))
+            try MilkdownTestSupport.command(view, "captureStyle")
+            try MilkdownTestSupport.select(view, range)
+            try MilkdownTestSupport.command(view, "applyStyle")
+            await view.flush()
+            let painted = try XCTUnwrap(view.document.blocks.last)
+            XCTAssertEqual(painted.id, target.id)
+            XCTAssertEqual(painted.checklist, reminder)
+            if range.length == 2 {
+                XCTAssertEqual(painted.kind, .checklist(true))
+                XCTAssertEqual(painted.align, .right)
+                XCTAssertEqual(painted.runs.map(\.text), ["保", "留前", "后"])
+                XCTAssertEqual(painted.runs.map(\.marks), [[.italic], sourceMarks, [.italic]])
+            } else {
+                XCTAssertEqual(painted.kind, .heading(2))
+                XCTAssertEqual(painted.align, .center)
+                XCTAssertEqual(painted.indentLevel, 1)
+                XCTAssertEqual(painted.runs.map(\.marks), [sourceMarks])
+            }
+            try MilkdownTestSupport.command(view, "undo")
+            await view.flush()
+            XCTAssertEqual(view.document, original)
+        }
+    }
+
+    func testClearFormatKeepsPartialListSelectionAndRestoresWholeListWithOneUndo() async throws {
+        let marks: Set<DocumentMark> = [.underline, .link("https://example.com")]
+        let original = NativeDocument(blocks: [
+            .init(kind: .ordered, runs: [.init(text: "有序列表", marks: marks)], listStart: 7, align: .right),
+            .init(kind: .paragraph, runs: [.init(text: "原有后文")]),
+        ])
+        let (_, view, _) = try await fixture(document: original)
+        try MilkdownTestSupport.command(view, "focus")
+
+        try MilkdownTestSupport.select(view, NSRange(location: 1, length: 2))
+        try MilkdownTestSupport.command(view, "clear")
+        await view.flush()
+        let partial = try XCTUnwrap(view.document.blocks.first)
+        XCTAssertEqual(partial.kind, .ordered)
+        XCTAssertEqual(partial.listStart, 7)
+        XCTAssertEqual(partial.align, .right)
+        XCTAssertEqual(partial.runs.map(\.marks), [marks, [], marks])
+        try MilkdownTestSupport.command(view, "undo")
+        await view.flush()
+        XCTAssertEqual(view.document, original)
+
+        try MilkdownTestSupport.select(view, NSRange(location: 0, length: 4))
+        try MilkdownTestSupport.command(view, "clear")
+        await view.flush()
+        XCTAssertEqual(view.document.blocks.first?.kind, .paragraph)
+        XCTAssertNil(view.document.blocks.first?.align)
+        XCTAssertEqual(view.document.blocks.first?.runs.map(\.marks), [[]])
+        XCTAssertEqual(view.document.blocks.last, original.blocks.last)
+        try MilkdownTestSupport.command(view, "undo")
+        await view.flush()
+        XCTAssertEqual(view.document, original)
+    }
+
+    func testIndentAndOutdentKeepRealListStructureAndStoredNumbering() async throws {
+        let first = DocumentBlock(kind: .ordered, runs: [.init(text: "第一项")], listStart: 7)
+        let second = DocumentBlock(kind: .ordered, runs: [.init(text: "第二项")])
+        let last = DocumentBlock(kind: .paragraph, runs: [.init(text: "保持后文")])
+        let original = NativeDocument(blocks: [first, second, last])
+        let (_, view, _) = try await fixture(document: original)
+        try MilkdownTestSupport.select(view, NSRange(location: 5, length: 0))
+
+        try MilkdownTestSupport.command(view, "indent", ["delta": 1])
+        await view.flush()
+        XCTAssertEqual(view.document.blocks.map(\.id), [first.id, second.id, last.id])
+        XCTAssertEqual(view.document.blocks.map(\.indentLevel), [0, 1, 0])
+        XCTAssertEqual(try MilkdownTestSupport.script(view, "document.querySelectorAll('.ProseMirror > ol > li > ol > li').length") as? Int, 1)
+        XCTAssertEqual(try MilkdownTestSupport.script(view, "Array.from(document.querySelectorAll('.wf-ordered .wf-marker'), n => n.textContent)") as? [String], ["7.", "1."])
+
+        try MilkdownTestSupport.command(view, "indent", ["delta": -1])
+        await view.flush()
+        XCTAssertEqual(view.document, original)
+        XCTAssertEqual(try MilkdownTestSupport.script(view, "Array.from(document.querySelectorAll('.wf-ordered .wf-marker'), n => n.textContent)") as? [String], ["7.", "8."])
+        try MilkdownTestSupport.command(view, "undo")
+        await view.flush()
+        XCTAssertEqual(view.document.blocks.map(\.indentLevel), [0, 1, 0])
     }
 
     func testChangedBoldShortcutUsesTheNewKeyInTheEditor() async throws {
@@ -349,6 +525,10 @@ final class MilkdownEditorRuntimeTests: XCTestCase {
             await view.flush()
             XCTAssertEqual(model.document.plainText, text, source)
             XCTAssertEqual(model.document.blocks[0].kind, kind, source)
+            if case .heading(let level) = kind {
+                XCTAssertEqual(try MilkdownTestSupport.script(view,
+                    "document.querySelector('.wf-heading > .wf-block-content')?.tagName") as? String, "H\(level)")
+            }
             if let mark { XCTAssertTrue(model.document.blocks[0].runs.contains { $0.marks.contains(mark) }, source) }
             window.contentView = nil; window.close()
         }
@@ -615,5 +795,245 @@ final class MilkdownEditorRuntimeTests: XCTestCase {
         // querySelector 未命中返回 JS null（过桥是 NSNull 而非 nil），改用显式回退值断言。
         XCTAssertNil(try MilkdownTestSupport.script(view, "document.querySelector('.wf-ghost')?.textContent ?? null") as? String,
                      "Tab 采纳后 ghost 不应残留")
+    }
+
+    /// 派发一次回车 keydown（合成事件，配合 composition 事件模拟输入法各时序）。
+    private func pressEnter(_ view: MilkdownWebView) throws {
+        try MilkdownTestSupport.script(view, "document.querySelector('.ProseMirror').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',keyCode:13,which:13,bubbles:true,cancelable:true}))")
+    }
+
+    // A native newline can arrive without keydown just after composition ends.
+    private func dispatchNewline(_ view: MilkdownWebView) throws {
+        try MilkdownTestSupport.script(view, """
+            document.querySelector('.ProseMirror').dispatchEvent(new InputEvent('beforeinput', {
+              inputType: 'insertParagraph', bubbles: true, cancelable: true
+            }))
+            """)
+    }
+
+    /// 输入法确认候选词的回车不允许触发「空列表项退出列表」降级，覆盖三种时序：
+    /// compositionend 先于回车且间隔较大 / compositionend 未到达（组合进行中） / keyCode 229。
+    func testImeCommitEnterNeverDowngradesEmptyListItem() async throws {
+        let document = NativeDocument(blocks: [
+            DocumentBlock(id: UUID(), kind: .checklist(false), runs: [DocumentRun(text: "任务")]),
+            DocumentBlock(id: UUID(), kind: .checklist(false), runs: []),
+        ])
+        let (model, view, _) = try await fixture(document: document)
+        let client = try MilkdownTestSupport.inputClient(view)
+        // 时序一：compositionend 先派发，提交文本由稍后的 insertText 落地，间隔超过旧 60ms 窗口
+        try MilkdownTestSupport.select(view, NSRange(location: 3, length: 0)) // 光标进空检查项
+        try MilkdownTestSupport.script(view, "document.querySelector('.ProseMirror').dispatchEvent(new CompositionEvent('compositionend',{bubbles:true}))")
+        try await _Concurrency.Task.sleep(for: .milliseconds(150))
+        try pressEnter(view)
+        client.insertText("补充", replacementRange: NSRange(location: NSNotFound, length: 0))
+        await view.flush()
+        XCTAssertEqual(model.document.blocks.count, 2, "不应多出或丢失块")
+        XCTAssertEqual(model.document.blocks[1].kind, .checklist(false), "空检查项不应被输入法确认回车降级成段落")
+        XCTAssertEqual(model.document.blocks[1].plainText, "补充")
+        // 时序二（首次提交实测形态）：compositionend 尚未到达，组合仍在进行中
+        try MilkdownTestSupport.select(view, NSRange(location: 2, length: 0)) // 光标回「任务」项末尾
+        try MilkdownTestSupport.script(view, "document.querySelector('.ProseMirror').dispatchEvent(new CompositionEvent('compositionstart',{bubbles:true}))")
+        try pressEnter(view)
+        try MilkdownTestSupport.script(view, "document.querySelector('.ProseMirror').dispatchEvent(new CompositionEvent('compositionend',{bubbles:true}))")
+        client.insertText("二", replacementRange: NSRange(location: NSNotFound, length: 0))
+        await view.flush()
+        XCTAssertEqual(model.document.blocks[0].plainText, "任务二", "提交文本应落在原检查项")
+        XCTAssertEqual(model.document.blocks.count, 2)
+        // 时序三：keyCode 229（IME 处理中的形态）
+        try pressEnter229(view)
+        client.insertText("三", replacementRange: NSRange(location: NSNotFound, length: 0))
+        await view.flush()
+        XCTAssertEqual(model.document.blocks[0].plainText, "任务二三", "229 形态同样只提交文字")
+        XCTAssertEqual(model.document.blocks.count, 2)
+    }
+    private func pressEnter229(_ view: MilkdownWebView) throws {
+        try MilkdownTestSupport.script(view, "document.querySelector('.ProseMirror').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',keyCode:229,which:229,bubbles:true,cancelable:true}))")
+    }
+
+    func testNativeReturnWhileEnteringAListItemPreservesTheList() async throws {
+        for kind in [DocumentBlockKind.checklist(true), .bullet] {
+            var existing = DocumentBlock(kind: kind, runs: [.init(text: "已有事项")], indentLevel: 1)
+            if kind == .checklist(true) {
+                existing.checklist = .init(completedAt: Date(timeIntervalSinceReferenceDate: 8000),
+                                           reminderAt: Date(timeIntervalSinceReferenceDate: 9000))
+            }
+            let document = NativeDocument(blocks: [existing])
+            let (model, view, window) = try await fixture(document: document)
+            let client = try MilkdownTestSupport.inputClient(view)
+            try MilkdownTestSupport.command(view, "focusEnd")
+            try pressEnter(view)
+            await view.flush()
+            let item = try XCTUnwrap(model.document.blocks.last)
+            let nextKind: DocumentBlockKind = kind == .bullet ? .bullet : .checklist(false)
+            XCTAssertNotEqual(item.id, existing.id)
+            XCTAssertEqual(item.kind, nextKind)
+            let compositionRevision = view.revision
+            client.setMarkedText("新增事项", selectedRange: NSRange(location: 4, length: 0),
+                                 replacementRange: NSRange(location: NSNotFound, length: 0))
+            try MilkdownTestSupport.wait("没有收到原生组合输入") {
+                view.revision > compositionRevision && view.document.blocks.last?.plainText == "新增事项"
+            }
+            client.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+            InspectorPanelTestSupport.settle(window)
+            client.unmarkText()
+            // 组字和提交后的文字相同，等 WebKit 确实结束组字再验证下一次回车。
+            try MilkdownTestSupport.wait("WebKit 未结束组合输入", timeout: 2) {
+                (try? MilkdownTestSupport.script(view, "workfollowEditor.imeLog().some(entry => entry.e === 'ce')")) as? Bool == true
+            }
+            await view.flush()
+            XCTAssertEqual(model.document.blocks.count, 2)
+            XCTAssertEqual(model.document.blocks.first, existing)
+            let committed = try XCTUnwrap(model.document.blocks.last)
+            XCTAssertEqual(committed.id, item.id)
+            XCTAssertEqual(committed.kind, nextKind)
+            XCTAssertEqual(committed.indentLevel, existing.indentLevel)
+            XCTAssertEqual(committed.plainText, "新增事项")
+
+            try dispatchNewline(view)
+            try MilkdownTestSupport.wait("确认候选词后回车未新增一项", timeout: 2) {
+                view.document.blocks.count == 3
+            }
+            await view.flush()
+            XCTAssertEqual(Array(model.document.blocks.prefix(2)), [existing, committed])
+            XCTAssertEqual(model.document.blocks.count, 3, "确认文字后的下一次回车应立即新增一项")
+            XCTAssertEqual(model.document.blocks.last?.kind, nextKind)
+            XCTAssertEqual(model.document.blocks.last?.plainText, "")
+            window.contentView = nil
+            window.close()
+        }
+    }
+
+    func testReturnAfterCommittingChineseTextContinuesTheFormattedBlock() async throws {
+        let formats: [(command: String, kind: DocumentBlockKind, nextKind: DocumentBlockKind)] = [
+            ("bullet", .bullet, .bullet),
+            ("checklist", .checklist(false), .checklist(false)),
+            ("codeBlock", .code, .code),
+            ("ordered", .ordered, .ordered),
+            ("quote", .quote, .quote),
+            ("heading2", .heading(2), .paragraph),
+            ("body3", .paragraph, .paragraph),
+        ]
+        for (format, kind, nextKind) in formats {
+            let preceding = DocumentBlock(kind: .paragraph, runs: [.init(text: "会议信息")])
+            let first = DocumentBlock(kind: .paragraph, runs: [], indentLevel: 1, align: .center)
+            let (model, view, window) = try await fixture(document: .init(blocks: [preceding, first]))
+            defer { window.contentView = nil; window.close() }
+            let client = try MilkdownTestSupport.inputClient(view)
+            try MilkdownTestSupport.command(view, "focusEnd")
+            try MilkdownTestSupport.command(view, "format", ["id": format])
+            let bodySize: DocumentBodySize? = format == "body3" ? .large : nil
+            try MilkdownTestSupport.wait("没有应用格式 \(format)") {
+                view.document.blocks.last?.kind == kind && view.document.blocks.last?.bodySize == bodySize
+            }
+            try commitChineseText(client, in: view)
+            let committed = try XCTUnwrap(view.document.blocks.last)
+            XCTAssertEqual(committed.id, first.id, format)
+            XCTAssertEqual(committed.kind, kind, "刚上屏时应保留 \(format) 格式")
+            XCTAssertEqual(committed.bodySize, bodySize, format)
+            XCTAssertEqual(committed.align, first.align, format)
+            XCTAssertEqual(committed.indentLevel, first.indentLevel, format)
+
+            try dispatchNewline(view)
+            try MilkdownTestSupport.wait("\(format) 中的文字上屏后，单独按回车应新增一行", timeout: 2) {
+                view.document.blocks.count == 3
+            }
+            await view.flush()
+            XCTAssertEqual(Array(model.document.blocks.prefix(2)), [preceding, committed])
+            XCTAssertEqual(model.document.blocks.last?.kind, nextKind, format)
+            XCTAssertEqual(model.document.blocks.last?.plainText, "")
+        }
+    }
+
+
+    private func commitChineseText(_ client: any NSTextInputClient, in view: MilkdownWebView,
+                                   prefix: String = "", suffix: String = "") throws {
+        let implicitRange = NSRange(location: NSNotFound, length: 0)
+        client.setMarkedText("nihao", selectedRange: NSRange(location: 5, length: 0),
+                             replacementRange: implicitRange)
+        try MilkdownTestSupport.wait("没有收到原生组字内容", timeout: 2) {
+            view.document.blocks.last?.plainText == prefix + "nihao" + suffix
+        }
+        client.insertText("你好", replacementRange: implicitRange)
+        try MilkdownTestSupport.wait("中文候选尚未提交", timeout: 2) {
+            view.document.blocks.last?.plainText == prefix + "你好" + suffix &&
+                (try? MilkdownTestSupport.script(view, "workfollowEditor.imeLog().some(event => event.e === 'ce')")) as? Bool == true
+        }
+    }
+
+    func testChineseInputKeepsInlineTypingStylesAfterReturn() async throws {
+        let formats: [(String, [String: String], DocumentMark)] = [
+            ("format", ["id": "bold"], .bold),
+            ("format", ["id": "italic"], .italic),
+            ("format", ["id": "underline"], .underline),
+            ("format", ["id": "strikethrough"], .strikethrough),
+            ("format", ["id": "inlineCode"], .code),
+            ("format", ["id": "highlight"], .highlight),
+            ("color", ["value": "#35669A"], .textColor("#35669A")),
+            ("highlight", ["value": "#FCB566"], .highlightColor("#FCB566")),
+        ]
+        for (command, payload, mark) in formats {
+            let (_, view, window) = try await fixture(document: .init(blocks: [.init(kind: .paragraph, runs: [])]))
+            defer { window.contentView = nil; window.close() }
+            let client = try MilkdownTestSupport.inputClient(view)
+            try MilkdownTestSupport.command(view, command, payload)
+            try commitChineseText(client, in: view)
+            let committed = try XCTUnwrap(view.document.blocks.first)
+            XCTAssertEqual(committed.runs, [.init(text: "你好", marks: [mark])], "候选词上屏后应保留 \(mark)")
+            try dispatchNewline(view)
+            try MilkdownTestSupport.wait("输入 \(mark) 后未正常换行", timeout: 2) {
+                view.document.blocks.count == 2
+            }
+            XCTAssertEqual(view.document.blocks.first, committed, "换行后前一行应保留 \(mark)")
+        }
+    }
+
+    func testChineseInputInsideStyledTextRetainsItsLinkAndColors() async throws {
+        let marks: Set<DocumentMark> = [
+            .bold, .textColor("#35669A"), .highlightColor("#FCB566"), .link("https://example.com"),
+        ]
+        let block = DocumentBlock(kind: .paragraph, runs: [.init(text: "工作记录", marks: marks)])
+        let (_, view, _) = try await fixture(document: .init(blocks: [block]))
+        let client = try MilkdownTestSupport.inputClient(view)
+        try MilkdownTestSupport.select(view, NSRange(location: 2, length: 0))
+        try commitChineseText(client, in: view, prefix: "工作", suffix: "记录")
+        let committed = try XCTUnwrap(view.document.blocks.first)
+        XCTAssertTrue(committed.runs.allSatisfy { $0.marks == marks }, "编辑已带样式的文字时应保留颜色和链接")
+        XCTAssertEqual(try MilkdownTestSupport.script(view, "document.querySelector('.wf-block-content a')?.getAttribute('href')") as? String,
+                       "https://example.com")
+        try MilkdownTestSupport.command(view, "undo")
+        await view.flush()
+        XCTAssertEqual(view.document.blocks.first, block)
+        try MilkdownTestSupport.command(view, "redo")
+        await view.flush()
+        XCTAssertEqual(view.document.blocks.first, committed)
+        try MilkdownTestSupport.command(view, "focusEnd")
+        try dispatchNewline(view)
+        try MilkdownTestSupport.wait("换行未完成", timeout: 2) { view.document.blocks.count == 2 }
+        client.insertText("下一行", replacementRange: NSRange(location: NSNotFound, length: 0))
+        try MilkdownTestSupport.wait("下一行文字未完成", timeout: 2) { view.document.blocks.last?.plainText == "下一行" }
+        XCTAssertEqual(view.document.blocks.first, committed)
+        XCTAssertEqual(view.document.blocks.last?.runs.flatMap(\.marks), [])
+    }
+
+    /// 无输入法活动时空列表项回车仍是合法的「退出列表」降级，列表项中回车新增一项。
+    func testPlainEnterOnEmptyListItemExitsList() async throws {
+        let document = NativeDocument(blocks: [
+            DocumentBlock(id: UUID(), kind: .bullet, runs: [DocumentRun(text: "甲")]),
+            DocumentBlock(id: UUID(), kind: .bullet, runs: []),
+        ])
+        let (model, view, _) = try await fixture(document: document)
+        try MilkdownTestSupport.select(view, NSRange(location: 2, length: 0)) // 光标进空列表项
+        try pressEnter(view)
+        await view.flush()
+        XCTAssertEqual(model.document.blocks.count, 2)
+        XCTAssertEqual(model.document.blocks[1].kind, .paragraph, "空列表项的普通回车应正常退出列表")
+        // 有内容的列表项回车应新增一项
+        try MilkdownTestSupport.select(view, NSRange(location: 1, length: 0)) // 光标到「甲」末尾
+        try pressEnter(view)
+        await view.flush()
+        XCTAssertEqual(model.document.blocks.count, 3)
+        XCTAssertEqual(model.document.blocks[0].kind, .bullet)
+        XCTAssertEqual(model.document.blocks[1].kind, .bullet, "列表项中回车应新增列表项")
+        XCTAssertEqual(model.document.blocks[1].plainText, "")
     }
 }

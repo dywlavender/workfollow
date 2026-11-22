@@ -179,6 +179,13 @@ enum DocumentExternalClipboardCodec {
                 blocks += codeLines.map { DocumentBlock(kind: .code, runs: [DocumentRun(text: $0)]) }
                 continue
             }
+            if let parsed = markdownTable(lines, at: index) {
+                structural = true
+                blocks.append(DocumentBlock(kind: .paragraph,
+                    runs: [DocumentRun(text: "\u{FFFC}", table: parsed.table)]))
+                index = parsed.nextIndex
+                continue
+            }
             if line.isEmpty {
                 blocks.append(DocumentBlock(kind: .paragraph, runs: [DocumentRun(text: "")]))
             } else if let parsedLine = markdownLine(line) {
@@ -358,6 +365,62 @@ enum DocumentExternalClipboardCodec {
         case .codeBlock: .code
         case .divider: .divider
         }
+    }
+
+    private static func markdownTable(_ lines: [String], at index: Int) -> (table: NativeTable, nextIndex: Int)? {
+        guard index + 1 < lines.count,
+              let header = markdownTableCells(lines[index]),
+              let delimiter = markdownTableCells(lines[index + 1]),
+              header.count == delimiter.count,
+              delimiter.allSatisfy({ $0.range(of: #"^:?-+:?$"#, options: .regularExpression) != nil }),
+              MarkdownSyntax.parse(lines[index].trimmingCharacters(in: .whitespaces))
+                .blocks.first?.kind == .paragraph else { return nil }
+
+        var rows = [header.map(markdownTableCellText)]
+        var nextIndex = index + 2
+        while nextIndex < lines.count,
+              let cells = markdownTableCells(lines[nextIndex]),
+              MarkdownSyntax.parse(lines[nextIndex].trimmingCharacters(in: .whitespaces))
+                .blocks.first?.kind == .paragraph {
+            rows.append(cells.map(markdownTableCellText))
+            nextIndex += 1
+        }
+        // Pad instead of truncating excess cells, so imported text is never discarded.
+        return (NativeTable(rows: rows), nextIndex)
+    }
+
+    private static func markdownTableCells(_ line: String) -> [String]? {
+        let indentation = line.prefix { $0 == " " || $0 == "\t" }
+        guard indentation.count <= 3, !indentation.contains("\t") else { return nil }
+        let source = line.trimmingCharacters(in: .whitespaces)
+        var cells: [String] = [], cell = ""
+        var backslashes = 0
+        var endsWithPipe = false
+        for character in source {
+            if character == "|", backslashes % 2 == 0 {
+                cells.append(cell); cell = ""
+                endsWithPipe = true
+            } else {
+                if character == "|" {
+                    // GFM requires escaped pipes even inside code spans.
+                    cell.removeLast()
+                }
+                cell.append(character)
+                endsWithPipe = false
+            }
+            backslashes = character == "\\" ? backslashes + 1 : 0
+        }
+        guard !cells.isEmpty else { return nil } // No unescaped pipe.
+        cells.append(cell)
+        if source.hasPrefix("|") { cells.removeFirst() }
+        if endsWithPipe, cells.count > 1 { cells.removeLast() }
+        return cells.map { $0.trimmingCharacters(in: .whitespaces) }
+    }
+
+    private static func markdownTableCellText(_ cell: String) -> String {
+        let source = cell as NSString
+        return MarkdownSyntax.parseInlines(source, in: NSRange(location: 0, length: source.length))
+            .map(\.text).joined()
     }
 
     private static func markdownLine(_ line: String) -> (block: MarkdownSyntax.Block, indentLevel: Int, ordinal: Int?)? {

@@ -30,14 +30,16 @@ final class TaskInspectorHierarchyRenderTests: XCTestCase {
         }
         let initialX = try left(".wf-block-content")
         XCTAssertEqual(initialX, TaskInspectorMetrics.horizontalPadding, accuracy: 1)
+        try MilkdownTestSupport.hoverBlock(text)
         XCTAssertEqual(try left(".wf-block-handle"), 5, accuracy: 0.5)
         let before = text.document
         try MilkdownTestSupport.script(text, "document.querySelector('.wf-block-handle').click()")
-        XCTAssertTrue(text.menuPanel?.isVisible == true)
+        try MilkdownTestSupport.wait("原生段落菜单未打开") { text.menuPanel?.isVisible == true }
         XCTAssertEqual(text.document, before)
         try MilkdownTestSupport.script(text, "document.body.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}))")
         for level in 1...3 {
             try MilkdownTestSupport.command(text, "format", ["id": "heading\(level)"])
+            try MilkdownTestSupport.hoverBlock(text)
             XCTAssertEqual(try left(".wf-block-content"), initialX, accuracy: 1)
             XCTAssertEqual(try left(".wf-block-handle"), 5, accuracy: 0.5)
         }

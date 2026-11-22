@@ -2,6 +2,7 @@
 """Build the offline editor and package only its runtime assets."""
 import argparse
 import io
+import json
 import os
 from pathlib import Path
 import shutil
@@ -17,7 +18,9 @@ def build(app=None):
     node = shutil.which("node") or next((str(p) for p in [Path("/opt/homebrew/bin/node"), Path("/usr/local/bin/node")] if p.exists()), None)
     if not node:
         raise RuntimeError("构建 Milkdown 编辑器需要本机 Node。")
-    if not (WEB / "node_modules/@milkdown/core/package.json").is_file():
+    manifest = json.loads((WEB / "package.json").read_text(encoding="utf-8"))
+    dependencies = manifest["dependencies"] | manifest["devDependencies"]
+    if any(not (WEB / "node_modules" / name / "package.json").is_file() for name in dependencies):
         npm = shutil.which("npm") or str(Path(node).parent / "npm")
         environment = dict(os.environ, PATH=str(Path(node).parent) + os.pathsep + os.environ.get("PATH", ""))
         subprocess.run([npm, "ci", "--no-audit", "--no-fund", "--ignore-scripts", "--cache", str(WEB / ".npm-cache")],
