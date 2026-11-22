@@ -40,33 +40,36 @@ enum NoteDirectoryIcon: String, CaseIterable {
         return Self(rawValue: value) ?? legacyIcons[value]
     }
 
-    /// 目录树渲染用的 Phosphor 双色调资产（Assets.xcassets，模板渲染，
+    /// 目录树渲染用的 Phosphor 线性资产（Assets.xcassets，模板渲染，
     /// 自动跟随深浅色与调用方的 foregroundStyle）。rawValue 是持久化键，不能动。
-    var duotoneAssetName: String { "wf.dir.\(String(describing: self))" }
+    /// 历史注：曾用过双色调（duotone），2026-11-14 换成 regular 线性——
+    /// 16px 下双色调的 20% 底层糊成一团（目录栏设计稿方案 B 的论证）。
+    var treeAssetName: String { "wf.dir.\(String(describing: self))" }
 
-    /// 没有显式图标时的兜底：真文件夹与「未归档」托盘也走双色调
-    /// （默认文件夹正是「太丑」的重灾区）；笔记的 doc.text 不在表里，
-    /// 保持 SF Symbols——树里每行笔记都上双色调会太吵。
-    static func defaultDuotoneAsset(symbol: String) -> String? {
+    /// 没有显式图标时的兜底：真文件夹与「未归档」托盘也走线性资产；
+    /// 笔记的 doc.text 不在表里——笔记行默认不带图标（NN/g：装饰性图标
+    /// 损害可扫读性；Notion：图标是用户逐项设置的元数据，不设就没有）。
+    static func defaultTreeAsset(symbol: String) -> String? {
         switch symbol {
-        case "folder": return NoteDirectoryIcon.folder.duotoneAssetName
+        case "folder": return NoteDirectoryIcon.folder.treeAssetName
         case "tray": return "wf.dir.tray"
         default: return nil
         }
     }
 }
 
-/// Phosphor 双色调目录图标，三处共用：目录树行、图标选择网格、拖拽预览。
-/// 有 `icon`（用户明确选择的枚举）或命中 `defaultDuotoneAsset(symbol:)`
-/// 兜底时渲染资产；否则回退 SF Symbols。颜色由调用方 foregroundStyle 决定。
+/// Phosphor 线性目录图标，三处共用：目录树行、图标选择网格、拖拽预览。
+/// 有 `icon`（用户明确选择的枚举）或命中 `defaultTreeAsset(symbol:)`
+/// 兜底时渲染资产；否则回退 SF Symbols。颜色由调用方 foregroundStyle 决定
+/// （文件夹跟随自己设置的颜色，未设置时是次级灰）。
 struct NoteDirectoryGlyph: View {
     let icon: NoteDirectoryIcon?
     let symbol: String
     var size: CGFloat = 16
 
     var body: some View {
-        if let asset = icon?.duotoneAssetName
-            ?? NoteDirectoryIcon.defaultDuotoneAsset(symbol: symbol) {
+        if let asset = icon?.treeAssetName
+            ?? NoteDirectoryIcon.defaultTreeAsset(symbol: symbol) {
             Image(asset)
                 .resizable()
                 .renderingMode(.template)
@@ -85,7 +88,8 @@ struct NoteDirectoryIconMenu: View {
     let select: (String?) -> Void
 
     var body: some View {
-        BusinessMenu("更换图标", systemImage: "square.grid.2x2", width: 252) {
+        // 与「移动到」等同级子菜单保持一致：标题不带装饰图标。
+        BusinessMenu("更换图标", width: 252) {
             NoteDirectoryIconGrid(selected: NoteDirectoryIcon.resolve(icon), select: select)
             Divider()
             Button("恢复默认") { select(nil) }.disabled(icon == nil)

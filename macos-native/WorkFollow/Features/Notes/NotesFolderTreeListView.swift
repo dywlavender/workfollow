@@ -358,6 +358,22 @@ struct NotesFolderTreeListView: View {
             .background(WFColors.quickAddIdleFill, in: Capsule())
     }
 
+    /// 树行左缘的缩进参考线：每个祖先层级一条 1px 竖线（Obsidian 的
+    /// renderIndentGuides / VS Code `renderIndentGuides: always` 口径）。
+    /// 第一条落在第 0 级文件夹图标列中心（x≈36），之后每级 +16。
+    /// 祖先折叠的行根本不会渲染，可见行天然满足参考线的连续性。
+    private func indentGuides(depth: Int) -> some View {
+        HStack(spacing: 0) {
+            ForEach(0..<max(0, depth), id: \.self) { level in
+                Color.primary.opacity(0.07)
+                    .frame(width: 1)
+                    .padding(.leading, level == 0 ? 36 : 15)
+            }
+            Color.clear
+        }
+        .frame(maxHeight: .infinity)
+    }
+
     @ViewBuilder
     private func noteChildren(_ items: [Note], depth: Int) -> some View {
         // 空文件夹不再渲染「暂无笔记」占位（用户要求），直接留白。
@@ -374,6 +390,8 @@ struct NotesFolderTreeListView: View {
         let count = notes.notes(inFolderNamed: name, query: query, favorites: favorites).count
         let hovered = hoveredFolderID == nodeID
         let symbol = NoteDirectoryIcon.resolve(icon)?.rawValue ?? (real ? "folder" : "tray")
+        // 方案 B：图标本身带文件夹设置的颜色（色板由用户自选），未设置时退回次级灰。
+        let iconColor = nameColorHex.flatMap { NSColor(documentHex: $0) }.map { Color(nsColor: $0) }
         let target = NoteDirectoryDropDelegate(notes: notes, rowID: nodeID, folderName: name, indicator: $dropTarget)
         HStack(spacing: 5) {
             // 行主体用真正的 Button，不给整个 HStack 挂 onTapGesture。
@@ -387,6 +405,7 @@ struct NotesFolderTreeListView: View {
                         .foregroundStyle(WFColors.tertiaryText)
                     NoteDirectoryGlyph(icon: NoteDirectoryIcon.resolve(icon),
                                        symbol: real ? "folder" : "tray", size: 16)
+                        .foregroundStyle(iconColor ?? WFColors.secondaryText)
                     Text(name).font(WFType.navigation).lineLimit(1)
                         .ifLet(nameColorHex.flatMap { NSColor(documentHex: $0) }) { text, color in
                             text.foregroundStyle(Color(nsColor: color))
@@ -418,6 +437,7 @@ struct NotesFolderTreeListView: View {
         .padding(.leading, CGFloat(depth) * 16 + 6)
         .padding(.trailing, WFSpace.sm)
         .frame(height: NoteDirectoryDropDelegate.rowHeight)
+        .background(alignment: .leading) { indentGuides(depth: depth) }
         .contentShape(Rectangle())
         .onHover { inside in
             if inside { hoveredFolderID = nodeID }
@@ -457,7 +477,8 @@ struct NotesFolderTreeListView: View {
                 if depth > 0 {
                     Button("移到根目录") { notes.moveFolder(id: nodeID, under: nil) }
                 }
-                NoteDirectoryIconMenu(icon: icon) { notes.setFolderIcon($0, for: nodeID) }
+                // 图标与名称颜色统一在「编辑文件夹…」里调（同一格网格 +
+                // 色板 + 实时预览 + 保存才生效），右键不再单设「更换图标」。
                 Button("编辑文件夹…") {
                     editingFolder = notes.folderNodes.first { $0.id == nodeID }
                 }
@@ -493,9 +514,14 @@ struct NotesFolderTreeListView: View {
             detailOnly = true
         }
         HStack(spacing: 5) {
-            NoteDirectoryGlyph(icon: NoteDirectoryIcon.resolve(note.icon),
-                               symbol: "doc.text", size: 15)
-                .foregroundStyle(selected ? WFColors.accent : WFColors.secondaryText)
+            // 笔记行默认不带图标（NN/g：装饰性图标损害可扫读性）；只有
+            // 用户手动设过图标的笔记才显示。占位块保证与文件夹名对齐。
+            if let iconCase = NoteDirectoryIcon.resolve(note.icon) {
+                NoteDirectoryGlyph(icon: iconCase, symbol: "doc.text", size: 15)
+                    .foregroundStyle(selected ? WFColors.accent : WFColors.secondaryText)
+            } else {
+                Color.clear.frame(width: 15, height: 1)
+            }
             if floatingNotes.isOpen(note.id) {
                 Image(systemName: "rectangle.on.rectangle").font(.caption2)
                     .foregroundStyle(WFColors.accent)
@@ -512,6 +538,7 @@ struct NotesFolderTreeListView: View {
         .padding(.leading, CGFloat(depth) * 16 + 23)
         .padding(.trailing, WFSpace.sm)
         .frame(height: 28)
+        .background(alignment: .leading) { indentGuides(depth: depth) }
         .contentShape(Rectangle())
         .rowHoverBackground(selected: selected, cornerRadius: 6)
         .onTapGesture(perform: openNote)
