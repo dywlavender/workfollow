@@ -64,19 +64,19 @@ final class FocusRelayTests: XCTestCase {
         let (_, _, window, host) = try makeShell()
         defer { window.contentView = nil; window.close() }
         let title = try XCTUnwrap(firstResponderField(in: host))
-        let body = try MilkdownTestSupport.editor(in: host)
+        let body = try TipTapTaskTestSupport.editor(in: host)
 
         XCTAssertTrue(window.makeFirstResponder(title))
         XCTAssertNotNil(title.currentEditor())
-        body.focus()
+        body.focusEditor()
         InspectorPanelTestSupport.settle(window)
 
-        XCTAssertTrue(MilkdownTestSupport.isFocused(body), "过期的标题编辑通知不能从正文抢回焦点")
+        XCTAssertTrue(TipTapTaskTestSupport.isFocused(body), "过期的标题编辑通知不能从正文抢回焦点")
         XCTAssertNil(title.currentEditor())
 
         XCTAssertTrue(window.makeFirstResponder(title))
         InspectorPanelTestSupport.settle(window)
-        body.focus()
+        body.focusEditor()
         XCTAssertTrue(window.makeFirstResponder(title))
         InspectorPanelTestSupport.settle(window)
 
@@ -87,7 +87,7 @@ final class FocusRelayTests: XCTestCase {
         let (environment, id, window, host) = try makeShell()
         defer { window.close() }
         let title = try XCTUnwrap(firstResponderField(in: host), "标题字段应已建出来")
-        let body = try MilkdownTestSupport.editor(in: host)
+        let body = try TipTapTaskTestSupport.editor(in: host)
 
         window.makeFirstResponder(title)
         // Return 走字段的 doCommandBy：与真实按键同一条路径。
@@ -96,7 +96,7 @@ final class FocusRelayTests: XCTestCase {
                                      doCommandBy: #selector(NSResponder.insertNewline(_:)))
         RunLoop.main.run(until: Date().addingTimeInterval(0.15))
 
-        XCTAssertTrue(MilkdownTestSupport.isFocused(body),
+        XCTAssertTrue(TipTapTaskTestSupport.isFocused(body),
                       "标题 Return 后焦点应落在正文，实际 \(String(describing: window.firstResponder))")
         XCTAssertNotNil(environment.taskWorkspace.task(for: id))
     }
@@ -105,13 +105,13 @@ final class FocusRelayTests: XCTestCase {
         let (_, _, window, host) = try makeShell()
         defer { window.close() }
         let title = try XCTUnwrap(firstResponderField(in: host))
-        let body = try MilkdownTestSupport.editor(in: host)
+        let body = try TipTapTaskTestSupport.editor(in: host)
         window.makeFirstResponder(title)
         let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
         _ = title.delegate?.control?(title, textView: editor,
                                      doCommandBy: #selector(NSResponder.cancelOperation(_:)))
         RunLoop.main.run(until: Date().addingTimeInterval(0.15))
-        XCTAssertFalse(MilkdownTestSupport.isFocused(body), "Esc 只结束编辑，不接力到正文")
+        XCTAssertFalse(TipTapTaskTestSupport.isFocused(body), "Esc 只结束编辑，不接力到正文")
     }
 
     func testPaletteBlankCreateRequestsTitleFocus() throws {

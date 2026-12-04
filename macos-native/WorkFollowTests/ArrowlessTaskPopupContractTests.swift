@@ -58,7 +58,7 @@ final class ArrowlessTaskPopupContractTests: XCTestCase {
             let source = try String(contentsOf: businessSourceRoot.appendingPathComponent(path),
                                     encoding: .utf8)
             XCTAssertEqual(try occurrenceCount(of: "\\.popover\\s*\\(", in: source), 0, path)
-            XCTAssertTrue(source.contains("AnchoredPropertyPanel"), path)
+            XCTAssertTrue(source.contains("AnchoredPropertyPanel") || source.contains(".anchoredPropertyPanel("), path)
         }
     }
 
@@ -171,7 +171,7 @@ final class ArrowlessTaskPopupContractTests: XCTestCase {
         }
 
         // 一次性命令 / 会开别的窗口 / 不可逆 → perform（先关菜单再执行）
-        for call in ["workspace.delete(", "workspace.skip(", "workspace.duplicate(",
+        for call in ["workspace.requestDelete(", "workspace.skip(", "workspace.duplicate(",
                      "environment.convertTaskToNote("] {
             XCTAssertTrue(source.contains("perform { _ = \(call)")
                             || source.contains("perform { \(call)"),
@@ -187,37 +187,17 @@ final class ArrowlessTaskPopupContractTests: XCTestCase {
                       "开始专注是一次性命令，执行后必须收菜单")
     }
 
-    /// 「可反复改的属性」点完必须留着面板。
-    ///
-    /// ⚠️ 这三处（清单颜色 / 清单图标 / 倒数日图标）原来都是 `改值` 紧接一个关闭调用，
-    /// 用户想换个色得把面板重新点开一遍。留着的前提是**选中态读活值**
-    /// （`listMeta` / `symbol` 都随写入更新），否则「不关」会退化成「不刷新」——
-    /// 那就比原来更糟。
-    func testRepeatablePropertyPickersKeepTheirPanelOpen() throws {
+    func testListAppearanceEditsStayInDraftUntilSave() throws {
         let management = try String(contentsOf: businessSourceRoot.appendingPathComponent(
-            "Features/Tasks/TaskManagementViews.swift"), encoding: .utf8)
+            "Features/Tasks/TaskListEditorView.swift"), encoding: .utf8)
+        XCTAssertTrue(management.contains("ListColorPalette(colorIndex: $draft.colorIndex"))
+        XCTAssertTrue(management.contains("Button { draft.icon = value }"))
+        XCTAssertTrue(management.contains("Button(\"无图标\") { draft.icon = nil }"))
+        XCTAssertTrue(management.contains("onSubmit: save"))
+        XCTAssertTrue(management.contains("workspace.saveListDetails(draft"))
+    }
 
-        let colorAction = try actionBody(
-            in: management, from: "_ = workspace.setListColor(name, colorIndex: index)")
-        XCTAssertFalse(colorAction.contains("onDismiss"),
-                       "选颜色是可反复改的属性，点完不该关面板")
-
-        let iconAction = try actionBody(in: management, from: "_ = workspace.setListIcon(name, emoji)")
-        XCTAssertFalse(iconAction.contains("onDismiss"),
-                       "选图标是可反复改的属性，点完不该关面板")
-
-        let clearAction = try actionBody(in: management, from: "_ = workspace.setListIcon(name, nil)")
-        XCTAssertFalse(clearAction.contains("onDismiss"),
-                       "「无图标」清除后要留在面板里，否则看不到它变成「无图标（当前）」")
-
-        // 呈现宿主必须还在：Esc（`PopupEscapeRegistry` 按键名次、子面板压过宿主）
-        // 与「点面板外」（`PopupInteractionRegistry`）都由 AnchoredPropertyPanel 提供。
-        // 换掉它，这两条关闭通道会一起消失，面板就再也关不掉了。
-        for marker in ["isPresented: $showColorPicker", "isPresented: $showIconPicker"] {
-            XCTAssertTrue(management.contains("AnchoredPropertyPanel(\(marker)"),
-                          "\(marker) 必须仍由 AnchoredPropertyPanel 呈现")
-        }
-
+    func testCountdownIconPickerStaysOpenAfterSelection() throws {
         let countdown = try String(contentsOf: businessSourceRoot.appendingPathComponent(
             "Features/Countdown/CountdownEditorView.swift"), encoding: .utf8)
         let symbolAction = try actionBody(in: countdown, from: "symbol = option")

@@ -2,10 +2,21 @@ import AppKit
 import SwiftUI
 
 struct AppCommands: Commands {
-    @ObservedObject private var editorSession = MilkdownEditorRegistry.shared
+    @ObservedObject private var compactSession = TipTapCompactEditorRegistry.shared
     @ObservedObject private var shortcuts = AppShortcutStore.shared
     @ObservedObject var environment: AppEnvironment
     @ObservedObject var quickAdd: GlobalQuickAddController
+    @ObservedObject private var noteCommands: TipTapNoteCommandRouter
+    @ObservedObject private var noteVisits: NoteVisitHistory
+    @ObservedObject private var navigation: AppNavigation
+
+    init(environment: AppEnvironment, quickAdd: GlobalQuickAddController) {
+        self.environment = environment
+        self.quickAdd = quickAdd
+        _noteCommands = ObservedObject(wrappedValue: environment.tipTapNoteCommandRouter)
+        _noteVisits = ObservedObject(wrappedValue: environment.notesWorkspace.visitHistory)
+        _navigation = ObservedObject(wrappedValue: environment.navigation)
+    }
 
     var body: some Commands {
         CommandGroup(replacing: .appSettings) {
@@ -15,8 +26,6 @@ struct AppCommands: Commands {
         CommandGroup(replacing: .newItem) {
             Button("新建任务") { environment.newTask() }
                 .keyboardShortcut(shortcuts.chord(for: .newTask).swiftUIShortcut)
-            Button("新建悬浮笔记") { environment.newFloatingNote() }
-                .keyboardShortcut(shortcuts.chord(for: .newFloatingNote).swiftUIShortcut)
         }
         CommandGroup(replacing: .undoRedo) {
             Button("撤销") { routeHistory(redo: false) }
@@ -28,16 +37,77 @@ struct AppCommands: Commands {
         }
         CommandGroup(after: .textEditing) {
             Button("查找正文…") {
+                if let editor = compactEditor { editor.perform("find"); return }
+                if noteCommands.perform("find") { return }
                 let item = NSMenuItem()
                 item.tag = NSTextFinder.Action.showFindInterface.rawValue
                 NSApp.sendAction(#selector(NSTextView.performFindPanelAction(_:)),
                                  to: nil, from: item)
             }
             .keyboardShortcut(shortcuts.chord(for: .findBody).swiftUIShortcut)
+            Button("复制为 Markdown") {
+                if noteCommands.perform("copyMarkdown", requiresEditorFocus: true) { return }
+                else if let editor = compactEditor { editor.perform("copyMarkdown") }
+            }
+            .disabled(noteEditor == nil && compactEditor == nil)
+            Button("粘贴并匹配样式") {
+                if let noteEditor { noteEditor.pasteMatchingStyle() }
+                else if let editor = compactEditor { editor.pasteMatchingStyle() }
+            }
+                .keyboardShortcut(shortcuts.chord(for: .pasteMatchingStyle).swiftUIShortcut)
+                .disabled(!canEditFocusedBody)
+            Button("段落上移") { moveParagraph("moveParagraphUp") }
+                .keyboardShortcut(shortcuts.chord(for: .moveParagraphUp).swiftUIShortcut)
+                .disabled(!canMoveParagraph)
+            Button("段落下移") { moveParagraph("moveParagraphDown") }
+                .keyboardShortcut(shortcuts.chord(for: .moveParagraphDown).swiftUIShortcut)
+                .disabled(!canMoveParagraph)
+            Button(noteCommands.value.source ? "返回笔记编辑" : "Markdown 源码") {
+                noteCommands.perform("source")
+            }
+            .keyboardShortcut("/", modifiers: .command)
+            .disabled(environment.activeTipTapNoteEditor?.permitsEditing != true)
+            Button("将选中文本转为待办") {
+                noteCommands.perform("createTasks", requiresEditorFocus: true)
+            }
+            .keyboardShortcut("t", modifiers: [.command, .option])
+            .disabled(environment.activeTipTapNoteEditor?.permitsEditing != true)
+            Button("显示或隐藏格式工具栏") {
+                if let editor = compactToolbarEditor { editor.perform("toggleToolbar"); return }
+                let isMain = environment.activeTipTapNoteEditor === environment.visibleTipTapNoteEditor
+                let key = isMain ? TipTapFormattingToolbarPreference.note : TipTapFormattingToolbarPreference.floatingNote
+                TipTapFormattingToolbarPreference.toggle(key, defaultVisible: isMain)
+            }
+            .keyboardShortcut("t", modifiers: [.command, .shift])
+            .disabled(environment.activeTipTapNoteEditor?.permitsEditing != true && compactToolbarEditor?.permitsEditing != true)
+            Button("查找并替换…") {
+                if let editor = compactEditor { editor.perform("findReplace") }
+                else { noteCommands.perform("findReplace") }
+            }
+                .keyboardShortcut("f", modifiers: [.command, .option])
+                .disabled(environment.activeTipTapNoteEditor?.permitsEditing != true && compactEditor?.permitsEditing != true)
         }
         CommandMenu("导航") {
             Button("快速打开…") { environment.commandPalettePresented = true }
                 .keyboardShortcut(shortcuts.chord(for: .quickOpen).swiftUIShortcut)
+            Button("上一篇笔记") { environment.moveNoteVisit(by: -1) }
+                .keyboardShortcut("[", modifiers: .command)
+                .disabled(environment.activeTipTapNoteEditor == nil || !noteVisits.canGoBack)
+            Button("下一篇笔记") { environment.moveNoteVisit(by: 1) }
+                .keyboardShortcut("]", modifiers: .command)
+                .disabled(environment.activeTipTapNoteEditor == nil || !noteVisits.canGoForward)
+            Button(environment.notesImmersive ? "退出沉浸写作" : "沉浸写作") { environment.notesImmersive.toggle() }
+                .keyboardShortcut("f", modifiers: [.command, .shift])
+                .disabled(navigation.destination != .notes || environment.visibleTipTapNoteEditor == nil ||
+                          environment.activeTipTapNoteEditor !== environment.visibleTipTapNoteEditor)
+            Button("版本历史…") {
+                if let editor = environment.activeTipTapNoteEditor, let id = editor.presentedNoteID {
+                    environment.showNoteHistory(id, from: editor)
+                }
+            }
+            .keyboardShortcut("h", modifiers: [.command, .shift])
+            .disabled(environment.activeTipTapNoteEditor?.presentedNoteID.flatMap(environment.notesWorkspace.note)?.deletedAt != nil ||
+                      environment.activeTipTapNoteEditor == nil)
             Divider()
             Toggle("启用全局快速添加（\(shortcuts.chord(for: .globalQuickAdd).label)）",
                    isOn: Binding(get: { quickAdd.isEnabled }, set: { enabled in
@@ -125,22 +195,7 @@ struct AppCommands: Commands {
             Button("新手引导") { environment.showWelcomeGuide() }
             Button("重置新手引导…") { environment.resetWelcomeGuide() }
         }
-        #if DEBUG
-        // 编辑器内核切换的 P0 骨架验收入口（验收后随正式组件移除）。
-        CommandMenu("调试") {
-            Button("Quill 内核 Spike") {
-                quillSpike.presentWindow()
-            }
-            Button("Quill 探针：注入文本") {
-                NotificationCenter.default.post(name: .quillProbeInsert, object: nil)
-            }
-        }
-        #endif
     }
-
-    #if DEBUG
-    private let quillSpike = QuillSpikeWindowController()
-    #endif
 
     /// Text first responders keep their native history; business commands use
     /// the workspace history only after editing has ended.
@@ -150,20 +205,37 @@ struct AppCommands: Commands {
         return responder.undoManager
     }
 
+    private var noteEditor: TipTapNoteWebView? {
+        guard let editor = environment.activeTipTapNoteEditor, editor.hasEditorFocus else { return nil }
+        return editor
+    }
+    private var compactEditor: TipTapCompactWebView? { compactSession.focusedEditor }
+    private var compactToolbarEditor: TipTapCompactWebView? { compactEditor ?? compactSession.nativeToolbarEditor }
+    private var canEditFocusedBody: Bool {
+        noteEditor?.permitsEditing ?? compactEditor?.permitsEditing ?? false
+    }
+    private var canMoveParagraph: Bool {
+        canEditFocusedBody && (noteEditor == nil || !noteCommands.value.source)
+    }
+    private func moveParagraph(_ command: String) {
+        if noteCommands.perform(command, requiresEditorFocus: true) { return }
+        if let editor = compactEditor { editor.perform(command) }
+    }
     private var canUndo: Bool {
-        if let editor = editorSession.focusedEditor { return editor.canUndo }
+        if noteEditor != nil { return noteCommands.value.canUndo }
+        if let editor = compactEditor { return editor.canUndo }
         return textUndoManager?.canUndo ?? environment.taskWorkspace.canUndo
     }
     private var canRedo: Bool {
-        if let editor = editorSession.focusedEditor { return editor.canRedo }
+        if noteEditor != nil { return noteCommands.value.canRedo }
+        if let editor = compactEditor { return editor.canRedo }
         return textUndoManager?.canRedo ?? environment.taskWorkspace.canRedo
     }
 
     private func routeHistory(redo: Bool) {
-        if let editor = editorSession.focusedEditor { editor.perform(redo ? "redo" : "undo") }
-        else if let editor = NSApp.keyWindow?.firstResponder as? NativeTextView {
-            if redo { editor.redo(nil) } else { editor.undo(nil) }
-        } else if let manager = textUndoManager {
+        if noteCommands.perform(redo ? "redo" : "undo", requiresEditorFocus: true) { return }
+        if let editor = compactEditor { editor.perform(redo ? "redo" : "undo") }
+        else if let manager = textUndoManager {
             if redo { manager.redo() } else { manager.undo() }
         } else if redo { environment.taskWorkspace.redo() }
         else { environment.taskWorkspace.undo() }

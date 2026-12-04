@@ -16,6 +16,7 @@ struct AIConversationView: View {
     var leadingContent: AnyView? = nil
     var artifactContent: ((AIConversationMessage) -> AnyView)? = nil
     var submit: (() -> Void)? = nil
+    var submissionDisabled = false
     /// 历史会话只读查看：隐藏输入区与回写动作，只保留消息流。
     var readOnly = false
     @State private var pinned = true
@@ -25,6 +26,7 @@ struct AIConversationView: View {
     @State private var editingDraft = ""
     @State private var expandedMessageIDs: Set<UUID> = []
     @State private var guidanceDrafts: [UUID: String] = [:]
+    @State private var previewPayload: AIMarkdownPreviewPayload?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -83,7 +85,8 @@ struct AIConversationView: View {
                 AIConversationComposer(model: model,
                     placeholder: model.scene == .note ? "输入消息，或基于当前笔记提问…" : "输入消息…",
                     submit: { if let submit { submit() } else { model.send(using: generate) } },
-                    compact: compact, identifierPrefix: identifierPrefix, instanceID: model.record.id)
+                    compact: compact, identifierPrefix: identifierPrefix, instanceID: model.record.id,
+                    submissionDisabled: submissionDisabled)
                     .frame(maxWidth: 800).padding(.horizontal, compact ? 16 : 24).padding(.bottom, compact ? 12 : 20)
             }
         }.background {
@@ -94,6 +97,9 @@ struct AIConversationView: View {
                 // 这类弹层自带不透明底，不需要也不应该再洗白。
                 if pageCanvasActive { WorkfollowReadingSurface() }
             }
+        }
+        .sheet(item: $previewPayload) { payload in
+            MarkdownPreviewSheet(title: payload.title, markdown: payload.markdown, documentID: payload.id)
         }
     }
 
@@ -119,7 +125,7 @@ struct AIConversationView: View {
                                 editingMessageID = nil; editingDraft = ""
                                 model.editAndResend(message.id, text: draft, using: generate)
                             }.buttonStyle(.plain).foregroundStyle(WFColors.accent)
-                                .disabled(editingDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                .disabled(submissionDisabled || editingDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                             Button("取消") { editingMessageID = nil; editingDraft = "" }
                                 .buttonStyle(.plain).foregroundStyle(WFColors.secondaryText)
                             Spacer()
@@ -174,7 +180,8 @@ struct AIConversationView: View {
                 }
                 if let error = message.error {
                     Text(error).font(WFType.supporting).foregroundStyle(WFColors.danger)
-                    Button("重试") { model.retry(message.id, using: generate) }.buttonStyle(.link).disabled(model.isRunning)
+                    Button("重试") { model.retry(message.id, using: generate) }
+                        .buttonStyle(.link).disabled(model.isRunning || submissionDisabled)
                     // 失败出口变交互入口：补充指示随重试一起发给模型。
                     HStack(spacing: 8) {
                         TextField("告诉模型接下来该怎么做…（随重试一起发送）",
@@ -184,7 +191,8 @@ struct AIConversationView: View {
                             .onSubmit { resendWithGuidance(message) }
                         Button("发送") { resendWithGuidance(message) }
                             .buttonStyle(.plain).foregroundStyle(WFColors.accent).font(WFType.caption)
-                            .disabled((guidanceDrafts[message.id] ?? "").trimmingCharacters(in: .whitespaces).isEmpty)
+                            .disabled(submissionDisabled || (guidanceDrafts[message.id] ?? "")
+                                .trimmingCharacters(in: .whitespaces).isEmpty)
                     }.padding(.horizontal, 10).padding(.vertical, 6)
                     .background(WFColors.secondarySurface, in: RoundedRectangle(cornerRadius: 8))
                 }
@@ -199,18 +207,26 @@ struct AIConversationView: View {
                 if message.role == .assistant, message.state != .generating, !message.text.isEmpty || message.artifacts?.isEmpty == false {
                     HStack(spacing: 16) {
                         Button("复制", systemImage: "doc.on.doc") {
-                            copy(([message.text] + (message.artifacts ?? []).map(\.content)).filter { !$0.isEmpty }.joined(separator: "\n\n"))
+                            copy(combinedMarkdown(for: message))
                         }
+                        Button("文档预览", systemImage: "doc.richtext") {
+                            previewPayload = AIMarkdownPreviewPayload(
+                                id: message.id.uuidString,
+                                title: "AI 回复预览",
+                                markdown: combinedMarkdown(for: message)
+                            )
+                        }
+                        .accessibilityIdentifier("ai.chat.previewMarkdown")
                         if message.state == .stopped, message.id == model.record.messages.last?.id {
                             Button("继续回复", systemImage: "arrow.right") {
                                 model.input = "请继续刚才未完成的回复"; model.send(using: generate)
-                            }.disabled(model.isRunning)
+                            }.disabled(model.isRunning || submissionDisabled)
                         }
                         if message.state == .complete,
                            message.id == model.record.messages.last(where: { $0.role == .assistant })?.id {
                             Button("重新生成", systemImage: "arrow.counterclockwise") {
                                 model.retry(message.id, using: generate)
-                            }.disabled(model.isRunning)
+                            }.disabled(model.isRunning || submissionDisabled)
                         }
                         if let label = message.completedAtLabel() {
                             Text(label)
@@ -232,13 +248,25 @@ struct AIConversationView: View {
         NSPasteboard.general.clearContents(); NSPasteboard.general.setString(text, forType: .string)
     }
 
+    private func combinedMarkdown(for message: AIConversationMessage) -> String {
+        ([message.text] + (message.artifacts ?? []).map(\.content))
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n\n")
+    }
+
     private func resendWithGuidance(_ message: AIConversationMessage) {
         let guidance = guidanceDrafts[message.id] ?? ""
-        guard !guidance.trimmingCharacters(in: .whitespaces).isEmpty else { return }
+        guard !submissionDisabled, !guidance.trimmingCharacters(in: .whitespaces).isEmpty else { return }
         guidanceDrafts[message.id] = nil
         model.retry(message.id, using: generate, guidance: guidance)
     }
 
+}
+
+private struct AIMarkdownPreviewPayload: Identifiable {
+    let id: String
+    let title: String
+    let markdown: String
 }
 
 private struct AIConversationBottom: PreferenceKey {

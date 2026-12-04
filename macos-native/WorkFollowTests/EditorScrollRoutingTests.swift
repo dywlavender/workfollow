@@ -234,21 +234,6 @@ final class EditorScrollRoutingTests: XCTestCase {
     }
 
     /// `/` 菜单（行尾标着「文字格式」的那张选项框）此前没挂紧凑样式。
-    func testSlashMenuScrollerIsSlimOverlay() throws {
-        let host = NSHostingView(rootView: SlashCommandList(
-            commands: DocumentProfile.standardBlockMenuCommands,
-            selected: 0, compact: false,
-            onSelect: { _ in }, onHover: { _ in })
-            .frame(width: 300, height: 200))
-        let window = InspectorPanelTestSupport.ownerWindow(for: host, width: 300, height: 200)
-        defer { window.close() }
-        let scroll = try XCTUnwrap(findScroll(in: host))
-        XCTAssertEqual(scroll.scrollerStyle, .overlay)
-        let scroller = try XCTUnwrap(scroll.verticalScroller as? CompactOverlayScroller)
-        XCTAssertEqual(scroller.controlSize, .small)
-        XCTAssertTrue(scroll.autohidesScrollers)
-    }
-
     private func findScroll(in view: NSView) -> NSScrollView? {
         findScroll(in: view, where: { _ in true })
     }

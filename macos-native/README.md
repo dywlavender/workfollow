@@ -153,6 +153,8 @@ xcodebuild -project macos-native/WorkFollow.xcodeproj -scheme WorkFollow -destin
 
 ## 正文编辑器
 
-生产正文统一使用离线 Milkdown / ProseMirror。正文标题使用 Milkdown CommonMark 的 `heading` 节点，段落把手使用 Milkdown 的 Block 插件，拖放落点使用 ProseMirror 的 DropCursor。列表重排保留检查状态、提醒和缩进；NativeDocument 与 Delta 持久化保持兼容。Xcode 会通过 `scripts/package-milkdown.py` 构建并打包静态资源；首次源码构建需要本机 Node/npm，依赖按前端锁文件安装。分发 App 不携带 Node 或 node_modules。
+主「笔记」使用随 App 分发的 TipTap 2。直接编辑首行大标题即可改名。选中文本会显示格式工具栏，输入 `/` 或点击块旁的加号可以插入内容。正文由 WebKit 自行滚动，右上角可打开大纲或导出 Markdown。
 
-架构、宿主适配与验证记录见 [Milkdown 全量替换](../docs/milkdown-migration-plan-2026-11-03.md)。
+新正文保存在 `task_documents.block_doc`。保存时同时更新搜索和 CLI 使用的正文投影，旧 `document` 保留。临时 Markdown 对照页的笔记按原 ID 导入主笔记的「Markdown 笔记」文件夹，源文件仍在 `modules/markdown-notes.json`。
+
+笔记、周报、任务详情和浮窗统一使用 TipTap。AI 对话的只读文档使用 Markdown Viewer。Xcode 通过 `scripts/package-editor.py` 构建两套离线资源，使用本机 Node 和锁定的 npm 依赖。

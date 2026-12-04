@@ -109,10 +109,8 @@ extension AppEnvironment {
             navigate(to: .focus)
         case .meetings:
             navigate(to: .meetings)
-        case .notes:
+        case .notes, .floatingNote:
             navigate(to: .notes)
-        case .floatingNote:
-            return newFloatingNote() != nil
         case .allTasks:
             navigation.taskSelectionToPreserveOnNextNavigation = nil
             taskWorkspace.activeList = nil

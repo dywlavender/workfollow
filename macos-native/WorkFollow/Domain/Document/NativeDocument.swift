@@ -2,17 +2,29 @@ import Foundation
 
 struct NativeDocument: Equatable, Codable {
     private var storedBlocks: [DocumentBlock]
+    private var storedNoteBlocks: TipTapNoteNode? = nil
     private var deferred: DeferredDocument?
     var blocks: [DocumentBlock] {
         get { deferred?.displayBlocks() ?? storedBlocks }
         set {
             if let deferred, (try? deferred.resolve()) == nil { return }
-            storedBlocks = newValue; deferred = nil
+            storedBlocks = newValue; storedNoteBlocks = nil; deferred = nil
         }
     }
     var isLoaded: Bool { deferred?.isLoaded ?? true }
+    var pendingResolutionID: ObjectIdentifier? {
+        guard let deferred, !deferred.hasResolved else { return nil }
+        return ObjectIdentifier(deferred)
+    }
     var loadError: Error? { deferred?.loadError }
-    var firstLinePreview: String? { deferred?.summary.firstLine }
+    var firstLinePreview: String? {
+        if let deferred { return deferred.summary.firstLine }
+        return storedBlocks.lazy.compactMap { block in
+            block.plainText.split(whereSeparator: \.isNewline).lazy
+                .map { $0.trimmingCharacters(in: .whitespaces) }.first { !$0.isEmpty }
+                .map { String($0.prefix(160)) }
+        }.first
+    }
     var previewText: String { deferred?.summary.head ?? String(plainText.prefix(160)) }
 
     /// 未水合时的正文摘要（head / tail / firstLine）。
@@ -31,9 +43,10 @@ struct NativeDocument: Equatable, Codable {
 
     init(deferred: DeferredDocument) { storedBlocks = []; self.deferred = deferred }
     func materialized() throws -> NativeDocument { try deferred?.resolve() ?? self }
+    var noteBlocks: TipTapNoteNode? { (try? materialized())?.storedNoteBlocks }
     /// 持久化形态（2026-10-24 内核切换决策）：`{ops, plainText}`——Delta 是真源，
     /// 块模型只是内存投影。**旧档 `{blocks}` 仍可读**（读入即转换，下次保存落新形态）。
-    private enum CodingKeys: String, CodingKey { case blocks, ops, plainText }
+    private enum CodingKeys: String, CodingKey { case blocks, ops, plainText, noteBlocks }
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         if let ops = try? values.decode([QuillDeltaOp].self, forKey: .ops) {
@@ -41,17 +54,23 @@ struct NativeDocument: Equatable, Codable {
         } else {
             storedBlocks = try values.decode([DocumentBlock].self, forKey: .blocks)
         }
+        storedNoteBlocks = try values.decodeIfPresent(TipTapNoteNode.self, forKey: .noteBlocks)
     }
     func encode(to encoder: Encoder) throws {
         let document = try materialized()
         var values = encoder.container(keyedBy: CodingKeys.self)
-        try values.encode(QuillDeltaCodec.delta(from: document), forKey: .ops)
+        if let noteBlocks = document.storedNoteBlocks {
+            try values.encode(document.storedBlocks, forKey: .blocks)
+            try values.encode(noteBlocks, forKey: .noteBlocks)
+        } else {
+            try values.encode(QuillDeltaCodec.delta(from: document), forKey: .ops)
+        }
         try values.encode(document.plainText, forKey: .plainText)
     }
     static func == (lhs: NativeDocument, rhs: NativeDocument) -> Bool {
         if let left = lhs.deferred, left === rhs.deferred { return true }
         guard let left = try? lhs.materialized(), let right = try? rhs.materialized() else { return false }
-        return left.storedBlocks == right.storedBlocks
+        return left.storedBlocks == right.storedBlocks && left.storedNoteBlocks == right.storedNoteBlocks
     }
     func matches(_ query: String, prefix: String = "", suffix: String = "", lowercase: Bool = false) -> Bool {
         func contains(_ text: String) -> Bool {
@@ -67,8 +86,9 @@ struct NativeDocument: Equatable, Codable {
 
     static var empty: NativeDocument { NativeDocument(plainText: "") }
 
-    init(blocks: [DocumentBlock]) {
+    init(blocks: [DocumentBlock], noteBlocks: TipTapNoteNode? = nil) {
         self.storedBlocks = blocks.isEmpty ? [DocumentBlock(kind: .paragraph)] : blocks
+        storedNoteBlocks = noteBlocks
     }
 
     init(plainText: String) {
@@ -81,6 +101,18 @@ struct NativeDocument: Equatable, Codable {
     }
 
     var plainText: String { blocks.map(\.plainText).joined(separator: "\n") }
+
+    func updatingChecklistRows(_ newRows: [DocumentBlock]) -> NativeDocument {
+        let oldRows = blocks
+        guard oldRows != newRows else { return self }
+        let updates = zip(oldRows, newRows).compactMap { old, new -> (UUID, DocumentBlock)? in
+            guard old.id == new.id, old.checklist != new.checklist || old.kind != new.kind,
+                  case .checklist = new.kind else { return nil }
+            return (new.id, new)
+        }
+        let changed = Dictionary(updates, uniquingKeysWith: { first, _ in first })
+        return NativeDocument(blocks: newRows, noteBlocks: noteBlocks?.updatingChecklistItems(changed))
+    }
     var isEmpty: Bool { deferred?.summary.isEmpty ?? (blocks.count == 1 && blocks[0].plainText.isEmpty) }
 
     /// Rebuilds the first-version paragraph model while retaining IDs for lines
@@ -158,6 +190,11 @@ struct ChecklistItemMeta: Equatable, Codable {
     }
 }
 
+struct DocumentCodeMetadata: Equatable, Codable {
+    var groupID: UUID
+    var language: String?
+}
+
 struct DocumentBlock: Identifiable, Equatable, Codable {
     let id: UUID
     var kind: DocumentBlockKind {
@@ -166,6 +203,7 @@ struct DocumentBlock: Identifiable, Equatable, Codable {
             if kind != .ordered { listStart = nil }
             // 正文字号只属于正文段；切到标题/列表/引用/代码时清掉。
             if kind != .paragraph { bodySize = nil }
+            if kind != .code { code = nil }
         }
     }
     var runs: [DocumentRun]
@@ -177,10 +215,12 @@ struct DocumentBlock: Identifiable, Equatable, Codable {
     var bodySize: DocumentBodySize?
     /// 检查项元数据。块换成普通段落/标题时保留，供切回清单时恢复。
     var checklist: ChecklistItemMeta?
+    var code: DocumentCodeMetadata?
 
     init(id: UUID = UUID(), kind: DocumentBlockKind, runs: [DocumentRun] = [],
          indentLevel: Int = 0, listStart: Int? = nil, align: DocumentAlignment? = nil,
-         bodySize: DocumentBodySize? = nil, checklist: ChecklistItemMeta? = nil) {
+         bodySize: DocumentBodySize? = nil, checklist: ChecklistItemMeta? = nil,
+         code: DocumentCodeMetadata? = nil) {
         self.id = id
         self.kind = kind
         self.runs = runs
@@ -189,10 +229,11 @@ struct DocumentBlock: Identifiable, Equatable, Codable {
         self.align = align == .left ? nil : align
         self.bodySize = kind == .paragraph ? bodySize : nil
         self.checklist = checklist?.isEmpty == true ? nil : checklist
+        self.code = kind == .code ? code : nil
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, kind, runs, indentLevel, listStart, align, bodySize, checklist
+        case id, kind, runs, indentLevel, listStart, align, bodySize, checklist, code
     }
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -203,7 +244,8 @@ struct DocumentBlock: Identifiable, Equatable, Codable {
                   listStart: try values.decodeIfPresent(Int.self, forKey: .listStart),
                   align: try values.decodeIfPresent(DocumentAlignment.self, forKey: .align),
                   bodySize: try values.decodeIfPresent(DocumentBodySize.self, forKey: .bodySize),
-                  checklist: try values.decodeIfPresent(ChecklistItemMeta.self, forKey: .checklist))
+                  checklist: try values.decodeIfPresent(ChecklistItemMeta.self, forKey: .checklist),
+                  code: try values.decodeIfPresent(DocumentCodeMetadata.self, forKey: .code))
     }
     func encode(to encoder: Encoder) throws {
         var values = encoder.container(keyedBy: CodingKeys.self)
@@ -215,6 +257,7 @@ struct DocumentBlock: Identifiable, Equatable, Codable {
         try values.encodeIfPresent(align, forKey: .align)
         try values.encodeIfPresent(bodySize, forKey: .bodySize)
         try values.encodeIfPresent(checklist, forKey: .checklist)
+        try values.encodeIfPresent(code, forKey: .code)
     }
 
     var plainText: String { runs.map(\.text).joined() }

@@ -7,17 +7,15 @@ import XCTest
 final class SummaryDraftInteractionTests: XCTestCase {
     private final class Draft: ObservableObject {
         @Published var document: NativeDocument
-        var adopted = false
         init(_ value: NativeDocument) { document = value }
     }
     private struct EditorSurface: View {
         @ObservedObject var draft: Draft
-        let handle: DocumentEditorHandle
+        let handle: TipTapCompactHandle
         let id: UUID
         var body: some View {
-            DocumentEditor(documentID: id, document: draft.document,
-                onDocumentChange: { draft.document = $0 }, onEscape: { .keepInspector },
-                onEditingChanged: { _ in }, profile: DocumentProfile(), handle: handle)
+            TipTapCompactEditorView(documentID: id, document: draft.document,
+                options: .init(toolbar: true), handle: handle, onDocumentChange: { draft.document = $0 })
                 .frame(width: 700, height: 400)
         }
     }
@@ -50,33 +48,38 @@ final class SummaryDraftInteractionTests: XCTestCase {
         XCTAssertTrue(result.blocks.flatMap(\.runs).contains { $0.text == "方案评审" && $0.marks.contains(.link(target)) })
     }
 
-    func testAdoptionUsesOneNativeUndoAndRedoWithHostState() throws {
+    func testPartialAdoptionPreservesUnselectedRichBlocks() throws {
+        let original = try LegacyQuillToTipTapMigrator.compactDocument(document("完成评审", reflection: "手写复盘"))
+        let card = TipTapNoteNode(type: "callout", attrs: ["kind": .string("tip"), "title": .string("复盘方式")], content: [
+            .init(type: "paragraph", content: [.text("保留卡片格式")])
+        ])
+        let native = TipTapNoteNode(type: "doc", content: original.children + [card]).nativeBody()
+        let review = SummaryDraftReview(original: native, candidate: document("评审结果已确认", reflection: "AI 草稿"))
+        let results = try XCTUnwrap(review.sections.first { $0.title == "本周成果" })
+        let adopted = review.applying([results.id])
+        XCTAssertTrue(adopted.plainText.contains("评审结果已确认"))
+        XCTAssertEqual(adopted.noteBlocks?.children.last, card)
+    }
+
+    func testAdoptionUsesOneNativeUndoAndRedoWithHostState() async throws {
         let original = document("完成评审", reflection: "手写复盘")
         let candidate = document("完成方案评审并确认结论", reflection: "手写复盘")
-        let draft = Draft(original), handle = DocumentEditorHandle()
-        let host = NSHostingView(rootView: EditorSurface(draft: draft, handle: handle, id: UUID()))
+        let draft = Draft(original), handle = TipTapCompactHandle(), id = UUID()
+        let host = NSHostingView(rootView: EditorSurface(draft: draft, handle: handle, id: id))
         let window = InspectorPanelTestSupport.ownerWindow(for: host, width: 700, height: 400)
         defer { window.contentView = nil; window.close() }
-        let editor = try MilkdownTestSupport.editor(in: host)
-        try MilkdownTestSupport.command(editor, "focus")
-        XCTAssertTrue(handle.replaceDocument(candidate, commit: { updated in
-            draft.document = updated; draft.adopted = true
-        }, inverseCommit: { updated in
-            draft.document = updated; draft.adopted = false
-        }))
-        InspectorPanelTestSupport.settle(window)
+        let editor = try await TipTapCompactTestSupport.editor(handle, id: id)
+        handle.focusEditor()
+        let accepted = try await handle.replaceDocument(candidate)
+        XCTAssertTrue(accepted)
         XCTAssertEqual(draft.document.plainText, candidate.plainText)
-        XCTAssertTrue(draft.adopted)
         XCTAssertTrue(handle.webView === editor)
-        XCTAssertTrue(editor.canUndo)
-        try MilkdownTestSupport.command(editor, "undo")
-        XCTAssertEqual(editor.document.plainText, original.plainText)
-        InspectorPanelTestSupport.settle(window)
-        XCTAssertEqual(draft.document, original)
-        XCTAssertFalse(draft.adopted)
-        try MilkdownTestSupport.command(editor, "redo")
-        InspectorPanelTestSupport.settle(window)
+        try await TipTapCompactTestSupport.wait("AI 改写未加入撤销历史") { editor.canUndo }
+        editor.perform("undo")
+        try await TipTapCompactTestSupport.wait("撤销未恢复原始结构") { draft.document.blocks == original.blocks }
+        XCTAssertFalse(editor.canUndo)
+        editor.perform("redo")
+        try await TipTapCompactTestSupport.wait("重做未恢复采用的草稿") { draft.document.blocks == candidate.blocks }
         XCTAssertEqual(draft.document.plainText, candidate.plainText)
-        XCTAssertTrue(draft.adopted)
     }
 }

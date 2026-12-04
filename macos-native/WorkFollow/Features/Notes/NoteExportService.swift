@@ -40,9 +40,11 @@ enum NoteExportService {
     static func exportDocument(for note: Note) throws -> NativeDocument {
         let body = try note.document.materialized()
         let title = note.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let heading = note.titleHeading, body.blocks.first?.id == heading.id { return note.editorDocument }
         guard !title.isEmpty else { return body }
         var blocks = body.blocks
-        blocks.insert(DocumentBlock(kind: .heading(1), runs: [DocumentRun(text: title)]), at: 0)
+        blocks.insert(note.titleHeading.map(note.headingWithCurrentTitle)
+            ?? DocumentBlock(kind: .heading(1), runs: [DocumentRun(text: title)]), at: 0)
         return NativeDocument(blocks: blocks)
     }
 

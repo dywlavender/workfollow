@@ -1,9 +1,10 @@
+import AppKit
 import Foundation
 import XCTest
 @testable import WorkFollow
 
 /// 选中文字建任务（滴答笔记编辑器行为）：多行拆分、任务侧 sourceNoteID 回链、
-/// 整批一个事务（一次撤销全部消失）。对应 `NoteEditorHostActions.createTaskFromSelection`。
+/// 整批一个事务（一次撤销全部消失）。覆盖 TipTap 宿主的创建命令。
 @MainActor
 final class NoteSelectionCreateTaskTests: XCTestCase {
     private var calendar: Calendar {
@@ -54,15 +55,27 @@ final class NoteSelectionCreateTaskTests: XCTestCase {
         XCTAssertEqual(tasks.allTasks.filter { !$0.isNoteTask }.count, 0)
     }
 
-    func testNoteHostActionRoutesThroughWorkspace() throws {
-        let tasks = workspace()
-        let notes = NotesWorkspaceModel(taskWorkspace: tasks)
-        let noteID = notes.create()
-        let host = NoteEditorHostActions.make(noteID: noteID, tasks: tasks, notes: notes)
-        host.createTaskFromSelection("甲\n乙")
-        XCTAssertEqual(tasks.allTasks.filter { $0.sourceNoteID == noteID }.count, 2)
-        let note = try XCTUnwrap(notes.notes.first { $0.id == noteID })
-        XCTAssertTrue(note.linkedTaskIDs.isEmpty,
-                      "回链只走任务侧 sourceNoteID，不再写笔记 linkedTaskIDs")
+    func testNoteHostActionRoutesThroughWorkspace() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("note-selection-task-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let environment = AppEnvironment(directory: directory)
+        let tasks = environment.taskWorkspace
+        let notes = environment.notesWorkspace
+        let noteID = notes.create(title: "笔记", document: NativeDocument(plainText: "甲\n乙"))
+        let editor = environment.tipTapNoteEditor
+        let window = InspectorPanelTestSupport.ownerWindow(for: editor)
+        defer { window.close() }
+        editor.display(try XCTUnwrap(notes.note(noteID)), dark: false, outline: false)
+        try await TipTapCompactTestSupport.wait("笔记未打开") { editor.presentedNoteID == noteID }
+        try TipTapTaskTestSupport.run(editor, """
+            const e = document.querySelector('.note-body').editor;
+            e.commands.setTextSelection({from:e.state.doc.firstChild.nodeSize + 1, to:e.state.doc.content.size - 1});
+            return true;
+            """)
+        editor.performEditorCommand("createTasks")
+        try await TipTapCompactTestSupport.wait("没有创建两条关联任务") {
+            tasks.allTasks.filter { $0.sourceNoteID == noteID }.count == 2
+        }
+        XCTAssertTrue(try XCTUnwrap(notes.note(noteID)).linkedTaskIDs.isEmpty)
     }
 }

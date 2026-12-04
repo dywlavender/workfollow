@@ -54,6 +54,10 @@ final class TaskActions {
                         parentID: nil, childOrder: 0, createdAt: now, updatedAt: now)
         task.kind = .note
         task.note = TaskNoteMetadata(folder: folder, folderID: folderID)
+        if document.isLoaded, let tags = document.noteBlocks?.inlineTagNames, !tags.isEmpty {
+            task.tagReferences = tagReferences(tags.sorted())
+            task.tags = task.tagReferences?.map(\.name) ?? []
+        }
         store.commit([task] + store.tasks)
         return .success(task.id)
     }
@@ -102,12 +106,14 @@ final class TaskActions {
     /// 笔记选中文字建任务：与 createAITasks 同一事务/回链/正文惯例（来源段落
     /// 带可点回笔记的链接），但不去重——用户重复点击就重复创建，反馈与撤销
     /// 由工作区层统一处理。
-    func createSelectionTasks(titles: [String], noteID: UUID) -> [UUID] {
+    func createSelectionTasks(titles: [String], noteID: UUID, blockID: UUID? = nil) -> [UUID] {
         let noteTitle = store.task(noteID)?.title ?? ""
+        let link = blockID.map { NativeResourceLink.noteSectionURL(noteID: noteID, headingID: $0) }
+            ?? NativeResourceLink.note(noteID).url
         let source = NativeDocument(blocks: [DocumentBlock(kind: .paragraph, runs: [
             DocumentRun(text: "来源："),
             DocumentRun(text: noteTitle.isEmpty ? "笔记" : noteTitle,
-                        marks: [.link(NativeResourceLink.note(noteID).url.absoluteString)])])])
+                        marks: [.link(link.absoluteString)])])])
         var ids: [UUID] = []
         store.transaction {
             for title in titles {
@@ -646,6 +652,28 @@ final class TaskActions {
         return .success(id)
     }
 
+    func updateNoteText(_ id: UUID, title: String, titleHeading: DocumentBlock,
+                        document: NativeDocument?) -> TaskActionResult {
+        guard let task = store.task(id), task.isNoteTask else { return .failure(.missingTask) }
+        guard task.deletedAt == nil else { return .failure(.deletedTask) }
+        let date = clock()
+        var changed = false
+        let tags = document?.noteBlocks?.inlineTagNames
+        let previous = tags == nil ? [] : task.document.noteBlocks?.inlineTagNames ?? []
+        if let tags, tags != previous {
+            let removed = previous.subtracting(tags)
+            let added = tags.subtracting(previous)
+            let next = task.tags.filter { !removed.contains($0) } + added.subtracting(task.tags).sorted()
+            store.transaction {
+                changed = store.commitText(id, title: title, document: document, titleHeading: titleHeading, updatedAt: date)
+                if changed, next != task.tags { _ = setTags(id, next) }
+            }
+        } else {
+            changed = store.commitText(id, title: title, document: document, titleHeading: titleHeading, updatedAt: date)
+        }
+        return changed ? .success(id) : .unchanged(id)
+    }
+
     @discardableResult
     func purgeNote(_ id: UUID) -> TaskActionResult {
         guard let task = store.task(id), task.isNoteTask, task.deletedAt != nil else {
@@ -826,8 +854,7 @@ final class TaskActions {
                                              now: Date) -> NativeDocument {
         let previousByID = Dictionary(previous.blocks.map { ($0.id, $0) },
                                       uniquingKeysWith: { first, _ in first })
-        var document = document
-        document.blocks = document.blocks.map { block in
+        let rows = document.blocks.map { block in
             var block = block
             var meta = block.checklist
             if case .checklist(let checked) = block.kind {
@@ -850,7 +877,7 @@ final class TaskActions {
             block.checklist = meta?.isEmpty == true ? nil : meta
             return block
         }
-        return document
+        return document.updatingChecklistRows(rows)
     }
 
     /// 新实例/副本的检查项起点：全部未勾选、完成时间清空。
@@ -858,8 +885,7 @@ final class TaskActions {
     /// 复制与模板传 nil，提醒一并清空。
     static func resetChecklistItems(_ document: NativeDocument, shiftingRemindersBy days: Int?,
                                     now: Date, calendar: Calendar) -> NativeDocument {
-        var document = document
-        document.blocks = document.blocks.map { block in
+        let rows = document.blocks.map { block in
             guard case .checklist = block.kind else { return block }
             var copy = block
             copy.kind = .checklist(false)
@@ -873,7 +899,7 @@ final class TaskActions {
             copy.checklist = meta?.isEmpty == true ? nil : meta
             return copy
         }
-        return document
+        return document.updatingChecklistRows(rows)
     }
 
     /// 手动改期（拖日历 / 日期面板 / 顺延）时，项提醒跟着到期日平移同一时间差；
@@ -881,8 +907,7 @@ final class TaskActions {
     static func shiftChecklistReminders(_ document: NativeDocument,
                                         by seconds: TimeInterval, now: Date) -> NativeDocument {
         guard seconds != 0 else { return document }
-        var document = document
-        document.blocks = document.blocks.map { block in
+        let rows = document.blocks.map { block in
             guard case .checklist = block.kind, var meta = block.checklist,
                   let reminder = meta.reminderAt else { return block }
             let shifted = reminder.addingTimeInterval(seconds)
@@ -891,7 +916,7 @@ final class TaskActions {
             copy.checklist = meta.isEmpty ? nil : meta
             return copy
         }
-        return document
+        return document.updatingChecklistRows(rows)
     }
 
     /// 清单任务的完成状态派生。返回 nil 表示本次文档变更不需要改任务状态。

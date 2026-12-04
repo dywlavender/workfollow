@@ -8,9 +8,12 @@ import Foundation
 struct TaskNoteMetadata: Equatable, Codable {
     var folder: String = "未归档"
     var folderID: String? = nil
-    var isFavorite: Bool = false
+    var isFavorite: Bool
     var linkedTaskIDs: [UUID] = []
     var icon: String? = nil
+    var cover: String? = nil
+    var coverPosition: Double? = nil
+    var titleHeading: DocumentBlock? = nil
 
     /// New notes keep their protected source in the task metadata. Migrated
     /// notes keep it in the legacy `note_documents` row lazily, so opening the
@@ -76,7 +79,8 @@ struct TaskNoteMetadata: Equatable, Codable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case folder, folderID, isFavorite, linkedTaskIDs, originalContentJson, hasOriginalContent, icon
+        case folder, folderID, isFavorite, linkedTaskIDs, originalContentJson, hasOriginalContent, icon, titleHeading
+        case cover, coverPosition
     }
 
     init(from decoder: Decoder) throws {
@@ -87,6 +91,9 @@ struct TaskNoteMetadata: Equatable, Codable {
         isFavorite = try values.decodeIfPresent(Bool.self, forKey: .isFavorite) ?? false
         linkedTaskIDs = try values.decodeIfPresent([UUID].self, forKey: .linkedTaskIDs) ?? []
         icon = try values.decodeIfPresent(String.self, forKey: .icon)
+        cover = try values.decodeIfPresent(String.self, forKey: .cover)
+        coverPosition = try values.decodeIfPresent(Double.self, forKey: .coverPosition)
+        titleHeading = try values.decodeIfPresent(DocumentBlock.self, forKey: .titleHeading)
         storedOriginalContent = try values.decodeIfPresent(String.self, forKey: .originalContentJson)
         let presence = try values.decodeIfPresent(Bool.self, forKey: .hasOriginalContent)
         originalPresence = storedOriginalContent == nil ? presence : true
@@ -99,6 +106,9 @@ struct TaskNoteMetadata: Equatable, Codable {
         try values.encode(isFavorite, forKey: .isFavorite)
         try values.encode(linkedTaskIDs, forKey: .linkedTaskIDs)
         try values.encodeIfPresent(icon, forKey: .icon)
+        try values.encodeIfPresent(cover, forKey: .cover)
+        try values.encodeIfPresent(coverPosition, forKey: .coverPosition)
+        try values.encodeIfPresent(titleHeading, forKey: .titleHeading)
         try values.encodeIfPresent(storedOriginalContent, forKey: .originalContentJson)
         if storedOriginalContent == nil, hasPreservedRichContent {
             try values.encode(true, forKey: .hasOriginalContent)
@@ -108,6 +118,7 @@ struct TaskNoteMetadata: Equatable, Codable {
     static func == (lhs: TaskNoteMetadata, rhs: TaskNoteMetadata) -> Bool {
         lhs.folder == rhs.folder && lhs.folderID == rhs.folderID
             && lhs.isFavorite == rhs.isFavorite && lhs.linkedTaskIDs == rhs.linkedTaskIDs && lhs.icon == rhs.icon
-            && lhs.sameOriginalContent(as: rhs)
+            && lhs.cover == rhs.cover && lhs.coverPosition == rhs.coverPosition
+            && lhs.titleHeading == rhs.titleHeading && lhs.sameOriginalContent(as: rhs)
     }
 }

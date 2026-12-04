@@ -73,6 +73,9 @@ final class NativePreviewRepository {
     func save(_ snapshot: NativeWorkspaceSnapshot) throws { try database.replace(snapshot) }
     func apply(_ batch: SQLiteWorkspaceRepository.Batch) throws { try database.apply(batch) }
     func mergeNotesAsTasks(_ tasks: [Task]) throws { try database.mergeNotesAsTasks(tasks) }
+    func importMarkdownComparisonNotes() throws -> Bool {
+        try database.importMarkdownComparisonNotes(from: directory.appendingPathComponent("modules/markdown-notes.json"))
+    }
 
     // MARK: 快照备份（对齐 Flutter LocalWorkspaceStore：每日备份 + 立即备份 + 恢复）
 

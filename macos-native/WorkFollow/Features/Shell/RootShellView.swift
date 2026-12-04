@@ -36,9 +36,8 @@ struct RootShellView: View {
         case .aiChat: return AnyView(AIChatWorkspaceView(store: environment.aiChat,
                                                          briefing: environment.assistantBriefing))
         case .notes, .notesTrash:
-            return AnyView(NotesWorkspaceView(notes: environment.notesWorkspace, navigation: pageCache.navigation(for: "notes", appNavigation: navigation, belongsToPage: { $0.isNotes }),
-                                             tasks: workspace, navigationVisible: navigationVisible,
-                                             windowWidth: windowWidth))
+            return AnyView(NotesWorkspaceView(notes: environment.notesWorkspace,
+                navigation: pageCache.navigation(for: "notes", appNavigation: navigation, belongsToPage: { $0.isNotes })))
         case .calendar: return AnyView(CalendarWorkspaceView(workspace: workspace, systemCalendar: environment.systemCalendar))
         case .matrix: return AnyView(MatrixWorkspaceView(workspace: workspace))
         default:
@@ -97,8 +96,7 @@ struct RootShellView: View {
 
     var body: some View {
         GeometryReader { geometry in
-            // 笔记页 AI 右扩时，壳层宽度按扩展前计算，导航列不会因为窗口变宽而突然出现。
-            let shellWidth = environment.notesAIFrozenWindowWidth ?? geometry.size.width
+            let shellWidth = geometry.size.width
             let navigationVisible = shellWidth >= WFMetrics.navigationBreakpoint
             let destination = navigation.destination
             // 笔记页（含垃圾桶）自带「目录 + 文件」单栏树，壳层不再给它第二根导航列：
@@ -111,16 +109,19 @@ struct RootShellView: View {
             let glassActive = WFGlassSupport.isActive(
                 environment.appearanceMaterial,
                 reduceTransparency: reduceTransparency || WFGlassSupport.systemReduceTransparency)
-            let leadingWidth = WFMetrics.railWidth
+            let hidesRail = destination == .notes && environment.notesImmersive
+            let leadingWidth = (hidesRail ? 0 : WFMetrics.railWidth)
                 + (showsNavigationColumn ? WFMetrics.navigationWidth : 0)
             HStack(spacing: 0) {
-                IconRailView(workspace: workspace, navigation: navigation,
-                             onNavigate: environment.navigate,
-                             onOpenQuickOpen: { environment.commandPalettePresented = true },
-                             sync: environment.systemReminders,
-                             onRetrySync: environment.retryRemindersSync,
-                             onOpenSyncSettings: { environment.settingsSection = .appleSync })
-                    .overlay(alignment: .trailing) { ShellColumnSeparator() }
+                if !hidesRail {
+                    IconRailView(workspace: workspace, navigation: navigation,
+                                 onNavigate: environment.navigate,
+                                 onOpenQuickOpen: { environment.commandPalettePresented = true },
+                                 sync: environment.systemReminders,
+                                 onRetrySync: environment.retryRemindersSync,
+                                 onOpenSyncSettings: { environment.settingsSection = .appleSync })
+                        .overlay(alignment: .trailing) { ShellColumnSeparator() }
+                }
                 // 这些模块自己带页面内导航（或只有一个入口），不再给二级导航列。
                 if showsNavigationColumn {
                     NavigationColumnView(workspace: workspace, navigation: navigation,
@@ -142,7 +143,7 @@ struct RootShellView: View {
             // 小伙伴蹲在图标栏的空白下半段：那里只有底部三个按钮，竖排留白最多，
             // 不压中栏/正文，也不为它改列表或导航列的布局。矮窗口直接不出现。
             .overlay(alignment: .bottomLeading) {
-                if environment.companionEnabled, geometry.size.height >= 600 {
+                if !hidesRail, environment.companionEnabled, geometry.size.height >= 600 {
                     CompanionPerchView(director: environment.companion,
                                        character: environment.companionCharacter)
                         .padding(.leading, (WFMetrics.railWidth - CompanionLayout.perchMascotSize) / 2)
@@ -199,6 +200,7 @@ struct RootShellView: View {
                 if destination == .notes {
                     AISelectionWindowController.shared.restoreIfNeeded()
                 } else {
+                    environment.notesImmersive = false
                     AISelectionWindowController.shared.hideForPageSwitch()
                 }
             }

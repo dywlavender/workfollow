@@ -2,7 +2,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 /// 任务详情：顶部状态/日期/优先级，标题与正文连续编辑，一级子任务跟在正文后；
-/// 底部清单入口与正文格式、更多操作入口固定显示。
+/// 正文样式栏与底部清单入口固定显示。
 struct TaskInspectorShell: View {
     @ObservedObject var workspace: TaskWorkspaceModel
     @EnvironmentObject private var environment: AppEnvironment
@@ -49,10 +49,9 @@ struct TaskInspectorShell: View {
     /// 切到清单会压平标题/引用/代码/分割线时的确认目标。
     @State private var pendingChecklistTaskID: UUID?
     @State private var aiTaskRequest: AITaskRequest?
-    @StateObject private var editorHandle = DocumentEditorHandle()
-    /// 浮窗打开时详情只读预览用的独立身份，避免和浮窗争同一份编辑状态。
-    @State private var previewDocumentID = UUID()
+    @StateObject private var editorHandle = TipTapCompactHandle()
     @ObservedObject private var floatingTasks = StickyNoteWindowController.shared
+    @AppStorage(TipTapFormattingToolbarPreference.taskDetail) private var formatToolbarVisible = true
 
     private var selectedTaskHasFloatingEditor: Bool {
         guard let id = workspace.selectedTaskID else { return false }
@@ -62,7 +61,8 @@ struct TaskInspectorShell: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if let task = workspace.selectedTask, workspace.isListArchived(task.list.name) {
-                ArchivedTaskInspectorView(task: task, showsBack: showBack || allowsClosing) { _ = handleEscape() }
+                ArchivedTaskInspectorView(task: task, showsBack: showBack || allowsClosing,
+                    directory: environment.workspaceDirectory, onOpenLink: environment.openResourceLink) { _ = handleEscape() }
             } else if let task = workspace.selectedTask {
                 headerBar(task)
                 Divider()
@@ -70,13 +70,11 @@ struct TaskInspectorShell: View {
                 if !ReminderSchedule.fireDates(for: task, calendar: workspace.calendar).isEmpty {
                     reminderSummaryRow(task)
                 }
-                if !selectedTaskHasFloatingEditor {
-                    DocumentFormattingToolbarRow(
-                        handle: editorHandle,
-                        leadingPadding: TaskInspectorMetrics.documentLeadingPadding,
-                        trailingPadding: TaskInspectorMetrics.horizontalPadding)
-                        .inspectorRenderAnchor(.formattingToolbar)
-                    Divider()
+                if formatToolbarVisible && !selectedTaskHasFloatingEditor {
+                    TipTapCompactFormattingToolbarRow(formatting: editorHandle.formatting, documentID: task.id,
+                        taskMode: true,
+                        perform: { editorHandle.performFormatting($0, for: task.id) })
+                        .id(task.id)
                 }
                 GeometryReader { viewport in
                     ScrollView {
@@ -86,7 +84,7 @@ struct TaskInspectorShell: View {
                                    alignment: .topLeading)
                             .background {
                                 if !selectedTaskHasFloatingEditor {
-                                    EditorWhitespaceHitTarget(handle: editorHandle, documentID: task.id)
+                                    Color.clear.contentShape(Rectangle()).onTapGesture { editorHandle.focusEnd() }
                                 }
                             }
                             .compactScrollbars()
@@ -104,7 +102,7 @@ struct TaskInspectorShell: View {
         .sheet(item: $aiTaskRequest) { AITaskComposerView(request: $0) }
         .onReceive(workspace.selectionWillChange) { nextID in
             guard editorHandle.documentIdentity != nextID else { return }
-            editorHandle.prepareForDocumentChange()
+            editorHandle.endEditing()
         }
         .onChange(of: titleEditing) { _, editing in
             if editing {
@@ -192,7 +190,6 @@ struct TaskInspectorShell: View {
                             onRepeat: { openSchedulePanel(.recurrence) },
                             onDetach: {
                                 dismissTransientPanels()
-                                editorHandle.prepareForDocumentChange()
                                 TaskDetailWindowController.shared.show(workspace: workspace,
                                                                        environment: environment)
                             },
@@ -351,11 +348,15 @@ struct TaskInspectorShell: View {
             }
             if !task.isNoteTask {
                 moreAction("拆分子任务…", symbol: "sparkles") {
-                    editorHandle.prepareForDocumentChange()
-                    do {
-                        let current = workspace.task(for: task.id) ?? task
-                        aiTaskRequest = try environment.aiTaskRequest(for: current)
-                    } catch { environment.feedback.show(FeedbackEvent(kind: .error, message: error.localizedDescription)) }
+                    let editor = FloatingEditorWindowController.shared.panel(for: .task(task.id))?.editorHandle ?? editorHandle
+                    _Concurrency.Task { @MainActor in
+                        do {
+                            try await editor.flush()
+                            guard workspace.selectedTaskID == task.id else { return }
+                            let current = workspace.task(for: task.id) ?? task
+                            aiTaskRequest = try environment.aiTaskRequest(for: current)
+                        } catch { environment.feedback.show(FeedbackEvent(kind: .error, message: error.localizedDescription)) }
+                    }
                 }.disabled(task.isClosed || task.deletedAt != nil ||
                     (task.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && task.document.isEmpty))
                 .inspectorRenderAnchor(.aiBreakdownMenuRow)
@@ -400,7 +401,7 @@ struct TaskInspectorShell: View {
                     editorHandle.insertDiagram()
                 }
             }
-            moreAction("删除", symbol: "trash") { _ = workspace.delete(task.id) }
+            moreAction("删除", symbol: "trash") { workspace.requestDelete(task.id) }
         }
         .padding(8)
         .frame(width: PopupMetrics.taskActionsWidth)
@@ -533,7 +534,6 @@ struct TaskInspectorShell: View {
                                  onArrowRightAtEnd: { editorHandle.focusFirstLineStart() },
                                  readOnly: selectedTaskHasFloatingEditor)
                 .id(task.id)
-                .task(id: task.id) { editorHandle.onLeftEdge = { titleEditing = true } }
                 .inspectorRenderAnchor(.title)
                 .padding(.horizontal, TaskInspectorMetrics.horizontalPadding)
                 .padding(.top, TaskInspectorMetrics.titleTopPadding)
@@ -740,7 +740,7 @@ struct TaskInspectorShell: View {
                 onDelete: { id in
                     // 与详情「更多 → 删除」同一条链路：软删 + HUD 一步撤销，
                     // 并级联该子任务的下级。行尾按钮只做快捷入口，不另加确认。
-                    _ = workspace.delete(id)
+                    workspace.requestDelete(id)
                 },
                 onOpen: { id in
                     if inlineChildEditorID != id { workspace.select(id) }
@@ -874,11 +874,6 @@ struct TaskInspectorShell: View {
             }, onCancel: { actionPresentation.dismiss(.relation) })
     }
 
-    private func openDocumentLink(_ link: String) -> Bool {
-        guard let url = URL(string: link) else { return false }
-        return environment.openResourceLink(url)
-    }
-
     /// 详情先出现、`pendingTitleEditorID` 早已置位的顺序（切换目的地后重建视图）
     /// 也要能接上焦点。
     private func focusPendingTitleIfNeeded() {
@@ -888,13 +883,13 @@ struct TaskInspectorShell: View {
 
     private func revealPendingChecklistItem() {
         guard let taskID = workspace.selectedTaskID,
-              let blockID = workspace.consumeChecklistReveal(for: taskID),
-              let task = workspace.task(for: taskID),
-              let document = try? task.document.materialized(),
-              let line = document.blocks.firstIndex(where: { $0.id == blockID }) else { return }
-        DispatchQueue.main.async {
-            guard workspace.selectedTaskID == taskID else { return }
-            editorHandle.revealChecklistLine(line)
+              let blockID = workspace.consumeChecklistReveal(for: taskID) else { return }
+        _Concurrency.Task { @MainActor in
+            for _ in 0..<15 {
+                guard workspace.selectedTaskID == taskID else { return }
+                if await editorHandle.reveal(query: "", documentID: taskID, blockID: blockID) != nil { return }
+                try? await _Concurrency.Task.sleep(for: .milliseconds(100))
+            }
         }
     }
 
@@ -907,11 +902,11 @@ struct TaskInspectorShell: View {
     }
 
     private func scheduleSearchReveal(_ request: SearchRevealRequest, attempts: Int) {
-        DispatchQueue.main.async {
+        _Concurrency.Task { @MainActor in
             let taskID = request.targetID
             guard workspace.selectedTaskID == taskID,
                   workspace.searchRevealRequest?.token == request.token else { return }
-            switch editorHandle.revealSearchMatch(request.query, documentID: taskID, blockID: request.blockID) {
+            switch await editorHandle.reveal(query: request.query, documentID: taskID, blockID: request.blockID) {
             case .some:
                 _ = workspace.consumeSearchReveal(for: taskID)
             case .none:
@@ -992,6 +987,7 @@ struct TaskInspectorShell: View {
             break
         case .endEditing:
             if previousTarget == .title { titleEditing = false }
+            if previousTarget == .body { editorHandle.endEditing() }
         case .returnToList:
             workspace.select(nil)
         case .keepInspector:
@@ -1001,99 +997,34 @@ struct TaskInspectorShell: View {
     }
 
     private func documentEditor(_ task: Task) -> some View {
-        ZStack(alignment: .topLeading) {
-            if floatingTasks.isOpen(task.id) {
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack {
-                        Text("正在浮窗中编辑").font(WFType.supporting)
-                            .foregroundStyle(WFColors.secondaryText)
-                        Spacer()
-                        Button("定位浮窗") { floatingTasks.bringToFront(taskID: task.id) }
-                            .buttonStyle(.plain).foregroundStyle(WFColors.accent)
-                    }
-                    // 编辑权在浮窗，这里仍按原生版式展示同一份富文本，禁止修改。
-                    DocumentEditor(documentID: previewDocumentID, document: task.document,
-                                   onDocumentChange: { _ in },
-                                   onEscape: { .keepInspector },
-                                   onEditingChanged: { _ in },
-                                   profile: documentProfile(task),
-                                   contentSized: true,
-                                   decorationVisibleMinX: max(0, DocumentEditorGeometry.decorationLane - TaskInspectorMetrics.documentLeadingPadding),
-                                   readOnly: true)
-                        .overlay(alignment: .topLeading) {
-                            if DocumentEditorPlaceholder.isVisible(for: task.document) {
-                                DocumentEditorPlaceholder(title: "添加描述…")
-                            }
-                        }
-                }
-            } else {
-                DocumentEditor(
-                    documentID: task.id,
-                    document: task.document,
-                    onDocumentChange: { _ = workspace.setDocument(task.id, $0) },
-                    onEscape: handleEscape,
-                    onEditingChanged: { isEditing in
-                        if isEditing {
-                            presentation.editingTarget = .body
-                        } else if presentation.editingTarget == .body {
-                            presentation.editingTarget = .none
-                        }
-                    },
-                    profile: documentProfile(task),
-                    contentSized: true,
-                    handle: editorHandle,
-                    // 传给编辑器的是"宿主内可见的装饰槽宽度"（容器坐标），不是分栏线位置；
-                    // 标记再由 DocumentEditorGeometry.decorationMarkerX 向内让 4pt。
-                    decorationVisibleMinX: max(0, DocumentEditorGeometry.decorationLane - TaskInspectorMetrics.documentLeadingPadding)
-                )
-
-                if DocumentEditorPlaceholder.isVisible(for: task.document, handle: editorHandle) {
-                    DocumentEditorPlaceholder(title: "添加描述…")
+        let readOnly = floatingTasks.isOpen(task.id)
+        let occurrence = workspace.selectedOccurrence.flatMap { $0.task.id == task.id ? $0 : nil }
+        return VStack(alignment: .leading, spacing: 12) {
+            if readOnly {
+                HStack {
+                    Text("正在浮窗中编辑").font(WFType.supporting)
+                        .foregroundStyle(WFColors.secondaryText)
+                    Spacer()
+                    Button("定位浮窗") { floatingTasks.bringToFront(taskID: task.id) }
+                        .buttonStyle(.plain).foregroundStyle(WFColors.accent)
                 }
             }
+            TipTapCompactEditorView(documentID: task.id, document: task.document,
+                options: .task(task, aiSelection: AISelectionWindowController.shared.isAvailable),
+                readOnly: readOnly, directory: environment.workspaceDirectory, handle: editorHandle,
+                onDocumentChange: { workspace.commitTaskEditorDocument(task.id, $0, occurrence: occurrence) },
+                onEscape: { _ = handleEscape() }, onLeftEdge: { titleEditing = true },
+                onEditingChanged: { editing in
+                    if editing { presentation.editingTarget = .body }
+                    else if presentation.editingTarget == .body { presentation.editingTarget = .none }
+                },
+                onIssue: { environment.feedback.show(FeedbackEvent(kind: .error, message: $0)) },
+                taskActions: .forTask(task.id, workspace: workspace, environment: environment,
+                    createChild: { workspace.requestChildTitleEditor(for: task.id) },
+                    openTags: { openActionPanel(.tags) }, openRelation: { openActionPanel(.relation) }))
         }
         .frame(maxWidth: .infinity, alignment: .topLeading)
-        .padding(.leading, TaskInspectorMetrics.documentLeadingPadding)
-        .padding(.trailing, TaskInspectorMetrics.horizontalPadding)
-    }
-
-    private func documentProfile(_ task: Task) -> DocumentProfile {
-        TaskDocumentProfile.make(task: task, host: TaskEditorHostActions(
-            createChild: {
-                workspace.requestChildTitleEditor(for: task.id)
-            },
-            openTags: { openActionPanel(.tags) },
-            openRelation: {
-                openActionPanel(.relation)
-            }, openLink: openDocumentLink,
-            availableTags: { workspace.tagNames },
-            addTag: { tag in
-                guard let current = workspace.task(for: task.id) else { return }
-                guard !current.tags.contains(tag) else { return }
-                workspace.setTags(task.id, current.tags + [tag])
-            },
-            availableLists: {
-                // 当前清单排除在外：候选里列出"已经在的清单"没有意义。
-                workspace.availableListNames.filter { $0 != task.list.name }
-            },
-            moveToList: { name in
-                guard let current = workspace.task(for: task.id) else { return }
-                guard current.list.name != name else { return }
-                workspace.moveToList(task.id, TaskList(name: name))
-            },
-            pasteFiles: { urls in
-                guard let imported = try? NativeAttachmentFiles.importFiles(urls),
-                      !imported.isEmpty else { return }
-                guard let current = workspace.task(for: task.id) else { return }
-                workspace.setAttachments(task.id, current.attachments + imported)
-            },
-            checklistItem: { line in
-                workspace.checklistItemMeta(task.id, line: line)
-            },
-            setChecklistReminder: { line, date in
-                _ = workspace.setChecklistItemReminder(task.id, line: line, at: date)
-            },
-            checklistReminderNotice: { environment.reminders.checklistReminderNotice }))
+        .padding(.horizontal, TaskInspectorMetrics.horizontalPadding)
     }
 
     /// 优先级菜单：滴答为四行「彩色旗 + 文案」、无当前值标记（实测 2026-10-16）。

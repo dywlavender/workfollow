@@ -20,17 +20,17 @@ final class TrashIsolationTests: XCTestCase {
             notesWorkspace.delete(noteID)
 
             XCTAssertEqual(taskWorkspace.deletedTasks.map(\.id), [newer, older])
-            XCTAssertEqual(notesWorkspace.rows(trash: true, query: "", folder: nil, favorites: false).map(\.id), [noteID])
+            XCTAssertEqual(notesWorkspace.rows(trash: true, query: "", folder: nil).map(\.id), [noteID])
 
             taskWorkspace.restoreDeleted(newer)
             XCTAssertEqual(taskWorkspace.deletedTasks.map(\.id), [older])
             taskWorkspace.permanentlyDelete(older)
             XCTAssertTrue(taskWorkspace.deletedTasks.isEmpty)
             XCTAssertNotNil(taskWorkspace.task(for: keptTask))
-            XCTAssertEqual(notesWorkspace.rows(trash: true, query: "", folder: nil, favorites: false).map(\.id), [noteID])
+            XCTAssertEqual(notesWorkspace.rows(trash: true, query: "", folder: nil).map(\.id), [noteID])
 
             notesWorkspace.emptyTrash()
-            XCTAssertTrue(notesWorkspace.rows(trash: true, query: "", folder: nil, favorites: false).isEmpty)
+            XCTAssertTrue(notesWorkspace.rows(trash: true, query: "", folder: nil).isEmpty)
             XCTAssertNotNil(taskWorkspace.task(for: keptTask))
             XCTAssertNotNil(taskWorkspace.task(for: newer))
         }

@@ -8,66 +8,6 @@ final class PasteAndSaveRecoveryTests: XCTestCase {
 
     // MARK: - 富文本粘贴
 
-    func testRichTextKeepsBasicMarksOnly() throws {
-        let source = NSMutableAttributedString(string: "粗体 斜体 下划线 删除线")
-        let boldRange = (source.string as NSString).range(of: "粗体")
-        let italicRange = (source.string as NSString).range(of: "斜体")
-        let underlineRange = (source.string as NSString).range(of: "下划线")
-        let strikeRange = (source.string as NSString).range(of: "删除线")
-        source.addAttribute(.font, value: NSFont.boldSystemFont(ofSize: 28), range: boldRange)
-        source.addAttribute(.font, value: NSFontManager.shared.convert(NSFont.systemFont(ofSize: 12),
-                                                                      toHaveTrait: .italicFontMask),
-                            range: italicRange)
-        source.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, range: underlineRange)
-        source.addAttribute(.strikethroughStyle, value: NSUnderlineStyle.single.rawValue, range: strikeRange)
-        // 这些属性不该被带进来
-        source.addAttribute(.backgroundColor, value: NSColor.systemYellow, range: boldRange)
-        source.addAttribute(.foregroundColor, value: NSColor.systemRed, range: italicRange)
-
-        let converted = try XCTUnwrap(DocumentTextCodec.richText(source, baseKind: .paragraph))
-        XCTAssertEqual(converted.string, source.string)
-
-        func marks(of needle: String) -> Set<DocumentMark> {
-            let range = (converted.string as NSString).range(of: needle)
-            let run = DocumentTextCodec.decode(converted, preserving: .empty).blocks
-                .flatMap(\.runs).first { $0.text.contains(needle) }
-            XCTAssertNotNil(run, "\(needle) 应落在某个 run 里")
-            return run?.marks ?? []
-        }
-        XCTAssertEqual(marks(of: "粗体"), [.bold])
-        XCTAssertEqual(marks(of: "斜体"), [.italic])
-        XCTAssertEqual(marks(of: "下划线"), [.underline])
-        XCTAssertEqual(marks(of: "删除线"), [.strikethrough])
-        // 字号/颜色不进 run（存储里本来就没有这两个字段，这里确认没被当作 mark）
-        XCTAssertFalse(marks(of: "粗体").contains(.highlight), "背景色不当高亮带过来")
-    }
-
-    func testRichTextKeepsLinks() throws {
-        let source = NSMutableAttributedString(string: "看这里")
-        source.addAttribute(.link, value: "https://example.com", range: NSRange(location: 0, length: 3))
-        let converted = try XCTUnwrap(DocumentTextCodec.richText(source, baseKind: .paragraph))
-        let decoded = DocumentTextCodec.decode(converted, preserving: .empty)
-        let marks = decoded.blocks.flatMap(\.runs).flatMap(\.marks)
-        XCTAssertTrue(marks.contains(.link("https://example.com")), "链接要保留")
-    }
-
-    func testPlainRichTextIsRejectedSoPasteFallsBackToText() {
-        let plain = NSAttributedString(string: "没有格式", attributes: [.font: NSFont.systemFont(ofSize: 30)])
-        XCTAssertNil(DocumentTextCodec.richText(plain, baseKind: .paragraph),
-                     "只有字号差异时不算富文本，调用方退回纯文本粘贴")
-    }
-
-    func testRichTextKeepsParagraphKindOfPasteSite() throws {
-        let source = NSMutableAttributedString(string: "第一行\n第二行")
-        source.addAttribute(.font, value: NSFont.boldSystemFont(ofSize: 20),
-                            range: NSRange(location: 0, length: source.length))
-        let converted = try XCTUnwrap(DocumentTextCodec.richText(source, baseKind: .heading(2)))
-        let decoded = DocumentTextCodec.decode(converted, preserving: .empty)
-        XCTAssertEqual(decoded.blocks.map(\.kind), [.heading(2), .heading(2)],
-                       "粘贴不把当前段落改成标题/列表")
-        XCTAssertTrue(decoded.blocks.allSatisfy { $0.runs.allSatisfy { $0.marks.contains(.bold) } })
-    }
-
     // MARK: - 粘贴图片
 
     func testPastedImageAttachmentIsNotAFileURLButHasPreview() throws {
@@ -76,7 +16,7 @@ final class PasteAndSaveRecoveryTests: XCTestCase {
                                           storedName: "data:image/png;base64," + png.base64EncodedString())
         // data URL 含 "/"，绝不能当文件路径拼（旧 bug 的根因）
         XCTAssertNil(NativeAttachmentFiles.url(for: attachment))
-        XCTAssertNotNil(DocumentTextCodec.pastedImage(from: attachment), "预览数据要能解出来")
+        XCTAssertNotNil(NativeAttachmentFiles.pastedImage(from: attachment), "预览数据要能解出来")
     }
 
     func testImagePreviewControllerOpensAndCloses() throws {

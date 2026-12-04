@@ -34,7 +34,7 @@ private struct AttachmentRow: View {
     let onRemove: () -> Void
     let onError: (String) -> Void
 
-    private var pastedImage: NSImage? { DocumentTextCodec.pastedImage(from: attachment) }
+    private var pastedImage: NSImage? { NativeAttachmentFiles.pastedImage(from: attachment) }
     private var fileURL: URL? { NativeAttachmentFiles.url(for: attachment) }
 
     var body: some View {

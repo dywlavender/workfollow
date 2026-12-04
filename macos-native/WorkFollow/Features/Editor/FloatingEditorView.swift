@@ -7,10 +7,7 @@ enum FloatingEditorMetrics {
     static let titleRowHeight: CGFloat = 36
     /// 与任务详情同一内容原点：顶栏、标题、正文左缘统一 20pt。
     static let contentHorizontalPadding: CGFloat = TaskInspectorMetrics.horizontalPadding
-    /// TextKit 容器自带 5pt fragment padding，宿主少留 5pt 才能让正文与标题对齐。
-    static var documentLeadingPadding: CGFloat {
-        contentHorizontalPadding - DocumentEditorPresentationMetrics.textContainerFragmentPadding
-    }
+    static let footerHeight: CGFloat = 48
 }
 
 /// The same top-level entry is used by task and note inspectors.
@@ -25,22 +22,21 @@ struct FloatingEditorButton: View {
     }
 }
 
-/// Shared title, native rich-text editor, scrolling and formatting controls.
-/// Host adapters only supply their document and business actions.
+/// Floating task title, TipTap canvas and business actions.
 struct FloatingEditorView<Actions: View, TopBar: View>: View {
     let documentID: UUID
-    @Binding var title: String
-    let titlePlaceholder: String
-    var titleAccessibilityLabel: String = "标题"
+    let title: Binding<String>
     let document: NativeDocument
+    let options: TipTapCompactOptions
+    let directory: URL
     let onDocumentChange: (NativeDocument) -> Void
-    let profile: DocumentProfile
-    @ObservedObject var editorHandle: DocumentEditorHandle
-    var focusAtEnd = false
+    let taskActions: TaskEditorHostActions
+    let editorHandle: TipTapCompactHandle
+    let onIssue: (String) -> Void
     let onClose: () -> Void
     let actions: Actions
-    /// 放在隐藏标题栏的上下文栏：任务属性或笔记日期，替代原来的顶部空白。
     @ViewBuilder let topBar: () -> TopBar
+    @AppStorage(TipTapFormattingToolbarPreference.floatingTask) private var formatToolbarVisible = true
     @State private var titleEditing = false
 
     var body: some View {
@@ -56,47 +52,22 @@ struct FloatingEditorView<Actions: View, TopBar: View>: View {
                 WFGlassSurface(shape: Rectangle(), fallback: .clear)
             }
             Divider()
-            DocumentFormattingToolbarRow(handle: editorHandle,
-                                         leadingPadding: FloatingEditorMetrics.documentLeadingPadding,
-                                         trailingPadding: FloatingEditorMetrics.contentHorizontalPadding)
-            Divider()
-            AppKitTaskTitleField(text: $title, isEditing: $titleEditing,
-                                 placeholder: titlePlaceholder,
-                                 font: .systemFont(ofSize: 15, weight: .semibold),
-                                 accessibilityLabel: titleAccessibilityLabel,
-                                 singleLine: true,
-                                 onSubmit: { editorHandle.focusFirstLine() },
-                                 onArrowRightAtEnd: { editorHandle.focusFirstLineStart() })
+            if formatToolbarVisible {
+                TipTapCompactFormattingToolbarRow(formatting: editorHandle.formatting, documentID: documentID,
+                    taskMode: true, leadingPadding: 14,
+                    perform: { editorHandle.performFormatting($0, for: documentID) })
+                    .id(documentID)
+            }
+            AppKitTaskTitleField(text: title, isEditing: $titleEditing, placeholder: "未命名任务",
+                                 font: .systemFont(ofSize: 15, weight: .semibold), singleLine: true,
+                                 onSubmit: editorHandle.focusFirstLine, onArrowRightAtEnd: editorHandle.focusFirstLineStart)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .task { editorHandle.onLeftEdge = { titleEditing = true } }
                 .padding(.horizontal, FloatingEditorMetrics.contentHorizontalPadding)
                 .frame(height: FloatingEditorMetrics.titleRowHeight)
-            GeometryReader { viewport in
-                ScrollView {
-                    DocumentEditor(documentID: documentID, document: document,
-                        onDocumentChange: onDocumentChange, onEscape: { .endEditing },
-                        onEditingChanged: { _ in }, profile: profile,
-                        contentSized: true, handle: editorHandle,
-                        // 与任务详情同口径：装饰槽比宿主内容原点宽，六点手柄/H 角标
-                        // 要按"宿主内可见的槽宽"再向内让，否则会贴在浮窗左边框上。
-                        decorationVisibleMinX: max(0, DocumentEditorGeometry.decorationLane
-                            - FloatingEditorMetrics.documentLeadingPadding))
-                        .overlay(alignment: .topLeading) {
-                            if DocumentEditorPlaceholder.isVisible(for: document, handle: editorHandle) {
-                                DocumentEditorPlaceholder(title: "随手记下…")
-                            }
-                        }
-                        .padding(.leading, FloatingEditorMetrics.documentLeadingPadding)
-                        .padding(.trailing, FloatingEditorMetrics.contentHorizontalPadding)
-                        .padding(.top, 14)
-                        .padding(.bottom, 28)
-                        .frame(maxWidth: .infinity, minHeight: viewport.size.height, alignment: .topLeading)
-                        .background {
-                            EditorWhitespaceHitTarget(handle: editorHandle, documentID: documentID)
-                        }
-                        .compactScrollbars()
-                }
-            }
+            TipTapCompactEditorView(documentID: documentID, document: document, options: options, directory: directory,
+                handle: editorHandle, onDocumentChange: onDocumentChange, onEscape: editorHandle.endEditing,
+                onLeftEdge: { titleEditing = true }, onIssue: onIssue, taskActions: taskActions)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             Divider()
             HStack(spacing: 10) {
                 Text("\(noteWordCount(document.plainText)) 字")
@@ -105,7 +76,7 @@ struct FloatingEditorView<Actions: View, TopBar: View>: View {
                 actions
             }
             .padding(.horizontal, FloatingEditorMetrics.contentHorizontalPadding)
-            .frame(height: DocumentEditorPresentationMetrics.footerHeight)
+            .frame(height: FloatingEditorMetrics.footerHeight)
             .background {
                 WFGlassSurface(shape: Rectangle(), fallback: .clear)
             }
@@ -117,8 +88,7 @@ struct FloatingEditorView<Actions: View, TopBar: View>: View {
         .task {
             for _ in 0..<10 {
                 if editorHandle.hasAttachedEditor {
-                    if focusAtEnd { editorHandle.focusEnd() }
-                    else { editorHandle.focusEditor() }
+                    editorHandle.focusEditor()
                     return
                 }
                 try? await _Concurrency.Task.sleep(nanoseconds: 20_000_000)
@@ -128,7 +98,7 @@ struct FloatingEditorView<Actions: View, TopBar: View>: View {
     }
 }
 
-private struct FloatingEditorCloseButton: View {
+struct FloatingEditorCloseButton: View {
     let action: () -> Void
 
     var body: some View {

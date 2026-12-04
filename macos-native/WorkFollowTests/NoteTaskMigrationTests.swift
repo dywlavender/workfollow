@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 @testable import WorkFollow
 
@@ -56,6 +57,42 @@ final class NoteTaskMigrationTests: XCTestCase {
         try SQLiteDatabase(url: directory.appendingPathComponent("workspace.sqlite"))
     }
 
+    func testDirectoryMetadataPersistsThroughRegularQueueWithoutBeingRebuiltForTyping() throws {
+        let environment = AppEnvironment(clock: { self.now }, directory: directory)
+        let notes = environment.notesWorkspace
+        let tasks = environment.taskWorkspace
+        let folder = try XCTUnwrap(notes.addFolder("编辑资料", parentID: nil))
+        XCTAssertTrue(tasks.saveList("工作清单"))
+        let tag = try XCTUnwrap(tasks.saveTag(name: "记录", colorARGB: nil, parentID: nil))
+        let id = notes.create(folder: "编辑资料", title: "原始标题")
+        let directoryRevision = notes.directoryRevision
+        var rowIDs: [UUID] = []
+        var updates = 0
+        let subscriptions = [
+            notes.directoryRowChanges.sink { rows in rowIDs.append(contentsOf: rows.map(\.id)) },
+            notes.folderMetadataChanges.sink { updates += 1 },
+            tasks.organizationMetadataChanges.sink { updates += 1 }
+        ]
+        defer { withExtendedLifetime(subscriptions) {} }
+
+        var heading = try XCTUnwrap(notes.note(id)?.editorDocument.blocks.first)
+        heading.runs = [.init(text: "新标题")]
+        notes.updateEditorDocument(id, .init(blocks: [heading, .init(kind: .paragraph, runs: [.init(text: "新正文")])]))
+        XCTAssertEqual(notes.directoryRevision, directoryRevision)
+        XCTAssertEqual(rowIDs, [id])
+        XCTAssertEqual(updates, 0)
+        XCTAssertEqual(notes.directoryNotes.first { $0.id == id }?.title, "新标题")
+
+        let saved = expectation(description: "queued directory and body save")
+        environment.flushAssistantTaskChanges { error in XCTAssertNil(error); saved.fulfill() }
+        wait(for: [saved], timeout: 5)
+        let snapshot = try XCTUnwrap(NativePreviewRepository(directory: directory).load())
+        XCTAssertEqual(snapshot.noteFolderMetadata?.first { $0.id == folder }?.name, "编辑资料")
+        XCTAssertTrue(snapshot.taskLists?.contains("工作清单") == true)
+        XCTAssertEqual(snapshot.taskTags?.first { $0.id == tag }?.name, "记录")
+        XCTAssertEqual(snapshot.tasks.first { $0.id == id }?.document.plainText, "新正文")
+    }
+
     func testLegacyNotesBecomeSameIdentityTasksWithoutHydratingBodies() throws {
         let task = sourceTask()
         let notes = legacyNotes(linkedTaskID: task.id)
@@ -83,8 +120,7 @@ final class NoteTaskMigrationTests: XCTestCase {
         XCTAssertEqual(projected.folder, "工作")
         XCTAssertTrue(projected.favorite)
         XCTAssertEqual(projected.linkedTaskIDs, [task.id])
-        XCTAssertEqual(environment.notesWorkspace.rows(trash: true, query: "", folder: nil,
-                                                       favorites: false).map(\.id), [notes[1].id])
+        XCTAssertEqual(environment.notesWorkspace.rows(trash: true, query: "", folder: nil).map(\.id), [notes[1].id])
         XCTAssertEqual(environment.notesWorkspace.folders, ["工作"])
         XCTAssertEqual(environment.originalContentReadCount, 0)
 
@@ -137,7 +173,6 @@ final class NoteTaskMigrationTests: XCTestCase {
         environment.notesWorkspace.edit(notes[0].id) {
             $0.title = "改名后的笔记"
             $0.folder = "生活"
-            $0.favorite = false
         }
         flush(environment)
 
@@ -146,7 +181,7 @@ final class NoteTaskMigrationTests: XCTestCase {
         XCTAssertEqual(restored.kind, .note)
         XCTAssertEqual(restored.title, "改名后的笔记")
         XCTAssertEqual(restored.note?.folder, "生活")
-        XCTAssertFalse(restored.note?.isFavorite == true)
+        XCTAssertTrue(restored.note?.isFavorite == true)
         XCTAssertTrue(restored.note?.hasPreservedRichContent == true)
         // The retained legacy row is a rollback copy, not a second writer.
         XCTAssertEqual(try sqlite().rows("SELECT title FROM notes WHERE id=?",

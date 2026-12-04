@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import WebKit
 import XCTest
 @testable import WorkFollow
 
@@ -99,23 +100,15 @@ final class SummaryMetadataPresentationTests: XCTestCase {
         XCTAssertEqual(runs.first { $0.text == "待评审" }?.marks.documentInk, .argb(WFListPalette.argb[7]))
         XCTAssertEqual(runs.first { $0.text == "💼" }?.marks.documentInk, .argb(WFListPalette.argb(for: "工作", meta: meta)))
         XCTAssertEqual(try JSONDecoder().decode(NativeDocument.self, from: JSONEncoder().encode(document)), document)
-        let rendered = DocumentTextCodec.render(document)
-        XCTAssertEqual(DocumentTextCodec.decode(rendered, preserving: document).plainText, document.plainText)
-        XCTAssertTrue(DocumentTextCodec.decode(rendered, preserving: document).blocks.flatMap(\.runs).flatMap(\.marks).contains(.ink(.argb(WFListPalette.argb[0]))))
+        let projected = try LegacyQuillToTipTapMigrator.compactDocument(document).nativeBody()
+        XCTAssertEqual(projected.plainText, document.plainText)
+        XCTAssertTrue(projected.blocks.flatMap(\.runs).flatMap(\.marks).contains(.ink(.argb(WFListPalette.argb[0]))))
     }
 
     func testDateIconTextAndExportUseTheSameSemanticInk() throws {
         let document = dateDocument([datedTask("需要跟进", due: 24)])
-        let rendered = DocumentTextCodec.render(document)
-        let range = try XCTUnwrap(rendered.string.range(of: "\u{FFFC}")).nsRange(in: rendered.string)
-        let cell = try XCTUnwrap((rendered.attribute(.attachment, at: range.location, effectiveRange: nil) as? NSTextAttachment)?.attachmentCell as? DocumentInlineSymbolCell)
-        let textColor = try XCTUnwrap(rendered.attribute(.foregroundColor, at: range.location + 1, effectiveRange: nil) as? NSColor)
-        XCTAssertTrue(cell.tint.isEqual(textColor))
-        let decoded = DocumentTextCodec.decode(rendered, preserving: document)
-        XCTAssertTrue(decoded.blocks.flatMap(\.runs).flatMap(\.marks).contains(.ink(.danger)))
-        let fragment = try XCTUnwrap(DocumentClipboardCodec.fragment(from: rendered, range: .init(location: 0, length: rendered.length)))
-        let pasted = try XCTUnwrap(DocumentClipboardCodec.decode(DocumentClipboardCodec.encodedData(for: fragment)))
-        XCTAssertTrue(pasted.document.blocks.flatMap(\.runs).flatMap(\.marks).contains(.ink(.danger)))
+        let projected = try LegacyQuillToTipTapMigrator.compactDocument(document).nativeBody()
+        XCTAssertTrue(projected.blocks.flatMap(\.runs).flatMap(\.marks).contains(.ink(.danger)))
         let export = SummaryExportService.attributedText(document, inlineSymbols: true)
         let label = (export.string as NSString).range(of: "延迟3天")
         let exportedColor = try XCTUnwrap(export.attribute(.foregroundColor, at: label.location, effectiveRange: nil) as? NSColor)
@@ -124,20 +117,13 @@ final class SummaryMetadataPresentationTests: XCTestCase {
         XCTAssertTrue(SummaryExportService.plainText(document).contains("延迟3天"))
     }
 
-    func testNativeSymbolsRoundTripWithoutLosingAdjacentTypedText() throws {
+    func testNativeSymbolsRoundTripWithoutLosingAdjacentText() throws {
         let (document, _) = sample()
-        let rendered = DocumentTextCodec.render(document)
-        let iconRange = try XCTUnwrap(rendered.string.range(of: "\u{FFFC}")).nsRange(in: rendered.string)
-        let cell = try XCTUnwrap((rendered.attribute(.attachment, at: iconRange.location, effectiveRange: nil) as? NSTextAttachment)?.attachmentCell as? DocumentInlineSymbolCell)
-        XCTAssertEqual(cell.cellSize(), NSSize(width: 14, height: 14))
-        let decoded = DocumentTextCodec.decode(rendered, preserving: document)
-        XCTAssertEqual(decoded.plainText, document.plainText)
-        XCTAssertEqual(decoded.blocks.flatMap(\.runs).flatMap(\.marks).filter { if case .symbol = $0 { return true }; return false }.count, 3)
-        let edited = NSMutableAttributedString(attributedString: rendered)
-        edited.insert(NSAttributedString(string: "补充", attributes: rendered.attributes(at: iconRange.location, effectiveRange: nil)), at: iconRange.location + 1)
-        let result = DocumentTextCodec.decode(edited, preserving: document)
-        XCTAssertTrue(result.plainText.contains("◷补充"))
-        XCTAssertTrue(DocumentTextCodec.render(result).string.contains("补充"))
+        let rendered = try LegacyQuillToTipTapMigrator.compactDocument(document).nativeBody()
+        XCTAssertEqual(rendered.plainText, document.plainText)
+        XCTAssertEqual(rendered.blocks.flatMap(\.runs).flatMap(\.marks).filter {
+            if case .symbol = $0 { return true }; return false
+        }.count, 3)
     }
 
     func testExportsKeepReadableFallbacksAndVisualSymbols() throws {
@@ -155,20 +141,11 @@ final class SummaryMetadataPresentationTests: XCTestCase {
         let label = (caption.string as NSString).range(of: "项目、待评审")
         XCTAssertEqual((caption.attribute(.font, at: label.location, effectiveRange: nil) as? NSFont)?.pointSize, 12)
         XCTAssertTrue(SummaryExportService.attributedText(document, inlineSymbols: true).string.contains("\u{FFFC}"))
-        let rendered = DocumentTextCodec.render(document)
-        let fragment = try XCTUnwrap(DocumentClipboardCodec.fragment(from: rendered, range: NSRange(location: 0, length: rendered.length)))
-        let pasteboard = NSPasteboard(name: .init("SummaryMetadata-" + UUID().uuidString))
-        defer { pasteboard.clearContents() }
-        XCTAssertTrue(DocumentClipboardCodec.write(fragment, to: pasteboard))
-        let pasted = try XCTUnwrap(DocumentClipboardCodec.read(from: pasteboard))
-        XCTAssertEqual(pasted.document.plainText, document.plainText)
-        XCTAssertTrue(pasted.document.blocks.flatMap(\.runs).flatMap(\.marks).contains(.symbol(.calendar)))
-        XCTAssertFalse(pasteboard.string(forType: .string)?.contains("\u{FFFC}") == true)
         XCTAssertFalse(try SummaryExportService.imageData(document).isEmpty)
         XCTAssertFalse(try SummaryExportService.pdfData(document).isEmpty)
     }
 
-    func testNativeEditorMetadataLayoutInLightDarkAndNarrowWindows() throws {
+    func testNativeEditorMetadataLayoutInLightDarkAndNarrowWindows() async throws {
         let builder = WeeklyReportBuilder(calendar: calendar)
         let tasks = [datedTask("整理项目方案", due: 26), datedTask("准备评审材料", due: 29),
                      datedTask("确认交付范围", due: 26, closed: true)]
@@ -179,26 +156,29 @@ final class SummaryMetadataPresentationTests: XCTestCase {
         var options = SummaryDocumentOptions.standard; options.content = [.taskName, .completedTime, .taskTime, .tags, .list]
         let document = builder.document(for: report, options: options, now: day(27))
         for (name, width, dark) in [("light", 700.0, false), ("dark", 700.0, true), ("narrow", 340.0, false)] {
-            let handle = DocumentEditorHandle()
-            let root = DocumentEditor(documentID: UUID(), document: document,
-                onDocumentChange: { _ in }, onEscape: { .keepInspector }, onEditingChanged: { _ in }, handle: handle)
-                .padding(24).frame(width: width, height: 620)
-                .background(WFColors.content).preferredColorScheme(dark ? .dark : .light)
+            let handle = TipTapCompactHandle(), id = UUID()
+            let root = TipTapCompactEditorView(documentID: id, document: document,
+                options: .init(label: "摘要正文", toolbar: true, paragraphSpacing: 8), handle: handle)
+                .frame(width: width, height: 620)
+                .background(WFColors.content).environment(\.colorScheme, dark ? .dark : .light)
             let host = NSHostingView(rootView: root)
             let window = InspectorPanelTestSupport.ownerWindow(for: host, width: width, height: 620)
             window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
             defer { window.close() }
             InspectorPanelTestSupport.settle(window)
-            let text = try MilkdownTestSupport.editor(in: host)
-            XCTAssertFalse(text.isReadOnly)
-            XCTAssertTrue(text.document.plainText.contains("项目、待评审"))
-            XCTAssertEqual(try MilkdownTestSupport.script(text, "parseFloat(getComputedStyle(document.querySelector('.wf-caption')).fontSize)") as? CGFloat, 12)
+            let editor = try await TipTapCompactTestSupport.editor(handle, id: id)
+            XCTAssertTrue(editor.permitsEditing)
+            let styles = try await editor.evaluateJavaScript("""
+                [document.querySelector('.note-body').textContent.includes('项目、待评审'),
+                 getComputedStyle(document.querySelector('.legacy-caption')).fontSize,
+                 document.documentElement.dataset.appearance].join('|')
+                """) as? String
+            XCTAssertEqual(styles, "true|12px|" + (dark ? "dark" : "light"))
             if let directory = ProcessInfo.processInfo.environment["WORKFOLLOW_SUMMARY_CAPTURE_DIRECTORY"] {
                 let url = URL(fileURLWithPath: directory)
                 try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-                let visibleContent = CGRect(x: 0, y: 0, width: host.bounds.width, height: width < 500 ? 500 : 340)
-                let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: visibleContent))
-                host.cacheDisplay(in: visibleContent, to: bitmap)
+                let image = try await editor.takeSnapshot(configuration: nil)
+                let bitmap = try XCTUnwrap(NSBitmapImageRep(data: try XCTUnwrap(image.tiffRepresentation)))
                 try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: url.appendingPathComponent(name + ".png"))
             }
         }

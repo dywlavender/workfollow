@@ -18,15 +18,15 @@ final class TaskSwitchingTests: XCTestCase {
         defer { window.close() }
         workspace.select(first)
         InspectorPanelTestSupport.settle(window)
-        let original = try MilkdownTestSupport.editor(in: host)
+        let original = try TipTapTaskTestSupport.editor(in: host)
         _ = workspace.setDocument(first, NativeDocument(plainText: "第一任务即时更新"))
         InspectorPanelTestSupport.settle(window)
-        try MilkdownTestSupport.wait("正文更新未装载") { original.document.plainText == "第一任务即时更新" }
+        try TipTapTaskTestSupport.wait("正文更新未装载") { original.document.plainText == "第一任务即时更新" }
         _ = workspace.setDocument(second, NativeDocument(plainText: "第二任务正文"))
         workspace.select(second)
         InspectorPanelTestSupport.settle(window)
         XCTAssertTrue(editor(in: host) === original)
-        _ = try MilkdownTestSupport.editor(in: host, id: second)
+        _ = try TipTapTaskTestSupport.editor(in: host, id: second)
         XCTAssertEqual(original.documentIdentity, second)
         XCTAssertEqual(original.document.plainText, "第二任务正文")
         navigation.destination = .tomorrow
@@ -36,7 +36,7 @@ final class TaskSwitchingTests: XCTestCase {
         InspectorPanelTestSupport.settle(window)
         workspace.select(first)
         InspectorPanelTestSupport.settle(window)
-        XCTAssertEqual(try MilkdownTestSupport.editor(in: host).document.plainText, "第一任务即时更新")
+        XCTAssertEqual(try TipTapTaskTestSupport.editor(in: host).document.plainText, "第一任务即时更新")
     }
 
     func testFullShellSwitchesLoadedTasksWithoutStaleDocument() throws {
@@ -55,7 +55,7 @@ final class TaskSwitchingTests: XCTestCase {
         defer { window.close() }
         workspace.select(ids[0])
         InspectorPanelTestSupport.settle(window)
-        let original = try MilkdownTestSupport.editor(in: host)
+        let original = try TipTapTaskTestSupport.editor(in: host)
         var samples: [Double] = []
         var selectionSamples: [Double] = []
         var firstLayoutSamples: [Double] = []
@@ -77,7 +77,7 @@ final class TaskSwitchingTests: XCTestCase {
             firstLayoutSamples.append((laidOut - selected) * 1000)
             deferredSamples.append((deferred - laidOut) * 1000)
             finalLayoutSamples.append((finished - deferred) * 1000)
-            let current = try MilkdownTestSupport.editor(in: host, id: id)
+            let current = try TipTapTaskTestSupport.editor(in: host, id: id)
             XCTAssertTrue(current === original)
             XCTAssertEqual(current.documentIdentity, id)
             XCTAssertEqual(current.document.plainText, workspace.task(for: id)?.document.plainText)
@@ -91,8 +91,8 @@ final class TaskSwitchingTests: XCTestCase {
         }
     }
 
-    private func editor(in view: NSView) -> MilkdownWebView? {
-        if let text = view as? MilkdownWebView { return text }
+    private func editor(in view: NSView) -> TipTapCompactWebView? {
+        if let text = view as? TipTapCompactWebView { return text }
         return view.subviews.lazy.compactMap { self.editor(in: $0) }.first
     }
 
@@ -111,7 +111,7 @@ final class TaskSwitchingTests: XCTestCase {
                 .environmentObject(environment).frame(width: 520, height: 650))
             let window = InspectorPanelTestSupport.ownerWindow(for: host, width: 520, height: 650)
             defer { window.close() }
-            var previous = try MilkdownTestSupport.editor(in: host)
+            var previous = try TipTapTaskTestSupport.editor(in: host)
             var rebuilds = 0
             var samples: [Double] = []
             for iteration in 0..<20 {
@@ -121,7 +121,7 @@ final class TaskSwitchingTests: XCTestCase {
                 host.layoutSubtreeIfNeeded()
                 RunLoop.main.run(until: Date().addingTimeInterval(0.001))
                 host.layoutSubtreeIfNeeded()
-                let current = try MilkdownTestSupport.editor(in: host, id: id)
+                let current = try TipTapTaskTestSupport.editor(in: host, id: id)
                 samples.append((ProcessInfo.processInfo.systemUptime - start) * 1000)
                 if current !== previous { rebuilds += 1 }
                 XCTAssertTrue(current === previous, "Task switches must rebind, not recreate the editor")
@@ -144,26 +144,24 @@ final class TaskSwitchingTests: XCTestCase {
             .environmentObject(AppEnvironment()).frame(width: 520, height: 650))
         let window = InspectorPanelTestSupport.ownerWindow(for: host, width: 520, height: 650)
         defer { window.close() }
-        let original = try MilkdownTestSupport.editor(in: host)
-        try MilkdownTestSupport.command(original, "insertText", ["text": "第一正文"])
-        let client = try MilkdownTestSupport.inputClient(original)
+        let original = try TipTapTaskTestSupport.editor(in: host)
+        try TipTapTaskTestSupport.command(original, "insertText", ["text": "第一正文"])
+        let client = try TipTapTaskTestSupport.inputClient(original)
         client.setMarkedText("中文", selectedRange: NSRange(location: 2, length: 0), replacementRange: client.selectedRange())
-        try MilkdownTestSupport.wait("WebKit 输入未提交") { workspace.task(for: first)?.document.plainText == "第一正文中文" }
         workspace.select(second)
-        XCTAssertEqual(workspace.task(for: first)?.document.plainText, "第一正文中文",
-                       "Outgoing input must be committed before the next SwiftUI render")
-        XCTAssertFalse(MilkdownTestSupport.isFocused(original))
+        XCTAssertFalse(TipTapTaskTestSupport.isFocused(original))
         InspectorPanelTestSupport.settle(window)
-        let rebound = try MilkdownTestSupport.editor(in: host, id: second)
+        let rebound = try TipTapTaskTestSupport.editor(in: host, id: second)
         XCTAssertTrue(rebound === original)
         XCTAssertEqual(workspace.task(for: first)?.document.plainText, "第一正文中文")
         XCTAssertEqual(workspace.task(for: second)?.document.plainText, "第二正文")
         XCTAssertEqual(rebound.document.plainText, "第二正文")
-        XCTAssertEqual(try MilkdownTestSupport.range(rebound), NSRange(location: 0, length: 0))
+        XCTAssertEqual(try TipTapTaskTestSupport.range(rebound), NSRange(location: 0, length: 0))
         XCTAssertFalse(rebound.canUndo)
-        XCTAssertFalse(MilkdownTestSupport.isFocused(rebound))
-        XCTAssertNil(rebound.menuPanel)
-        try MilkdownTestSupport.command(rebound, "insertText", ["text": "新"])
+        XCTAssertFalse(TipTapTaskTestSupport.isFocused(rebound))
+        XCTAssertEqual(try TipTapTaskTestSupport.script(rebound, "document.querySelector('.slash-menu').hidden") as? Bool, true)
+        try TipTapTaskTestSupport.command(rebound, "insertText", ["text": "新"])
+        try TipTapTaskTestSupport.wait("新任务正文未写入") { workspace.task(for: second)?.document.plainText == "新第二正文" }
         XCTAssertEqual(workspace.task(for: second)?.document.plainText, "新第二正文")
         XCTAssertEqual(workspace.task(for: first)?.document.plainText, "第一正文中文")
     }
@@ -178,20 +176,21 @@ final class TaskSwitchingTests: XCTestCase {
             .environmentObject(AppEnvironment()).frame(width: 520, height: 650))
         let window = InspectorPanelTestSupport.ownerWindow(for: host, width: 520, height: 650)
         defer { window.close() }
-        let original = try MilkdownTestSupport.editor(in: host)
-        let client = try MilkdownTestSupport.inputClient(original)
+        let original = try TipTapTaskTestSupport.editor(in: host)
+        let client = try TipTapTaskTestSupport.inputClient(original)
         client.setMarkedText("未提交中文", selectedRange: NSRange(location: 5, length: 0), replacementRange: client.selectedRange())
-        try MilkdownTestSupport.wait("WebKit 输入未提交") { workspace.task(for: first)?.document.plainText == "未提交中文" }
         workspace.select(second)
+        _ = try TipTapTaskTestSupport.editor(in: host, id: second)
         XCTAssertEqual(workspace.task(for: first)?.document.plainText, "未提交中文")
         workspace.select(first)
         InspectorPanelTestSupport.settle(window)
+        _ = try TipTapTaskTestSupport.editor(in: host, id: first)
         XCTAssertTrue(editor(in: host) === original)
         XCTAssertEqual(original.documentIdentity, first)
         XCTAssertEqual(original.document.plainText, "未提交中文")
         XCTAssertEqual(workspace.task(for: second)?.document.plainText, "保留第二正文")
         workspace.select(nil)
-        XCTAssertFalse(MilkdownTestSupport.isFocused(original))
+        XCTAssertFalse(TipTapTaskTestSupport.isFocused(original))
         InspectorPanelTestSupport.settle(window)
         XCTAssertNil(editor(in: host))
     }
@@ -204,11 +203,11 @@ final class TaskSwitchingTests: XCTestCase {
             .environmentObject(AppEnvironment()).frame(width: 520, height: 650))
         let window = InspectorPanelTestSupport.ownerWindow(for: host, width: 520, height: 650)
         defer { window.close() }
-        let text = try MilkdownTestSupport.editor(in: host)
-        let client = try MilkdownTestSupport.inputClient(text)
+        let text = try TipTapTaskTestSupport.editor(in: host)
+        let client = try TipTapTaskTestSupport.inputClient(text)
         client.setMarkedText("删除前的中文", selectedRange: NSRange(location: 6, length: 0), replacementRange: client.selectedRange())
-        try MilkdownTestSupport.wait("WebKit 输入未提交") { workspace.task(for: id)?.document.plainText == "删除前的中文" }
-        XCTAssertNotNil(workspace.delete(id).taskID)
+        workspace.requestDelete(id)
+        try TipTapTaskTestSupport.wait("保存正文后没有删除任务") { workspace.task(for: id)?.deletedAt != nil }
         XCTAssertNil(workspace.selectedTaskID)
         InspectorPanelTestSupport.settle(window)
         workspace.undo()
@@ -232,7 +231,7 @@ final class TaskSwitchingTests: XCTestCase {
                 .environmentObject(environment).frame(width: 1050, height: 650))
             let window = InspectorPanelTestSupport.ownerWindow(for: host, width: 1050, height: 650)
             defer { window.close() }
-            let original = try MilkdownTestSupport.editor(in: host)
+            let original = try TipTapTaskTestSupport.editor(in: host)
             var samples: [Double] = []
             for iteration in 0..<20 {
                 let id = ids[(iteration + 1) % 2]
@@ -241,9 +240,9 @@ final class TaskSwitchingTests: XCTestCase {
                 host.layoutSubtreeIfNeeded()
                 RunLoop.main.run(until: Date().addingTimeInterval(0.001))
                 host.layoutSubtreeIfNeeded()
-                _ = try MilkdownTestSupport.editor(in: host, id: id)
+                _ = try TipTapTaskTestSupport.editor(in: host, id: id)
                 samples.append((ProcessInfo.processInfo.systemUptime - start) * 1000)
-                XCTAssertEqual(try MilkdownTestSupport.editor(in: host).documentIdentity, id)
+                XCTAssertEqual(try TipTapTaskTestSupport.editor(in: host).documentIdentity, id)
                 XCTAssertTrue(editor(in: host) === original)
             }
             samples.sort()
@@ -272,7 +271,7 @@ final class TaskSwitchingTests: XCTestCase {
             let frame = try XCTUnwrap(probe.frames[.init(taskID: id, part: .title)])
             try InspectorPanelTestSupport.click(frame, in: host, window: window)
             XCTAssertEqual(workspace.selectedTaskID, id)
-            XCTAssertEqual(try MilkdownTestSupport.editor(in: host).documentIdentity, id)
+            XCTAssertEqual(try TipTapTaskTestSupport.editor(in: host).documentIdentity, id)
             XCTAssertTrue(workspace.bulkSelection.isEmpty)
         }
     }

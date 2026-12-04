@@ -39,17 +39,16 @@ final class FloatingEditorWindowController: NSObject, ObservableObject, NSWindow
     func open<Content: View>(id: FloatingEditorID, title: String,
                              appearance: NativeAppearance = .system,
                              onClose: @escaping () -> Void = {},
-                             @ViewBuilder content: (DocumentEditorHandle) -> Content) {
+                             @ViewBuilder content: (FloatingEditorPanel) -> Content) {
         if panels[id] != nil {
             bringToFront(id)
             return
         }
-        let handle = DocumentEditorHandle()
-        let panel = FloatingEditorPanel(id: id, title: title, editorHandle: handle)
+        let panel = FloatingEditorPanel(id: id, title: title)
         panel.delegate = self
         installFrame(for: panel)
         panel.appearance = resolve(appearance)
-        let hosting = NSHostingView(rootView: AnyView(content(handle).workfollowNativeTheme()))
+        let hosting = NSHostingView(rootView: AnyView(content(panel).workfollowNativeTheme()))
         hosting.sizingOptions = []
         panel.contentView = hosting
         panels[id] = panel
@@ -63,7 +62,7 @@ final class FloatingEditorWindowController: NSObject, ObservableObject, NSWindow
         guard let panel = panels[id] else { return }
         panel.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
-        panel.editorHandle.focusEditor()
+        if case .task = id { panel.editorHandle.focusEditor() }
     }
 
     func close(_ id: FloatingEditorID) {
@@ -84,7 +83,6 @@ final class FloatingEditorWindowController: NSObject, ObservableObject, NSWindow
               panels[panel.editorID] === panel,
               closingIDs.insert(panel.editorID).inserted else { return }
         let id = panel.editorID
-        panel.editorHandle.flushPendingComposition()
         panel.makeFirstResponder(nil)
         // 适配层在这里收回临时撑开的宽度（如笔记浮窗的 AI 右扩），
         // 否则 Cmd+W 关窗会把撑宽后的尺寸写进窗口位置记忆。
@@ -144,13 +142,16 @@ final class FloatingEditorWindowController: NSObject, ObservableObject, NSWindow
 
 final class FloatingEditorPanel: NSPanel {
     let editorID: FloatingEditorID
-    let editorHandle: DocumentEditorHandle
+    lazy var editorHandle = TipTapCompactHandle()
     /// 关闭前由适配层收回临时窗口尺寸。
     var onWillClose: (() -> Void)?
+    var saveBeforeClose: (() async -> Bool)?
+    var saveOnResignKey: (() async -> Void)?
+    private var resignSave: _Concurrency.Task<Void, Never>?
+    private var waitingToClose = false
 
-    init(id: FloatingEditorID, title: String, editorHandle: DocumentEditorHandle) {
+    init(id: FloatingEditorID, title: String) {
         self.editorID = id
-        self.editorHandle = editorHandle
         super.init(contentRect: NSRect(origin: .zero, size: FloatingEditorWindowController.defaultSize),
                    styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
                    backing: .buffered, defer: false)
@@ -179,7 +180,29 @@ final class FloatingEditorPanel: NSPanel {
     override var canBecomeMain: Bool { false }
     override func resignKey() {
         super.resignKey()
-        editorHandle.flushPendingComposition()
+        guard let saveOnResignKey, !waitingToClose else { return }
+        resignSave?.cancel()
+        resignSave = _Concurrency.Task {
+            do { try await _Concurrency.Task.sleep(for: .milliseconds(120)) }
+            catch { return }
+            await saveOnResignKey()
+        }
     }
+
+    override func close() {
+        guard let saveBeforeClose else { super.close(); return }
+        guard !waitingToClose else { return }
+        waitingToClose = true
+        resignSave?.cancel()
+        _Concurrency.Task { [weak self] in
+            let saved = await saveBeforeClose()
+            guard let self else { return }
+            if saved { finishClose() }
+            waitingToClose = false
+        }
+    }
+
+    private func finishClose() { super.close() }
+
     override func performClose(_ sender: Any?) { close() }
 }

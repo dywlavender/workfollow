@@ -68,7 +68,7 @@ final class LocalKnowledgeIndex: @unchecked Sendable {
             }
             let cursor = state.flatMap { Self.string($0[0]) } ?? ""
             let rows = try db.rows("""
-                SELECT t.id, t.metadata, d.document FROM tasks t
+                SELECT t.id, t.metadata, COALESCE(d.block_projection,d.document) FROM tasks t
                 JOIN task_documents d ON d.id=t.id
                 WHERE t.id > ? ORDER BY t.id LIMIT 48
                 """, [.text(cursor)])
@@ -115,7 +115,8 @@ final class LocalKnowledgeIndex: @unchecked Sendable {
     }
 
     /// A nil result requests the existing search path while the index is building.
-    func search(_ terms: [String], literal: String? = nil) -> [LocalKnowledgeHit]? {
+    func search(_ terms: [String], literal: String? = nil,
+                includeLiteralMatches: Bool = false) -> [LocalKnowledgeHit]? {
         guard !terms.isEmpty || literal?.isEmpty == false else { return nil }
         lock.lock(); let overlay = pending; lock.unlock()
         do {
@@ -135,7 +136,8 @@ final class LocalKnowledgeIndex: @unchecked Sendable {
             }
             let exactTerms: [String]
             if let literal {
-                exactTerms = hits.isEmpty || tokens.count != 1 || literal.count <= 2 ? [literal] : []
+                exactTerms = includeLiteralMatches || hits.isEmpty || tokens.count != 1 || literal.count <= 2
+                    ? [literal] : []
             } else {
                 exactTerms = terms.filter { $0.count <= 2 }
             }

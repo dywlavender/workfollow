@@ -33,6 +33,9 @@ PRESETS = {
     "organize": "本轮快捷提问：将当前内容整理为清晰的主题要点，合并重复表达，保留明确决定、行动项和待确认问题。保留事实、数字、日期与未确定状态，不补写事实。使用 workfollow-note 结果块给出可采用正文，不执行保存。",
     "polish": "本轮快捷提问：润色当前内容的表达和标点，保留原意、结构、细节、事实、数字及未确定状态，不改成摘要。使用 workfollow-note 结果块给出可采用正文，不执行保存。",
     "translate": "本轮快捷提问：把当前内容翻译成英文；如果原文已经是英文，就翻译成中文。保留原意、结构、细节、事实、数字及未确定状态。使用 workfollow-note 结果块给出可采用正文，不执行保存。",
+    "shorten": "本轮快捷提问：精简选中文字，删除重复和冗余措辞，保留必要的事实、数字和限定条件。使用 workfollow-note 结果块给出可采用正文。",
+    "expand": "本轮快捷提问：扩写选中文字，补全表达和衔接，保留原意，不虚构事实、数字和细节。使用 workfollow-note 结果块给出可采用正文。",
+    "checklist": "本轮快捷提问：将选中文字中的明确行动改写成 Markdown 任务清单，每项以 - [ ] 开头。使用 workfollow-note 结果块给出可写入笔记的 Markdown 清单。不返回 workfollow-tasks 结果块，不创建待办。若没有明确行动，简短告知用户即可。",
 }
 
 
@@ -74,6 +77,8 @@ async def converse(pi, data, on_event, *, prompt=None, scene=None):
             if data["preset"] not in PRESETS:
                 raise EngineError("不支持的快捷提问。", "invalid_request")
             prompt += "\n" + PRESETS[data["preset"]]
+            if isinstance(source, dict) and source.get("kind") == "selection":
+                prompt += "\n仅改写资料的 content（选中文字），context 只用于理解前后文。结果不要重复上下文或笔记标题。"
         if isinstance(data.get("briefing"), str) and data["briefing"]:
             prompt += "\n今日简报参考资料（生成时的快照，操作前读取最新业务记录）：\n" + data["briefing"]
     system_prompt = SCENES[scene]

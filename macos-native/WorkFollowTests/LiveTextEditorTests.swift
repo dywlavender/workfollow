@@ -67,13 +67,20 @@ final class LiveTextEditorTests: XCTestCase {
         let store = MeetingStore(directory: directory, automaticallyUpdate: false)
         store.create()
         var placeholders: [String] = []
+        var editButton: NSView?
         let environment = AppEnvironment(directory: directory)
         let host = NSHostingView(rootView: MeetingWorkspaceView(store: store)
             .environmentObject(environment)
+            .environment(\.workflowActionObservation, { name, view in
+                if name == "meeting.edit-minutes" { editButton = view }
+            })
             .onPreferenceChange(LivePlaceholderTitles.self) { placeholders = $0 })
         let window = InspectorPanelTestSupport.ownerWindow(for: host, width: 1280, height: 800)
         defer { window.close() }
 
+        try InspectorPanelTestSupport.waitUntil("纪要编辑入口应可用") { editButton?.window === window }
+        let button = try XCTUnwrap(editButton)
+        try InspectorPanelTestSupport.click(button.bounds, in: button, window: window)
         try InspectorPanelTestSupport.waitUntil("空纪要应先显示占位") {
             placeholders.contains("meeting.minutes.placeholder")
         }

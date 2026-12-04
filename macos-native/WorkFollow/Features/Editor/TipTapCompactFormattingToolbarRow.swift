@@ -1,0 +1,433 @@
+import AppKit
+import SwiftUI
+
+/// Unified native 34pt formatting toolbar shared across Notes, Task Inspector, Summary, and Floating Editors.
+/// Five clean linear groups scroll horizontally when narrow; only `+ 插入` stays pinned on the trailing edge.
+struct TipTapCompactFormattingToolbarRow: View {
+    @ObservedObject var formatting: TipTapFormattingState
+    let documentID: UUID
+    var taskMode = false
+    var noteInserts = true
+    var leadingPadding: CGFloat = 12
+    let perform: (TipTapFormattingAction) -> Void
+    @ObservedObject private var recents = TipTapRecentFormattingColors.shared
+    @State private var panel: Panel?
+    @State private var overflow = TipTapToolbarOverflow.defaultValue
+
+    private enum Panel { case paragraph, ink, highlight, alignment, indent, insert }
+    private let scrollSpace = "editor-format-toolbar"
+    private static let insertWidth: CGFloat = 56
+    private static let insertInset: CGFloat = 6
+
+    private var state: TipTapFormattingSnapshot {
+        formatting.documentID == documentID ? formatting.snapshot : .init()
+    }
+
+    var body: some View {
+        GeometryReader { viewport in
+            let trailingWidth = Self.insertWidth + 2 * Self.insertInset + 1
+            let scrollWidth = max(0, viewport.size.width - trailingWidth)
+            HStack(spacing: 0) {
+                ScrollView(.horizontal) {
+                    HStack(spacing: 0) {
+                        historyGroup
+                        separator
+                        paragraphMenu
+                        separator
+                        inlineStyleGroup
+                        separator
+                        listAndLayoutGroup
+                        separator
+                        quickBlockGroup
+                    }
+                    .padding(.leading, leadingPadding)
+                    .padding(.trailing, 8)
+                    .frame(height: 34)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .horizontalWheelScroll()
+                    .background {
+                        GeometryReader { content in
+                            let frame = content.frame(in: .named(scrollSpace))
+                            Color.clear.preference(key: TipTapToolbarOverflow.self,
+                                value: .init(left: frame.minX < -1, right: frame.maxX > scrollWidth + 1))
+                        }
+                    }
+                }
+                .coordinateSpace(name: scrollSpace)
+                .scrollIndicators(.hidden)
+                .onPreferenceChange(TipTapToolbarOverflow.self) { overflow = $0 }
+                .overlay { overflowFade.allowsHitTesting(false) }
+
+                Rectangle().fill(WFColors.border.opacity(0.85)).frame(width: 1, height: 15)
+                insertMenu
+                    .padding(.horizontal, Self.insertInset)
+            }
+        }
+        .frame(height: 34)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(WFColors.border).frame(height: 1).allowsHitTesting(false)
+        }
+        .onChange(of: panel != nil) { _, open in perform(.panel(open)) }
+        .onDisappear { if panel != nil { perform(.panel(false)) } }
+        .accessibilityIdentifier("editor.formatToolbar")
+        .workflowActionAnchor("editor.formatToolbar")
+    }
+
+    private var separator: some View {
+        Rectangle()
+            .fill(WFColors.border.opacity(0.82))
+            .frame(width: 1, height: 13)
+            .padding(.horizontal, 5)
+    }
+
+    // Group 1: Undo / Redo — always first, never hidden inside another menu.
+    private var historyGroup: some View {
+        HStack(spacing: 1) {
+            button("undo", "撤销", "arrow.uturn.backward", enabled: state.canUndo, action: .undo)
+            button("redo", "重做", "arrow.uturn.forward", enabled: state.canRedo, action: .redo)
+        }
+    }
+
+    // Group 2: Paragraph & Heading hierarchy (fixed width prevents horizontal jitter).
+    private var paragraphMenu: some View {
+        let current = Self.paragraphTitle(for: state.paragraph)
+        return BusinessMenu(width: PopupMetrics.menuWidthCompact, title: "段落样式", isPresented: binding(.paragraph)) {
+            ForEach(Self.primaryParagraphStyles) { item in
+                paragraphOption(item, selected: item.id == state.paragraph)
+            }
+            Divider()
+            ForEach(Self.deepHeadingStyles) { item in
+                paragraphOption(item, selected: item.id == state.paragraph)
+            }
+        } label: {
+            HStack(spacing: 4) {
+                paragraphGlyph(for: state.paragraph)
+                Text(current).font(.system(size: 12, weight: .medium)).lineLimit(1)
+                Spacer(minLength: 0)
+                chevron
+            }
+            .padding(.horizontal, 6)
+            .frame(width: 80, height: 26)
+            .modifier(TipTapToolbarControl(active: panel == .paragraph))
+        }
+        .accessibilityLabel("段落样式")
+        .accessibilityValue(current)
+        .disabled(!state.canSetParagraph)
+        .workflowActionAnchor("editor.format.paragraph")
+    }
+
+    // Group 3: All 8 inline text controls together — zero secondary "Text Styles" menu.
+    private var inlineStyleGroup: some View {
+        HStack(spacing: 1) {
+            button("bold", "粗体", "bold", enabled: state.inlineEditable,
+                   active: state.active.contains("bold"), action: .mark("bold"))
+            button("italic", "斜体", "italic", enabled: state.inlineEditable,
+                   active: state.active.contains("italic"), action: .mark("italic"))
+            button("underline", "下划线", "underline", enabled: state.inlineEditable,
+                   active: state.active.contains("underline"), action: .mark("underline"))
+            button("strike", "删除线", "strikethrough", enabled: state.inlineEditable,
+                   active: state.active.contains("strike"), action: .mark("strike"))
+            button("code", "行内代码", "chevron.left.forwardslash.chevron.right", symbolSize: 12,
+                   enabled: state.inlineEditable, active: state.active.contains("code"), action: .mark("code"))
+            colorButton(.ink, panel: .ink)
+            colorButton(.highlight, panel: .highlight)
+            button("clear", "清除格式", "eraser", enabled: state.inlineEditable, action: .clear)
+        }
+    }
+
+    // Group 4: Lists, Alignment, Indent — all 3 list types kept together.
+    private var listAndLayoutGroup: some View {
+        HStack(spacing: 1) {
+            button("bulletList", "无序列表", "list.bullet", enabled: state.inlineEditable,
+                   active: state.active.contains("bulletList"), action: .insert("bulletList"))
+            button("orderedList", "有序列表", "list.number", enabled: state.inlineEditable,
+                   active: state.active.contains("orderedList"), action: .insert("orderedList"))
+            button("taskList", "检查项", "checklist", enabled: state.inlineEditable,
+                   active: state.active.contains("taskList"), action: .insert("taskList"))
+            alignmentMenu
+            indentMenu
+        }
+    }
+
+    // Group 5: High-frequency structural inserts (not duplicated inside `+ 插入`).
+    private var quickBlockGroup: some View {
+        HStack(spacing: 1) {
+            button("blockquote", "引用", "text.quote", enabled: state.inlineEditable,
+                   active: state.active.contains("blockquote"), action: .insert("blockquote"))
+            button("table", "插入表格", "tablecells", enabled: state.inlineEditable, action: .insert("table"))
+            button("imageBlock", "插入图片", "photo", enabled: state.inlineEditable, action: .insert("imageBlock"))
+            button("link", "添加链接", "link", enabled: state.inlineEditable,
+                   active: state.active.contains("link"), action: .link)
+        }
+    }
+
+    private var alignmentMenu: some View {
+        BusinessMenu(width: PopupMetrics.menuWidthCompact, title: "段落对齐", isPresented: binding(.alignment)) {
+            ForEach(Self.alignments) { item in
+                menuOption(item, selected: state.alignment == item.id, action: .align(item.id))
+            }
+        } label: {
+            menuIcon(Self.alignments.first { $0.id == state.alignment }?.symbol ?? "text.alignleft",
+                     active: panel == .alignment || (state.alignment != nil && state.alignment != "left"))
+        }
+        .disabled(state.alignment == nil)
+        .accessibilityLabel("段落对齐")
+        .hoverTip("段落对齐")
+        .workflowActionAnchor("editor.format.alignment")
+    }
+
+    private var indentMenu: some View {
+        BusinessMenu(width: PopupMetrics.menuWidthCompact, title: "缩进", isPresented: binding(.indent)) {
+            menuOption(Item("increaseIndent", "增加缩进", "increase.indent"), action: .indent(1))
+                .hoverTip("增加缩进（Tab）")
+            menuOption(Item("decreaseIndent", "减少缩进", "decrease.indent"), action: .indent(-1))
+                .hoverTip("减少缩进（⇧Tab）")
+        } label: {
+            menuIcon("increase.indent", active: panel == .indent)
+        }
+        .disabled(!state.canIndent)
+        .accessibilityLabel("缩进")
+        .hoverTip("缩进")
+        .workflowActionAnchor("editor.format.indent")
+    }
+
+    // Trailing pinned `+ 插入` menu: strictly extended / task-specific blocks, zero overlap with main row.
+    private var insertMenu: some View {
+        BusinessMenu(width: PopupMetrics.menuWidth, title: "插入块", isPresented: binding(.insert)) {
+            if taskMode {
+                ForEach(Self.taskInserts) { item in menuOption(item, action: .insert(item.id)) }
+                Divider()
+            }
+            ForEach(Self.extendedInserts) { item in
+                menuOption(item, selected: state.active.contains(item.id), action: .insert(item.id))
+            }
+            if !taskMode && noteInserts {
+                Divider()
+                ForEach(Self.noteOnlyInserts) { item in
+                    menuOption(item, selected: state.active.contains(item.id), action: .insert(item.id))
+                }
+            }
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: "plus").font(.system(size: 12, weight: .medium))
+                Text("插入").font(.system(size: 12, weight: .medium)).fixedSize()
+                chevron
+            }
+            .frame(width: Self.insertWidth, height: 26)
+            .modifier(TipTapToolbarControl(active: panel == .insert))
+        }
+        .disabled(!state.inlineEditable)
+        .accessibilityLabel("插入块")
+        .hoverTip("插入更多块")
+        .workflowActionAnchor("editor.format.insert")
+    }
+
+    @ViewBuilder
+    private func paragraphGlyph(for id: String) -> some View {
+        if id.hasPrefix("h"), let level = Int(id.dropFirst()), (1...6).contains(level) {
+            HStack(alignment: .lastTextBaseline, spacing: 0.5) {
+                Text("H").font(.system(size: 12, weight: .semibold))
+                Text("\(level)").font(.system(size: 8.5, weight: .semibold))
+            }
+            .frame(width: 16, height: 15)
+        } else {
+            Image(systemName: "text.alignleft")
+                .font(.system(size: 12, weight: .regular))
+                .frame(width: 16, height: 15)
+        }
+    }
+
+    private func paragraphOption(_ item: Item, selected: Bool) -> some View {
+        BusinessMenuOption(item.title, selected: selected, symbol: item.symbol) { perform(.paragraph(item.id)) }
+            .workflowActionAnchor("editor.format.option." + item.id)
+    }
+
+    private func button(_ id: String, _ title: String, _ symbol: String, symbolSize: CGFloat = 13.5,
+                        enabled: Bool, active: Bool = false, action: TipTapFormattingAction) -> some View {
+        Button { perform(action) } label: {
+            Image(systemName: symbol).font(.system(size: symbolSize, weight: .regular))
+                .frame(width: 26, height: 26)
+                .modifier(TipTapToolbarControl(active: active))
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(active ? .isSelected : [])
+        .hoverTip(tooltip(title, for: id))
+        .workflowActionAnchor("editor.format." + id)
+    }
+
+    private func colorButton(_ axis: TipTapFormattingColorAxis, panel colorPanel: Panel) -> some View {
+        let selected = state.color(for: axis)
+        let visible = binding(colorPanel)
+        let preview = selected ?? recents.colors(for: axis).first
+        let color = preview.flatMap { TipTapFormattingPaletteCard.color(for: $0, axis: axis, palette: formatting.palette) }
+        return Button { visible.wrappedValue.toggle() } label: {
+            VStack(spacing: 1) {
+                if axis == .ink {
+                    Text("A")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .frame(height: 14)
+                } else {
+                    Image(systemName: "highlighter")
+                        .font(.system(size: 12.5, weight: .regular))
+                        .frame(height: 14)
+                }
+                Capsule()
+                    .fill(color ?? (axis == .ink ? WFColors.secondaryText.opacity(0.6)
+                                    : Color(nsColor: NSColor(documentHex: DocumentColorPalette.defaultHighlight) ?? .yellow)))
+                    .frame(width: 13, height: 2.5)
+            }
+            .frame(width: 26, height: 26)
+            .modifier(TipTapToolbarControl(active: selected != nil || panel == colorPanel))
+        }
+        .buttonStyle(.plain)
+        .firstMouseAction { visible.wrappedValue.toggle() }
+        .disabled(!state.inlineEditable)
+        .accessibilityLabel(axis.title)
+        .accessibilityAddTraits(selected != nil ? .isSelected : [])
+        .hoverTip(tooltip(axis.title, for: axis.rawValue))
+        .workflowActionAnchor("editor.format." + axis.rawValue)
+        .background(AnchoredPropertyPanel(isPresented: visible, width: PopupMetrics.editorFormattingColorWidth,
+                                          placement: .dropdown, title: axis.title) {
+            TipTapFormattingPaletteCard(axis: axis, selected: selected, palette: formatting.palette) { choice in
+                visible.wrappedValue = false
+                perform(.color(axis, choice))
+            }
+        })
+    }
+
+    private func menuOption(_ item: Item, selected: Bool = false, action: TipTapFormattingAction) -> some View {
+        BusinessMenuOption(item.title, selected: selected, symbol: item.symbol) { perform(action) }
+            .workflowActionAnchor("editor.format.option." + item.id)
+    }
+
+    private func menuIcon(_ symbol: String, active: Bool) -> some View {
+        HStack(spacing: 2) {
+            Image(systemName: symbol).font(.system(size: 13.5, weight: .regular))
+            chevron
+        }
+        .frame(width: 30, height: 26)
+        .modifier(TipTapToolbarControl(active: active))
+    }
+
+    private var chevron: some View {
+        Image(systemName: "chevron.down").font(.system(size: 7.5, weight: .semibold))
+    }
+
+    private func binding(_ target: Panel) -> Binding<Bool> {
+        Binding(get: { panel == target }, set: { open in
+            if open {
+                panel = target
+            } else if panel == target {
+                panel = nil
+            }
+        })
+    }
+
+    private var overflowFade: some View {
+        HStack(spacing: 0) {
+            if overflow.left {
+                LinearGradient(colors: [WFColors.content, .clear], startPoint: .leading, endPoint: .trailing)
+                    .frame(width: 16)
+            }
+            Spacer(minLength: 0)
+            if overflow.right {
+                LinearGradient(colors: [.clear, WFColors.content], startPoint: .leading, endPoint: .trailing)
+                    .frame(width: 16)
+            }
+        }
+    }
+
+    private func tooltip(_ title: String, for id: String) -> String {
+        guard let shortcut = Self.shortcuts[id] else { return title }
+        return "\(title)（\(shortcut)）"
+    }
+
+    private static func paragraphTitle(for id: String) -> String {
+        if let match = (primaryParagraphStyles + deepHeadingStyles).first(where: { $0.id == id }) {
+            return match.title
+        }
+        return "正文"
+    }
+
+    private static let shortcuts = [
+        "undo": "⌘Z", "redo": "⇧⌘Z", "bold": "⌘B", "italic": "⌘I", "underline": "⌘U",
+        "strike": "⇧⌘X", "code": "⌘E", "highlight": "⌥⌘H", "link": "⌥⌘K",
+        "bulletList": "⇧⌘8", "orderedList": "⇧⌘7", "taskList": "⇧⌘9",
+    ]
+
+    private struct Item: Identifiable {
+        let id: String
+        let title: String
+        let symbol: String
+        init(_ id: String, _ title: String, _ symbol: String) {
+            self.id = id
+            self.title = title
+            self.symbol = symbol
+        }
+    }
+
+    private static let primaryParagraphStyles = [
+        Item("paragraph", "正文", "text.alignleft"),
+        Item("h1", "标题 1", "textformat.size.larger"),
+        Item("h2", "标题 2", "textformat.size"),
+        Item("h3", "标题 3", "textformat.size.smaller"),
+    ]
+    private static let deepHeadingStyles = [
+        Item("h4", "标题 4", "textformat.size.smaller"),
+        Item("h5", "标题 5", "textformat.size.smaller"),
+        Item("h6", "标题 6", "textformat.size.smaller"),
+    ]
+    private static let alignments = [
+        Item("left", "左对齐", "text.alignleft"),
+        Item("center", "居中对齐", "text.aligncenter"),
+        Item("right", "右对齐", "text.alignright"),
+    ]
+    private static let taskInserts = [
+        Item("task.child", "子任务", "list.bullet.indent"),
+        Item("task.tags", "标签", "tag"),
+        Item("task.relation", "关联任务/笔记", "link"),
+        Item("task.diagram", "流程图", "point.3.connected.trianglepath.dotted"),
+    ]
+    private static let extendedInserts = [
+        Item("codeBlock", "代码块", "curlybraces"),
+        Item("horizontalRule", "分割线", "minus"),
+        Item("callout", "提示卡片", "info.circle"),
+        Item("mathBlock", "公式", "x.squareroot"),
+        Item("fileCard", "附件", "paperclip"),
+    ]
+    private static let noteOnlyInserts = [
+        Item("toggle", "折叠块", "chevron.right"),
+        Item("dateChip", "日期", "calendar"),
+        Item("mermaid", "Mermaid 图表", "point.3.connected.trianglepath.dotted"),
+        Item("carousel", "轮播", "rectangle.stack"),
+        Item("twoColumns", "两栏布局", "rectangle.split.2x1"),
+        Item("threeColumns", "三栏布局", "rectangle.split.3x1"),
+    ]
+}
+
+private struct TipTapToolbarOverflow: PreferenceKey {
+    struct Edges: Equatable {
+        var left = false
+        var right = false
+    }
+    static let defaultValue = Edges()
+    static func reduce(value: inout Edges, nextValue: () -> Edges) { value = nextValue() }
+}
+
+private struct TipTapToolbarControl: ViewModifier {
+    let active: Bool
+    @Environment(\.isEnabled) private var enabled
+    @State private var hovered = false
+
+    func body(content: Content) -> some View {
+        content
+            .foregroundStyle(active ? WFColors.accent : hovered ? WFColors.text : WFColors.secondaryText)
+            .background(active ? WFColors.selection : hovered && enabled ? WFColors.hover : .clear,
+                        in: RoundedRectangle(cornerRadius: 6))
+            .opacity(enabled ? 1 : 0.34)
+            .contentShape(Rectangle())
+            .onHover { hovered = $0 }
+    }
+}

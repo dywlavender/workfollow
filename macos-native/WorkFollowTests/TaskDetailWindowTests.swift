@@ -40,7 +40,7 @@ final class TaskDetailWindowTests: XCTestCase {
         let first = try XCTUnwrap(TaskDetailWindowController.shared.window)
         XCTAssertEqual(first.title, "任务浮窗")
         let panel = try XCTUnwrap(first as? FloatingEditorPanel)
-        _ = try MilkdownTestSupport.editor(in: try XCTUnwrap(panel.contentView), id: id)
+        _ = try TipTapTaskTestSupport.editor(in: try XCTUnwrap(panel.contentView), id: id)
         XCTAssertEqual(panel.editorHandle.webView?.documentIdentity, id)
 
         TaskDetailWindowController.shared.show(workspace: workspace, environment: environment)

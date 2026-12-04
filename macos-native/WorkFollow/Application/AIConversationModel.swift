@@ -157,11 +157,17 @@ final class AIConversationModel: ObservableObject, AIConversationComposing {
         submit(message: message, files: attachments.take(), source: source ?? (scene == .chat ? nil : submittedSource), using: generate)
     }
 
-    func ask(_ preset: AIConversationPreset, source: AIConversationSource, using generate: @escaping Generate) {
-        guard !isRunning, !attachments.isImporting else { return }
-        let extra = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        input = ""
-        submit(message: preset.question + (extra.isEmpty ? "" : "\n" + extra), files: attachments.take(), preset: preset, source: source, using: generate)
+    func ask(_ preset: AIConversationPreset, source: AIConversationSource, includeDraft: Bool = true,
+             using generate: @escaping Generate) {
+        guard !isRunning, !includeDraft || !attachments.isImporting else { return }
+        if includeDraft {
+            let extra = input.trimmingCharacters(in: .whitespacesAndNewlines)
+            input = ""
+            submit(message: preset.question + (extra.isEmpty ? "" : "\n" + extra), files: attachments.take(),
+                   preset: preset, source: source, using: generate)
+        } else {
+            submit(message: preset.question, files: [], preset: preset, source: source, using: generate)
+        }
     }
 
     private func submit(message: String, files: [AIConversationAttachment], preset: AIConversationPreset? = nil,

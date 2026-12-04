@@ -10,14 +10,19 @@ struct NativeAttachment: Identifiable, Equatable, Codable {
     /// 旧快照与旧 Quill 文档（没有这两个键）仍能解码，升级不需要迁移。
     var displayWidth: Double? = nil
     var displayHeight: Double? = nil
+    var imageCaption: String? = nil
+    var imageRatio: Double? = nil
 
     init(id: UUID, name: String, storedName: String,
-         displayWidth: Double? = nil, displayHeight: Double? = nil) {
+         displayWidth: Double? = nil, displayHeight: Double? = nil,
+         imageCaption: String? = nil, imageRatio: Double? = nil) {
         self.id = id
         self.name = name
         self.storedName = storedName
         self.displayWidth = displayWidth
         self.displayHeight = displayHeight
+        self.imageCaption = imageCaption
+        self.imageRatio = imageRatio
     }
 
     /// 拖动后写入的新尺寸；两者必须同时有效且为正，否则视为未设置。

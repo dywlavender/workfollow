@@ -54,6 +54,10 @@ enum QuillDeltaCodec {
         if let align = block.align, align != .left { attributes["align"] = .string(align.rawValue) }
         if let bodySize = block.bodySize { attributes["wf-size"] = .string(bodySize.rawValue) }
         if let start = block.listStart { attributes["wf-list-start"] = .number(Double(start)) }
+        if let code = block.code {
+            attributes["wf-code-group-id"] = .string(code.groupID.uuidString)
+            if let language = code.language { attributes["wf-code-language"] = .string(language) }
+        }
         if let checklist = block.checklist {
             if let completedAt = checklist.completedAt {
                 attributes["wf-checklist-completed-at"] = .number(Self.milliseconds(completedAt))
@@ -91,6 +95,8 @@ enum QuillDeltaCodec {
                 embed["displayWidth"] = .number(size.width)
                 embed["displayHeight"] = .number(size.height)
             }
+            if let caption = attachment.imageCaption { embed["imageCaption"] = .string(caption) }
+            if let ratio = attachment.imageRatio { embed["imageRatio"] = .number(ratio) }
             ops.append(QuillDeltaOp(insert: .object([embedKey: .object(embed)])))
         }
         if let diagram = run.diagram {
@@ -105,11 +111,16 @@ enum QuillDeltaCodec {
         if let table = run.table {
             let rows = (try? JSONEncoder().encode(table.rows))
                 .flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
-            ops.append(QuillDeltaOp(insert: .object([embedKey: .object([
+            var embed: [String: JSONValue] = [
                 "type": .string("table"),
                 "id": .string(table.id.uuidString),
                 "rows": .string(rows)
-            ])])))
+            ]
+            if let alignments = table.alignments { embed["alignments"] = .array(alignments.map(JSONValue.string)) }
+            if let formattedRows = table.formattedRows,
+               let encoded = try? JSONEncoder().encode(formattedRows),
+               let json = String(data: encoded, encoding: .utf8) { embed["formattedRows"] = .string(json) }
+            ops.append(QuillDeltaOp(insert: .object([embedKey: .object(embed)])))
         }
         if let formula = run.formula {
             ops.append(QuillDeltaOp(insert: .object([embedKey: .object([
@@ -175,7 +186,10 @@ enum QuillDeltaCodec {
                                         listStart: attributes["wf-list-start"]?.intValue,
                                         align: alignment(from: attributes),
                                         bodySize: bodySize(from: attributes),
-                                        checklist: checklistMeta(from: attributes)))
+                                        checklist: checklistMeta(from: attributes),
+                                        code: attributes["wf-code-group-id"]?.stringValue.flatMap(UUID.init(uuidString:)).map {
+                                            DocumentCodeMetadata(groupID: $0, language: attributes["wf-code-language"]?.stringValue)
+                                        }))
             currentRuns = []
         }
 
@@ -274,7 +288,9 @@ enum QuillDeltaCodec {
             name: embed["name"]?.stringValue ?? "附件",
             storedName: embed["storedName"]?.stringValue ?? "",
             displayWidth: embed["displayWidth"]?.doubleValue,
-            displayHeight: embed["displayHeight"]?.doubleValue)
+            displayHeight: embed["displayHeight"]?.doubleValue,
+            imageCaption: embed["imageCaption"]?.stringValue,
+            imageRatio: embed["imageRatio"]?.doubleValue)
         if attachment.displaySize == nil {
             attachment.displayWidth = nil
             attachment.displayHeight = nil
@@ -297,7 +313,12 @@ enum QuillDeltaCodec {
         let rows = embed["rows"]?.stringValue
             .flatMap { $0.data(using: .utf8) }
             .flatMap { try? JSONDecoder().decode([[String]].self, from: $0) } ?? []
-        return DocumentRun(text: "\u{FFFC}", table: NativeTable(id: id, rows: rows))
+        let alignments = embed["alignments"]?.arrayValue?.compactMap(\.stringValue)
+        let formattedRows = embed["formattedRows"]?.stringValue
+            .flatMap { $0.data(using: .utf8) }
+            .flatMap { try? JSONDecoder().decode([[[DocumentRun]]].self, from: $0) }
+        return DocumentRun(text: "\u{FFFC}", table: NativeTable(id: id, rows: rows,
+            alignments: alignments, formattedRows: formattedRows))
     }
 
     private static func formulaRun(from embed: [String: JSONValue]) -> DocumentRun {

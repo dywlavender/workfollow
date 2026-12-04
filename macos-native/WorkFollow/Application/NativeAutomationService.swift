@@ -261,8 +261,8 @@ final class NativeAutomationService {
         return .object(value)
     }
     private func noteDocument(_ content: String, format: String?) -> NativeDocument {
-        if format == "markdown", let fragment = DocumentExternalClipboardCodec.fragment(fromMarkdown: content) {
-            return fragment.document
+        if format == "markdown", let document = DocumentMarkdownImporter.document(from: content) {
+            return document
         }
         return NativeDocument(plainText: content)
     }

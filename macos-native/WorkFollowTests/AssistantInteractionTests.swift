@@ -153,7 +153,11 @@ final class AssistantInteractionTests: XCTestCase {
         func click(_ id: String) async throws {
             try await wait("Missing visible action \(id)") {
                 guard let anchor = anchors[id], let owner = anchor.window else { return false }
-                return owner.isVisible && owner.alphaValue >= 0.99 && !anchor.bounds.isEmpty
+                return owner.isVisible && !owner.ignoresMouseEvents && owner.alphaValue >= 0.99
+                    && !anchor.isHiddenOrHasHiddenAncestor && !anchor.visibleRect.isEmpty
+            }
+            if let owner = anchors[id]?.window, owner !== window {
+                InspectorPanelTestSupport.settle(owner, duration: 0.20)
             }
             let anchor = try XCTUnwrap(anchors[id])
             try InspectorPanelTestSupport.click(anchor.bounds, in: anchor, window: try XCTUnwrap(anchor.window))

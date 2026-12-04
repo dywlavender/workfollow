@@ -524,7 +524,8 @@ def test_delete_running_session_leaves_other_pi_child_running(tmp_path, monkeypa
     asyncio.run(run())
 
 
-def test_translate_preset_is_accepted_and_appends_instruction(tmp_path, monkeypatch):
+@pytest.mark.parametrize("preset", ["translate", "shorten", "expand", "checklist"])
+def test_selection_presets_use_selected_text_and_context(tmp_path, monkeypatch, preset):
     async def run():
         runtime = Runtime(tmp_path, lambda _: None)
         calls = []
@@ -537,10 +538,12 @@ def test_translate_preset_is_accepted_and_appends_instruction(tmp_path, monkeypa
             return Session()
         monkeypatch.setattr(runtime.pi, "session", session)
         options = {"conversationID": str(uuid4()), "sessionDirectory": str(tmp_path / "sessions"),
-                   "scene": "selection", "source": {"kind": "selection", "title": "选中文字", "content": "核对成本"}}
-        await runtime.dispatch("conversation.send", {**options, "preset": "translate", "message": "请翻译选中内容"})
+                   "scene": "selection", "source": {"kind": "selection", "title": "选中文字",
+                   "content": "核对成本", "context": "预算评审会"}}
+        await runtime.dispatch("conversation.send", {**options, "preset": preset, "message": "请改写选中内容"})
         from app.ai_runtime.conversation import PRESETS as _PRESETS
-        assert _PRESETS["translate"] in calls[0]["message"]
-        assert "本轮快捷提问" in calls[0]["message"]
+        assert _PRESETS[preset] in calls[0]["message"]
+        assert "预算评审会" in calls[0]["message"]
+        assert "仅改写资料的 content（选中文字）" in calls[0]["message"]
         await runtime.close()
     asyncio.run(run())

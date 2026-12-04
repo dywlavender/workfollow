@@ -18,7 +18,7 @@ struct SettingsShortcutsView: View {
                 Text(error).font(WFType.supporting).foregroundStyle(WFColors.danger)
             }
             ForEach(AppShortcutAction.Group.allCases, id: \.self) { group in
-                let actions = AppShortcutAction.allCases.filter { $0.definition.group == group }
+                let actions = AppShortcutAction.allCases.filter { $0.definition.group == group && $0 != .newFloatingNote }
                 SettingsGroup(group.rawValue) {
                     ForEach(actions) { action in
                         WFFormRow(action.title, showsDivider: action != actions.last) {
@@ -39,6 +39,15 @@ struct SettingsShortcutsView: View {
                             .accessibilityIdentifier("shortcut.\(action.rawValue)")
                             .help(recording == action ? "按 Esc 取消" : "点击后按下新的快捷键")
                         }
+                    }
+                }
+            }
+            SettingsGroup("笔记正文") {
+                ForEach(NoteFormattingShortcut.allCases) { shortcut in
+                    WFFormRow(shortcut.title, showsDivider: shortcut != NoteFormattingShortcut.allCases.last) {
+                        Text(shortcut.chords.map(\.label).joined(separator: " / "))
+                            .font(WFType.supporting.monospaced())
+                            .foregroundStyle(WFColors.secondaryText)
                     }
                 }
             }

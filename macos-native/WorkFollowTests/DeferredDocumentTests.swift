@@ -40,7 +40,7 @@ final class DeferredDocumentTests: XCTestCase {
         let matches = snapshot.tasks.filter { TaskListQuery(search: "hiddenneedle").matches($0) }
         XCTAssertEqual(matches.map(\.id), [originals[999].id])
         let notes = NotesWorkspaceModel(initialNotes: snapshot.notes)
-        XCTAssertEqual(notes.rows(trash: false, query: "hiddenneedle", folder: nil, favorites: false).map(\.id), [note.id])
+        XCTAssertEqual(notes.rows(trash: false, query: "hiddenneedle", folder: nil).map(\.id), [note.id])
         let entries = CommandPaletteProjection.entries(query: "hiddenneedle", tasks: snapshot.tasks, notes: snapshot.notes,
                                                        creationList: "收集箱", schedulesForToday: false, now: now)
         XCTAssertTrue(entries.contains { $0.action == .openTask(originals[999].id) })
@@ -58,16 +58,17 @@ final class DeferredDocumentTests: XCTestCase {
         let environment = AppEnvironment(clock: { self.now }, directory: directory)
         XCTAssertEqual(environment.documentReadCount, 0)
         _ = environment.taskWorkspace.setTitle(original.id, "新标题")
-        environment.notesWorkspace.edit(note.id) { $0.title = "新笔记标题" }
+        environment.notesWorkspace.edit(note.id) { $0.icon = "📌" }
         environment.notesWorkspace.moveNoteToFolder(note.id, named: "另一文件夹")
         flush(environment)
         XCTAssertEqual(environment.documentReadCount, 0)
         XCTAssertEqual(environment.originalContentReadCount, 0)
         let restored = try XCTUnwrap(repository.load())
-        XCTAssertEqual(restored.tasks.first { !$0.isNoteTask }?.document, original.document)
+        XCTAssertEqual(restored.tasks.first { !$0.isNoteTask }?.document, try TipTapTaskTestSupport.compactBody(original.document))
         let restoredNote = try XCTUnwrap(restored.tasks.first { $0.isNoteTask && $0.id == note.id })
         XCTAssertEqual(restoredNote.document, note.document)
         XCTAssertEqual(restoredNote.note?.originalContentJson, note.originalContentJson)
+        XCTAssertEqual(restoredNote.note?.icon, "📌")
         XCTAssertEqual(restoredNote.note?.folder, "另一文件夹")
     }
 
@@ -87,7 +88,7 @@ final class DeferredDocumentTests: XCTestCase {
         var batch = SQLiteWorkspaceRepository.Batch()
         batch.tasks[lazy.id] = TaskChangeSet(updatedFrom: lazy, to: edited).entries.first!
         try repository.apply(batch)
-        XCTAssertEqual(try repository.load()?.tasks.first?.document, edited.document)
+        XCTAssertEqual(try repository.load()?.tasks.first?.document, try TipTapTaskTestSupport.compactBody(edited.document))
         XCTAssertEqual(lazy.document.blocks, original.document.blocks)
         XCTAssertEqual(repository.documentReadCount, 1)
     }
@@ -106,10 +107,10 @@ final class DeferredDocumentTests: XCTestCase {
         try repository.apply(batch)
         XCTAssertEqual(try repository.load()?.tasks.count, 0)
         store.undo()
-        XCTAssertEqual(store.tasks.first?.document, original.document)
+        XCTAssertEqual(store.tasks.first?.document, try TipTapTaskTestSupport.compactBody(original.document))
         batch.tasks[original.id] = TaskChangeSet(before: [], after: store.tasks).entries.first!
         try repository.apply(batch)
-        XCTAssertEqual(try repository.load()?.tasks.first?.document, original.document)
+        XCTAssertEqual(try repository.load()?.tasks.first?.document, try TipTapTaskTestSupport.compactBody(original.document))
     }
 
     func testConversionAndRichNoteCopyReadCompleteBodiesAndPreserveOriginalSource() throws {
@@ -137,7 +138,7 @@ final class DeferredDocumentTests: XCTestCase {
         environment.taskWorkspace.undo()
         flush(environment)
         XCTAssertFalse(environment.notesWorkspace.notes.contains { $0.id == convertedID })
-        XCTAssertEqual(try repository.load()?.tasks.first { !$0.isNoteTask }?.document, original.document)
+        XCTAssertEqual(try repository.load()?.tasks.first { !$0.isNoteTask }?.document, try TipTapTaskTestSupport.compactBody(original.document))
     }
 
     func testBodySearchCacheRefreshesAfterDocumentChange() throws {
@@ -166,6 +167,8 @@ final class DeferredDocumentTests: XCTestCase {
         let repository = NativePreviewRepository(directory: directory)
         try repository.save(NativeWorkspaceSnapshot(tasks: [original], notes: [note]))
         let db = try SQLiteDatabase(url: directory.appendingPathComponent("workspace.sqlite"))
+        try db.execute("UPDATE task_documents SET document=?, block_doc=NULL, block_projection=NULL",
+                       [.blob(try JSONEncoder().encode(original.document))])
         let payload = try db.rows("SELECT document FROM task_documents").first?[0]
         for (table, column) in [("tasks", "document_summary"), ("notes", "document_summary"),
                                 ("task_documents", "plain_text"), ("note_documents", "plain_text")] {
@@ -189,7 +192,8 @@ final class DeferredDocumentTests: XCTestCase {
         try repository.save(NativeWorkspaceSnapshot(tasks: [original], notes: []))
         let lazy = try XCTUnwrap(repository.loadDeferred()?.tasks.first)
         let db = try SQLiteDatabase(url: directory.appendingPathComponent("workspace.sqlite"))
-        try db.execute("UPDATE task_documents SET document=? WHERE id=?", [.blob(Data("invalid document".utf8)), .text(original.id.uuidString)])
+        try db.execute("UPDATE task_documents SET block_projection=? WHERE id=?",
+                       [.blob(Data("invalid document".utf8)), .text(original.id.uuidString)])
         XCTAssertThrowsError(try lazy.document.materialized())
         XCTAssertNotNil(lazy.document.loadError)
         XCTAssertThrowsError(try JSONEncoder().encode(lazy.document))

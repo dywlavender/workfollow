@@ -209,7 +209,7 @@ enum CommandPaletteProjection {
     static func openNote(_ id: UUID, workspace: NotesWorkspaceModel,
                          taskWorkspace: TaskWorkspaceModel,
                          navigation: AppNavigation, query: String = "", blockID: UUID? = nil) -> Bool {
-        guard workspace.notes.contains(where: { $0.id == id && $0.deletedAt == nil }) else { return false }
+        guard let note = workspace.note(id), note.deletedAt == nil else { return false }
         taskWorkspace.clearBulkSelection()
         navigation.destination = .notes
         taskWorkspace.activeList = nil

@@ -1,37 +1,42 @@
 import AppKit
 import SwiftUI
 
-/// 笔记页左栏：文件夹与笔记共用一棵树。
-///
-/// 设计约束（方案 C）：
-/// - 单击文件夹**只展开/折叠**，不改 `selectedID`、不切 destination、不写 `folderFilter`；
-///   正文始终由 `selectedID` 决定，与折叠状态无关。
-/// - 节点只显示标题，不抽取 `document.previewText`，正文只在编辑栏出现一处。
-/// - 「未归档」是固定的根级伪节点，「收藏」是顶部作用域切换，「垃圾桶」是底部入口。
-/// - 展开态存在 `NotesWorkspaceModel.expandedFolderIDs`，不复用 `revision` 以免折叠触发写盘。
-/// - 所有输入/确认框走 SwiftUI 非阻塞 `.workfollowAlert`。`TaskNamePrompt` 内部是
-///   `NSApp.runModal`，在 SwiftUI 手势回调里启动会嵌套事件跟踪，弹窗按钮收不到点击。
+/// 笔记目录的搜索、垃圾桶、右键菜单和文件夹对话框。
 struct NotesFolderTreeListView: View {
     @ObservedObject var notes: NotesWorkspaceModel
-    @ObservedObject var navigation: AppNavigation
     @Binding var query: String
     @Binding var detailOnly: Bool
     var trash: Bool
     var selectedNoteID: UUID?
+    var selectedNoteFolder: String?
+    var floatingNoteIDs: Set<UUID> = []
     @EnvironmentObject private var environment: AppEnvironment
     @Environment(\.workfollowBackgroundTheme) private var backgroundTheme
     @Environment(\.workfollowMaterial) private var material
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
-    @State private var dropTarget: NoteFolderPlacement?
-    /// 鼠标悬停的文件夹行：悬停时计数换成「新建子文件夹」小方钮。
-    @State private var hoveredFolderID: String?
+    private struct DirectoryContext {
+        let target: NativeNotesOutline.ItemID
+        let point: CGPoint
+    }
+    @State private var directoryContext: DirectoryContext?
+    @StateObject private var menuController = BusinessMenuController()
+    @State private var creationFolderID: String?
+    @AppStorage("notes.directory.order") private var directoryOrder = NoteDirectoryOrder.recentlyEdited
+    @AppStorage("notes.directory.starsFirst") private var starsFirst = true
+    @AppStorage("notes.directory.density") private var directoryDensity = NoteDirectoryDensity.tree
+    private struct SearchRequest: Equatable {
+        let query: String
+        let revision: Int
+        let options: NoteDirectoryOptions
+    }
+    @State private var searchResults: (query: String, entries: [CommandPaletteEntry])?
+    @State private var searchSelection = 0
+    @State private var submittedQuery: String?
     @State private var showNoteTemplatePicker = false
-    /// 「从模板新建」的目标文件夹：nil = 头部入口（落在当前选中文件夹）。
     @State private var templateTargetFolder: String?
     /// 右键「编辑文件夹」的目标节点：非 nil 时弹出图标 + 名称颜色编辑弹窗。
     @State private var editingFolder: NoteFolderNode?
-    @ObservedObject private var floatingNotes = FloatingNoteWindowController.shared
 
     // MARK: - 统一的非阻塞弹窗
 
@@ -80,53 +85,55 @@ struct NotesFolderTreeListView: View {
         }
     }
 
-    private var favorites: Bool { notes.favoritesOnly }
     private var glassActive: Bool {
         WFGlassSupport.isActive(material,
                                 reduceTransparency: reduceTransparency || WFGlassSupport.systemReduceTransparency)
     }
-    private var rows: [Note] {
-        notes.rows(trash: trash, query: query, folder: nil, favorites: favorites)
+    private var searchQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var searching: Bool { !trash && !searchQuery.isEmpty }
+    private var directoryOptions: NoteDirectoryOptions {
+        NoteDirectoryOptions(filter: notes.directoryFilter, tag: notes.directoryTag,
+                             order: directoryOrder, starsFirst: starsFirst, density: directoryDensity)
     }
-
-    /// DFS 序列里，祖先折叠的节点整棵隐藏。
-    private var visibleFolderNodes: [NoteFolderNode] {
-        var hidden = Set<String>()
-        var result: [NoteFolderNode] = []
-        for node in notes.folderNodes {
-            if let parent = node.parentID, hidden.contains(parent) {
-                hidden.insert(node.id)
-                continue
-            }
-            result.append(node)
-            if !notes.isFolderExpanded(node.id) { hidden.insert(node.id) }
-        }
-        return result
+    private var searchEntries: [CommandPaletteEntry] {
+        searchResults?.query == searchQuery ? searchResults?.entries ?? [] : []
+    }
+    private var creationFolder: String {
+        if creationFolderID == NoteFolderTree.unfiledNodeID { return NoteFolderTree.unfiledName }
+        return creationFolderID.flatMap(notes.folderName(forNodeID:))
+            ?? selectedNoteFolder ?? NoteFolderTree.unfiledName
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             header
-            if !trash { searchBar }
-            if !trash { scopePicker }
-            GeometryReader { viewport in
+            if trash {
                 ScrollView {
-                    VStack(spacing: 0) {
-                        LazyVStack(spacing: 0) {
-                            if trash { trashRows } else { treeRows }
-                        }
-                        if !trash { rootDropArea }
-                    }
-                    .frame(maxWidth: .infinity, minHeight: viewport.size.height, alignment: .topLeading)
+                    LazyVStack(spacing: 0) { trashRows }
+                        .frame(maxWidth: .infinity)
                 }
                 .compactScrollbars()
+            } else {
+                searchBar
+                directoryFilters
+                ZStack {
+                    directory
+                    if searching { searchResultList }
+                }
+                trashEntry
             }
-            // 垃圾桶固定在侧栏底部：不随树滚动，常驻可达（此前挂在树尾，
-            // 列表一长就够不着）；树尾那段已并入这里。
-            if !trash { trashEntry }
         }
         .padding(.horizontal, 10).padding(.bottom, 16)
         .accessibilityIdentifier("note.folderTree")
+        .task(id: SearchRequest(query: searching ? searchQuery : "", revision: searching ? notes.revision : 0,
+                                options: directoryOptions)) {
+            await updateSearchResults(for: searching ? searchQuery : "")
+        }
+        .onChange(of: searchQuery) { _, newQuery in
+            searchSelection = 0
+            if submittedQuery != newQuery { submittedQuery = nil }
+        }
+        .onChange(of: selectedNoteID) { _, _ in creationFolderID = nil }
         .workfollowAlert(
             dialog?.title ?? "",
             message: dialog?.message,
@@ -159,7 +166,7 @@ struct NotesFolderTreeListView: View {
         }
     }
 
-    // MARK: - 头部 / 搜索 / 作用域
+    // MARK: - 头部 / 搜索
 
     private var header: some View {
         HStack(spacing: 8) {
@@ -171,8 +178,8 @@ struct NotesFolderTreeListView: View {
                 }
                 .buttonStyle(.plain).hoverTip("返回笔记")
             }
-            Text(trash ? "垃圾桶" : "笔记").font(WFType.pageTitle)
-            Spacer()
+            Text(trash ? "垃圾桶" : "笔记").font(WFType.pageTitle).fixedSize()
+            Spacer(minLength: 0)
             if trash {
                 Button("全部删除") {
                     present(DialogRequest(
@@ -180,8 +187,10 @@ struct NotesFolderTreeListView: View {
                         message: "垃圾桶中的笔记将被永久删除，无法恢复。任务不受影响。",
                         confirm: "全部删除", destructive: true) { _ in notes.emptyTrash() })
                 }
-                .disabled(!notes.notes.contains { $0.deletedAt != nil })
+                .disabled(notes.trashCount == 0)
             } else {
+                let target = creationFolder
+                let path = notes.folderPath(named: target).joined(separator: " › ")
                 Button {
                     presentNewSubfolder(under: nil, name: "")
                 } label: {
@@ -191,19 +200,30 @@ struct NotesFolderTreeListView: View {
                 .hoverTip("新建文件夹")
                 .accessibilityLabel("新建文件夹")
                 Button {
+                    templateTargetFolder = target
                     showNoteTemplatePicker = true
                 } label: {
                     Image(systemName: "doc.badge.plus").frame(width: 28, height: 28)
                 }
                 .buttonStyle(.plain).foregroundStyle(WFColors.accent)
-                .hoverTip("从模板新建")
+                .hoverTip("在「\(path)」中从模板新建")
                 .accessibilityLabel("从模板新建")
-                Button(action: createNote) {
-                    Image(systemName: "plus").frame(width: 28, height: 28)
+                Button {
+                    createNote(in: target)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "plus").font(.system(size: 12, weight: .semibold))
+                        Text(target).font(WFType.caption).lineLimit(1)
+                    }
+                    .padding(.horizontal, 7)
+                    .frame(minWidth: 28, minHeight: 28)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain).foregroundStyle(WFColors.onAccent)
                 .background(WFColors.accent, in: RoundedRectangle(cornerRadius: 6))
-                .hoverTip("新建笔记")
+                .hoverTip("在「\(path)」中新建笔记")
+                .accessibilityLabel("新建笔记")
+                .accessibilityValue(path)
             }
         }
         .frame(height: 44)
@@ -220,6 +240,20 @@ struct NotesFolderTreeListView: View {
                     .font(WFType.body)
                     .padding(.leading, -1)
                     .frame(height: 28)
+                    .onSubmit(submitSearch)
+                    .onKeyPress(.upArrow) { moveSearchSelection(-1) }
+                    .onKeyPress(.downArrow) { moveSearchSelection(1) }
+                    .onKeyPress(.escape) {
+                        guard !query.isEmpty else { return .ignored }
+                        query = ""
+                        return .handled
+                    }
+                if !query.isEmpty {
+                    Button { query = "" } label: { Image(systemName: "xmark.circle.fill").font(WFType.caption) }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(WFColors.tertiaryText)
+                        .accessibilityLabel("清除搜索")
+                }
             }
             .padding(.horizontal, 8)
             .frame(height: 28)
@@ -236,91 +270,216 @@ struct NotesFolderTreeListView: View {
             }
             WFGlassControlGroup(spacing: 0) {
                 BusinessMenu {
-                    Button("按标题排序") { notes.sort(.title) }
-                    Button("按最近编辑排序") { notes.sort(.recentlyEdited) }
+                    BusinessMenuOption("按最近更新排序", selected: directoryOrder == .recentlyEdited) {
+                        directoryOrder = .recentlyEdited
+                    }
+                    BusinessMenuOption("按标题排序", selected: directoryOrder == .title) { directoryOrder = .title }
+                    Divider()
+                    BusinessMenuOption("星标置顶", selected: starsFirst) { starsFirst.toggle() }
+                    Divider()
+                    BusinessMenuOption("紧凑树", selected: directoryDensity == .tree) { directoryDensity = .tree }
+                    BusinessMenuOption("摘要卡片", selected: directoryDensity == .cards) { directoryDensity = .cards }
                 } label: { Image(systemName: "arrow.up.arrow.down") }
-                    .fixedSize().hoverTip("笔记排序")
+                    .fixedSize().hoverTip("笔记排序与视图")
             }
         }
         .frame(height: 34)
     }
 
-    private var scopePicker: some View {
-        HStack(spacing: 3) {
-            scopeButton("全部", selected: !favorites) { notes.favoritesOnly = false }
-            scopeButton("收藏", selected: favorites) { notes.favoritesOnly = true }
+    private var directoryFilters: some View {
+        HStack(spacing: 8) {
+            Picker("笔记筛选", selection: $notes.directoryFilter) {
+                ForEach(NoteDirectoryFilter.allCases, id: \.self) { filter in
+                    Text(filter.rawValue).tag(filter)
+                }
+            }
+            .pickerStyle(.segmented).labelsHidden().controlSize(.small)
+            Spacer(minLength: 4)
+            BusinessMenu {
+                BusinessMenuOption("全部标签", selected: notes.directoryTag == nil) { notes.directoryTag = nil }
+                ForEach(notes.noteTagCounts.keys.sorted { $0.localizedStandardCompare($1) == .orderedAscending }, id: \.self) { tag in
+                    BusinessMenuOption("\(tag)（\(notes.noteTagCounts[tag, default: 0])）",
+                                       selected: notes.directoryTag == tag) { notes.directoryTag = tag }
+                }
+            } label: {
+                Image(systemName: notes.directoryTag == nil ? "tag" : "tag.fill")
+                    .foregroundStyle(notes.directoryTag == nil ? WFColors.secondaryText : WFColors.accent)
+                    .frame(width: 24, height: 24)
+            }
+            .fixedSize()
+            .hoverTip(notes.directoryTag ?? "按标签筛选")
+            .accessibilityLabel("按标签筛选")
         }
-        .frame(maxWidth: .infinity)
-        .padding(2)
-        .background(WFColors.quickAddIdleFill, in: RoundedRectangle(cornerRadius: 7))
     }
 
-    private func scopeButton(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title).font(.system(size: 11.5))
-                .frame(maxWidth: .infinity, minHeight: 24)
-                .contentShape(Rectangle())
-                // 背景始终存在（未选中时用透明），否则 .plain 按钮的命中区域
-                // 只剩文字字形，点空白处没反应。
-                .background(
-                    RoundedRectangle(cornerRadius: 5)
-                        .fill(selected ? WFColors.content : Color.clear)
-                )
-                // 选中段白底 + 描边（分段控件标准画法），未选中保持素底。
-                .overlay {
-                    if selected {
-                        RoundedRectangle(cornerRadius: 5).stroke(WFColors.border)
+    private func updateSearchResults(for text: String) async {
+        guard !text.isEmpty else {
+            searchResults = nil
+            return
+        }
+        try? await _Concurrency.Task.sleep(for: .milliseconds(120))
+        guard !_Concurrency.Task.isCancelled else { return }
+        let index = environment.knowledgeIndex
+        let hits = await _Concurrency.Task.detached(priority: .userInitiated) {
+            index.search([text], literal: text, includeLiteralMatches: true)
+        }.value
+        guard !_Concurrency.Task.isCancelled, searchQuery == text else { return }
+        let eligible = Set(notes.matchingDirectoryRows(directoryOptions).map(\.id))
+        let entries = CommandPaletteProjection.entries(
+            query: text, tasks: [], notes: notes.notes.filter { eligible.contains($0.id) }, creationList: TaskList.inbox.name,
+            schedulesForToday: false, taskLimit: 0, noteLimit: .max, indexedHits: hits)
+            .filter { $0.kind == .note }
+        searchResults = (text, entries)
+        searchSelection = min(searchSelection, max(0, entries.count - 1))
+        if submittedQuery == text {
+            submittedQuery = nil
+            submitSearch()
+        }
+    }
+
+    private var searchResultList: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    if searchResults?.query != searchQuery {
+                        ProgressView().controlSize(.small).padding(10)
+                    } else if searchEntries.isEmpty {
+                        Text("没有找到笔记").font(WFType.supporting)
+                            .foregroundStyle(WFColors.secondaryText).padding(10)
+                    }
+                    ForEach(Array(searchEntries.enumerated()), id: \.element.id) { offset, entry in
+                        if case .openNote(let id) = entry.action, let note = notes.note(id) {
+                            Button { openSearchResult(entry) } label: {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(entry.title).font(WFType.navigation).lineLimit(1)
+                                    Text(notes.folderPath(named: note.folder).joined(separator: " › "))
+                                        .font(WFType.caption).foregroundStyle(WFColors.secondaryText)
+                                        .lineLimit(1).truncationMode(.middle)
+                                    if let snippet = entry.snippet {
+                                        Text(snippet).font(WFType.supporting)
+                                            .foregroundStyle(WFColors.secondaryText).lineLimit(2)
+                                    }
+                                }
+                                .padding(WFSpace.sm)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .rowHoverBackground(selected: offset == searchSelection, cornerRadius: 6)
+                            .id(entry.id)
+                        }
                     }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .compactScrollbars()
+            .onChange(of: searchSelection) { _, offset in
+                if searchEntries.indices.contains(offset) { proxy.scrollTo(searchEntries[offset].id) }
+            }
         }
-        .buttonStyle(.plain)
-        .contentShape(Rectangle())
-        .foregroundStyle(selected ? WFColors.text : WFColors.secondaryText)
-        .accessibilityLabel(title)
+    }
+
+    private func moveSearchSelection(_ offset: Int) -> KeyPress.Result {
+        guard !searchEntries.isEmpty else { return .ignored }
+        searchSelection = min(max(0, searchSelection + offset), searchEntries.count - 1)
+        return .handled
+    }
+
+    private func submitSearch() {
+        guard searching else { return }
+        if searchEntries.indices.contains(searchSelection) {
+            openSearchResult(searchEntries[searchSelection])
+        } else if searchResults?.query != searchQuery {
+            submittedQuery = searchQuery
+        }
+    }
+
+    private func openSearchResult(_ entry: CommandPaletteEntry) {
+        guard case .openNote(let id) = entry.action, let note = notes.note(id), note.deletedAt == nil else { return }
+        let match = entry.revealQuery ?? searchQuery
+        query = ""
+        if environment.revealFloatingNote(id, query: match, blockID: entry.blockID) { return }
+        openNote(id)
+        notes.requestSearchReveal(noteID: id, query: match, blockID: entry.blockID)
     }
 
     // MARK: - 树
 
-    @ViewBuilder private var treeRows: some View {
-        let unfiledExpanded = notes.isFolderExpanded(NoteFolderTree.unfiledNodeID)
-        folderRow(name: NoteFolderTree.unfiledName, nodeID: NoteFolderTree.unfiledNodeID,
-                  depth: 0, expanded: unfiledExpanded, real: false,
-                  toggle: { notes.setFolderExpanded(NoteFolderTree.unfiledNodeID, !unfiledExpanded) })
-        if unfiledExpanded {
-            noteChildren(notes.notes(inFolderNamed: NoteFolderTree.unfiledName,
-                                     query: query, favorites: favorites), depth: 1)
+    private var directory: some View {
+        NativeNotesOutline(notes: notes, isVisible: !searching, options: directoryOptions, selectedNoteID: selectedNoteID,
+                           floatingNoteIDs: floatingNoteIDs, onOpenNote: openNote,
+                           onNewSubfolder: { presentNewSubfolder(under: $0, name: $1) },
+                           onVisitFolder: { creationFolderID = $0 }) { target, point in
+            if let id = target.noteID, notes.selectedID != id { notes.selectedID = id }
+            menuController.reset()
+            directoryContext = DirectoryContext(target: target, point: point)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .allowsHitTesting(!searching)
+        .accessibilityHidden(searching)
+        .overlay(alignment: .topLeading) {
+            if let context = directoryContext {
+                AnchoredPropertyPanel(
+                    isPresented: Binding(get: { directoryContext != nil },
+                                         set: { if !$0 { directoryContext = nil } }),
+                    width: PopupMetrics.menuWidthCompact, placement: .cursor, title: "操作菜单") {
+                        BusinessMenuContent(controller: menuController, close: { directoryContext = nil },
+                                            dismissAll: { directoryContext = nil }) {
+                            directoryMenu(for: context.target)
+                        }
+                    }
+                    .frame(width: 1, height: 1)
+                    .offset(x: context.point.x, y: context.point.y)
+                    .allowsHitTesting(false)
+            }
+        }
+        .onDisappear { directoryContext = nil }
+    }
 
-        ForEach(visibleFolderNodes) { node in
-            let expanded = notes.isFolderExpanded(node.id)
-            folderRow(name: node.name, nodeID: node.id,
-                      depth: node.depth, expanded: expanded, real: true, icon: node.icon,
-                      nameColorHex: node.nameColorHex,
-                      toggle: { notes.setFolderExpanded(node.id, !expanded) })
-            if expanded {
-                noteChildren(notes.notes(inFolderNamed: node.name,
-                                         query: query, favorites: favorites),
-                             depth: node.depth + 1)
+    @ViewBuilder
+    private func directoryMenu(for target: NativeNotesOutline.ItemID) -> some View {
+        switch target {
+        case .folder(NoteFolderTree.unfiledNodeID):
+            Button("新建文件夹…") { presentNewSubfolder(under: nil, name: NoteFolderTree.unfiledName) }
+        case .folder(let id):
+            if let folder = notes.folderNodes.first(where: { $0.id == id }) {
+                folderMenu(folder)
+            }
+        case .note(let id):
+            if let note = notes.note(id) {
+                noteRowMenu(note)
             }
         }
     }
 
-    private var rootDropArea: some View {
-        let target = NoteDirectoryDropDelegate(notes: notes, rowID: nil, folderName: nil, indicator: $dropTarget)
-        return Color.clear
-            .frame(maxWidth: .infinity, minHeight: 22)
-            .contentShape(Rectangle())
-            .overlay(alignment: .top) {
-                if dropTarget == .root { insertionLine(depth: 0) }
-            }
-            .onDrop(of: target.types, delegate: target)
-    }
-
-    private func insertionLine(depth: Int) -> some View {
-        Capsule().fill(WFColors.accent).frame(height: 2)
-            .padding(.leading, CGFloat(depth) * 16 + 6)
-            .padding(.trailing, WFSpace.sm)
-            .allowsHitTesting(false)
+    @ViewBuilder
+    private func folderMenu(_ folder: NoteFolderNode) -> some View {
+        Button("新建文件") { createNote(in: folder.name) }
+        Button("从模板新建…") {
+            templateTargetFolder = folder.name
+            showNoteTemplatePicker = true
+        }
+        Divider()
+        Button("新建子文件夹…") { presentNewSubfolder(under: folder.id, name: folder.name) }
+        if folder.depth > 0 {
+            Button("移到根目录") { notes.moveFolder(id: folder.id, under: nil) }
+        }
+        Button("编辑文件夹…") { editingFolder = folder }
+        Button("重命名文件夹…") {
+            present(DialogRequest(title: "重命名文件夹", placeholder: "文件夹名称",
+                                  initialText: folder.name, confirm: "保存") { value in
+                guard !value.isEmpty, value != folder.name else { return }
+                if !notes.renameFolder(folder.name, to: value) {
+                    presentNotice("名称为空或已存在")
+                }
+            })
+        }
+        Button("删除文件夹…") {
+            present(DialogRequest(
+                title: "删除文件夹“\(folder.name)”？",
+                message: "其中的笔记会移到“未归档”，子文件夹会移到根目录。",
+                confirm: "删除", destructive: true) { _ in notes.removeFolder(folder.name) })
+        }
     }
 
     /// 垃圾桶入口：固定在侧栏底部（分隔线 + 单行），与树滚动区分离。
@@ -334,7 +493,7 @@ struct NotesFolderTreeListView: View {
                     Image(systemName: "trash").font(.system(size: 12)).frame(width: 15)
                     Text("垃圾桶").font(WFType.navigation)
                     Spacer()
-                    countBadge(notes.notes.filter { $0.deletedAt != nil }.count)
+                    countBadge(notes.trashCount)
                 }
                 .padding(.horizontal, WFSpace.sm)
                 .frame(height: 30)
@@ -347,7 +506,6 @@ struct NotesFolderTreeListView: View {
         }
     }
 
-    /// 圆角胶囊计数：文件夹与垃圾桶统一口径（此前是裸的灰色小数字）。
     private func countBadge(_ count: Int) -> some View {
         Text("\(count)")
             .font(WFType.sidebarBadge)
@@ -358,202 +516,10 @@ struct NotesFolderTreeListView: View {
             .background(WFColors.quickAddIdleFill, in: Capsule())
     }
 
-    /// 树行左缘的缩进参考线：每个祖先层级一条 1px 竖线（Obsidian 的
-    /// renderIndentGuides / VS Code `renderIndentGuides: always` 口径）。
-    /// 第一条落在第 0 级文件夹图标列中心（x≈36），之后每级 +16。
-    /// 祖先折叠的行根本不会渲染，可见行天然满足参考线的连续性。
-    private func indentGuides(depth: Int) -> some View {
-        HStack(spacing: 0) {
-            ForEach(0..<max(0, depth), id: \.self) { level in
-                Color.primary.opacity(0.07)
-                    .frame(width: 1)
-                    .padding(.leading, level == 0 ? 36 : 15)
-            }
-            Color.clear
-        }
-        .frame(maxHeight: .infinity)
-    }
-
-    @ViewBuilder
-    private func noteChildren(_ items: [Note], depth: Int) -> some View {
-        // 空文件夹不再渲染「暂无笔记」占位（用户要求），直接留白。
-        ForEach(items) { note in
-            noteRow(note, depth: depth)
-        }
-    }
-
-    @ViewBuilder
-    private func folderRow(name: String, nodeID: String, depth: Int,
-                           expanded: Bool, real: Bool, icon: String? = nil,
-                           nameColorHex: String? = nil,
-                           toggle: @escaping () -> Void) -> some View {
-        let count = notes.notes(inFolderNamed: name, query: query, favorites: favorites).count
-        let hovered = hoveredFolderID == nodeID
-        let symbol = NoteDirectoryIcon.resolve(icon)?.rawValue ?? (real ? "folder" : "tray")
-        // 方案 B：图标本身带文件夹设置的颜色（色板由用户自选），未设置时退回次级灰。
-        let iconColor = nameColorHex.flatMap { NSColor(documentHex: $0) }.map { Color(nsColor: $0) }
-        let target = NoteDirectoryDropDelegate(notes: notes, rowID: nodeID, folderName: name, indicator: $dropTarget)
-        HStack(spacing: 5) {
-            // 行主体用真正的 Button，不给整个 HStack 挂 onTapGesture。
-            // 之前「+」按钮嵌在手势视图里，点它启动的同步模态会被手势跟踪吞事件。
-            Button(action: toggle) {
-                HStack(spacing: 5) {
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 10, weight: .semibold))
-                        .frame(width: 12, height: 12)
-                        .rotationEffect(.degrees(expanded ? 0 : -90))
-                        .foregroundStyle(WFColors.tertiaryText)
-                    NoteDirectoryGlyph(icon: NoteDirectoryIcon.resolve(icon),
-                                       symbol: real ? "folder" : "tray", size: 16)
-                        .foregroundStyle(iconColor ?? WFColors.secondaryText)
-                    Text(name).font(WFType.navigation).lineLimit(1)
-                        .ifLet(nameColorHex.flatMap { NSColor(documentHex: $0) }) { text, color in
-                            text.foregroundStyle(Color(nsColor: color))
-                        }
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .firstMouseAction(toggle)
-            Spacer(minLength: 4)
-            // 悬停时计数换成「新建子文件夹」小方钮；「未归档」没有子文件夹
-            // 概念，恒显计数胶囊。
-            if real, hovered {
-                Button {
-                    presentNewSubfolder(under: nodeID, name: name)
-                } label: {
-                    Image(systemName: "plus").font(.system(size: 10, weight: .medium))
-                        .frame(width: 18, height: 18).contentShape(Rectangle())
-                        .background(WFColors.content, in: RoundedRectangle(cornerRadius: 4.5))
-                        .overlay(RoundedRectangle(cornerRadius: 4.5).stroke(WFColors.border))
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(WFColors.secondaryText)
-                .hoverTip("新建子文件夹")
-            } else {
-                countBadge(count)
-            }
-        }
-        .padding(.leading, CGFloat(depth) * 16 + 6)
-        .padding(.trailing, WFSpace.sm)
-        .frame(height: NoteDirectoryDropDelegate.rowHeight)
-        .background(alignment: .leading) { indentGuides(depth: depth) }
-        .contentShape(Rectangle())
-        .onHover { inside in
-            if inside { hoveredFolderID = nodeID }
-            else if hoveredFolderID == nodeID { hoveredFolderID = nil }
-        }
-        .rowHoverBackground(selected: dropTarget == .inside(nodeID), cornerRadius: 6)
-        .overlay {
-            if dropTarget == .inside(nodeID) {
-                RoundedRectangle(cornerRadius: 6).stroke(WFColors.accent, lineWidth: 1.5)
-                    .allowsHitTesting(false)
-            }
-        }
-        .overlay(alignment: .top) {
-            if dropTarget == .before(nodeID) { insertionLine(depth: depth) }
-        }
-        .overlay(alignment: .bottom) {
-            if dropTarget == .after(nodeID) { insertionLine(depth: depth) }
-        }
-        .accessibilityLabel(name)
-        .accessibilityValue(expanded ? "已展开" : "已折叠")
-        .accessibilityIdentifier(real ? "note.folder.\(nodeID)" : "note.folder.unfiled")
-        .onDrop(of: target.types, delegate: target)
-        .ifLet(real ? nodeID : nil) { view, id in
-            view.modifier(NoteFolderDragSource(id: id, name: name,
-                                               icon: NoteDirectoryIcon.resolve(icon),
-                                               symbol: symbol))
-        }
-        .businessContextMenu {
-            if real {
-                Button("新建文件") { createNote(in: name) }
-                Button("从模板新建…") {
-                    templateTargetFolder = name
-                    showNoteTemplatePicker = true
-                }
-                Divider()
-                Button("新建子文件夹…") { presentNewSubfolder(under: nodeID, name: name) }
-                if depth > 0 {
-                    Button("移到根目录") { notes.moveFolder(id: nodeID, under: nil) }
-                }
-                // 图标与名称颜色统一在「编辑文件夹…」里调（同一格网格 +
-                // 色板 + 实时预览 + 保存才生效），右键不再单设「更换图标」。
-                Button("编辑文件夹…") {
-                    editingFolder = notes.folderNodes.first { $0.id == nodeID }
-                }
-                Button("重命名文件夹…") {
-                    present(DialogRequest(title: "重命名文件夹", placeholder: "文件夹名称",
-                                          initialText: name, confirm: "保存") { value in
-                        guard !value.isEmpty, value != name else { return }
-                        if !self.notes.renameFolder(name, to: value) {
-                            self.presentNotice("名称为空或已存在")
-                        }
-                    })
-                }
-                Button("删除文件夹…") {
-                    present(DialogRequest(
-                        title: "删除文件夹“\(name)”？",
-                        message: "其中的笔记会移到“未归档”，子文件夹会移到根目录。",
-                        confirm: "删除", destructive: true) { _ in
-                        self.notes.removeFolder(name)
-                    })
-                }
-            } else {
-                // 「未归档」伪节点：右键补一个顶层文件夹入口（此前树里无处新建顶层文件夹）。
-                Button("新建文件夹…") { presentNewSubfolder(under: nil, name: name) }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func noteRow(_ note: Note, depth: Int) -> some View {
-        let selected = selectedNoteID == note.id
-        let openNote = {
-            notes.selectedID = note.id
-            detailOnly = true
-        }
-        HStack(spacing: 5) {
-            // 笔记行默认不带图标（NN/g：装饰性图标损害可扫读性）；只有
-            // 用户手动设过图标的笔记才显示。占位块保证与文件夹名对齐。
-            if let iconCase = NoteDirectoryIcon.resolve(note.icon) {
-                NoteDirectoryGlyph(icon: iconCase, symbol: "doc.text", size: 15)
-                    .foregroundStyle(selected ? WFColors.accent : WFColors.secondaryText)
-            } else {
-                Color.clear.frame(width: 15, height: 1)
-            }
-            if floatingNotes.isOpen(note.id) {
-                Image(systemName: "rectangle.on.rectangle").font(.caption2)
-                    .foregroundStyle(WFColors.accent)
-            }
-            Text(note.title.isEmpty ? "未命名笔记" : note.title)
-                .font(WFType.navigation).lineLimit(1)
-                .foregroundStyle(WFColors.text)
-            if note.favorite {
-                Image(systemName: "star.fill").font(.system(size: 9)).foregroundStyle(.orange)
-            }
-            Spacer(minLength: 2)
-        }
-        // 预留展开箭头的空间，让同层文件夹与笔记的图标对齐。
-        .padding(.leading, CGFloat(depth) * 16 + 23)
-        .padding(.trailing, WFSpace.sm)
-        .frame(height: 28)
-        .background(alignment: .leading) { indentGuides(depth: depth) }
-        .contentShape(Rectangle())
-        .rowHoverBackground(selected: selected, cornerRadius: 6)
-        .onTapGesture(perform: openNote)
-        .firstMouseAction(openNote)
-        .accessibilityLabel(note.title.isEmpty ? "未命名笔记" : note.title)
-        .accessibilityIdentifier("note.row.\(note.id.uuidString)")
-        .modifier(NoteDragSource(note: note, enabled: true))
-        .businessContextMenu(onOpen: { notes.selectedID = note.id }) {
-            noteRowMenu(note)
-        }
-    }
-
     // MARK: - 垃圾桶
 
     @ViewBuilder private var trashRows: some View {
+        let rows = notes.rows(trash: true, query: "", folder: nil)
         if rows.isEmpty {
             Text("笔记垃圾桶是空的").foregroundStyle(.secondary).padding()
         }
@@ -583,14 +549,15 @@ struct NotesFolderTreeListView: View {
 
     // MARK: - 动作
 
-    private func createNote() {
-        createNote(in: notes.selected?.folder ?? NoteFolderTree.unfiledName)
+    private func openNote(_ id: UUID) {
+        creationFolderID = nil
+        if notes.selectedID != id { notes.selectedID = id }
+        if !detailOnly { detailOnly = true }
     }
 
     /// 在指定文件夹里新建笔记并选中（头部「+」与文件夹右键菜单共用）。
     private func createNote(in folder: String) {
         query = ""
-        notes.favoritesOnly = false
         notes.create(folder: folder)
         notes.expandAncestors(ofFolderNamed: folder)
         detailOnly = true
@@ -600,8 +567,7 @@ struct NotesFolderTreeListView: View {
     @discardableResult
     private func applyNoteTemplate(_ template: TaskTemplate, folder: String? = nil) -> UUID? {
         query = ""
-        notes.favoritesOnly = false
-        let folder = folder ?? notes.selected?.folder ?? NoteFolderTree.unfiledName
+        let folder = folder ?? creationFolder
         let title = template.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let id = notes.create(folder: folder, title: title, document: template.document)
         notes.expandAncestors(ofFolderNamed: folder)
@@ -621,14 +587,17 @@ struct NotesFolderTreeListView: View {
 
     @ViewBuilder
     private func noteRowMenu(_ note: Note) -> some View {
-        Button("打开笔记") { notes.selectedID = note.id; detailOnly = true }
+        Button("打开笔记") { openNote(note.id) }
         Divider()
-        Button(note.favorite ? "取消收藏" : "收藏") {
-            notes.edit(note.id) { $0.favorite.toggle() }
-        }
         BusinessMenu("移动到") {
-            ForEach([NoteFolderTree.unfiledName] + notes.folders, id: \.self) { name in
-                Button(name) { notes.moveNoteToFolder(note.id, named: name) }
+            Button(NoteFolderTree.unfiledName) { moveNote(note.id, to: NoteFolderTree.unfiledName) }
+            ForEach(notes.folderNodes) { folder in
+                Button {
+                    moveNote(note.id, to: folder.name)
+                } label: {
+                    Text(folder.name).lineLimit(1).padding(.leading, CGFloat(min(folder.depth, 6)) * 10)
+                }
+                .accessibilityLabel(notes.folderPath(named: folder.name).joined(separator: " › "))
             }
             Divider()
             Button("移到新文件夹…") {
@@ -639,42 +608,29 @@ struct NotesFolderTreeListView: View {
                         self.presentNotice("名称为空或已存在")
                         return
                     }
-                    self.notes.moveNoteToFolder(id, named: value)
+                    self.moveNote(id, to: value)
                 })
             }
         }
         NoteDirectoryIconMenu(icon: note.icon) { notes.setNoteIcon($0, for: note.id) }
         Divider()
         Button("复制笔记正文") { copyPlainText(note) }
-        BusinessMenu("导出为") {
-            ForEach(NoteExportFormat.allCases, id: \.self) { format in
-                Button(format.menuTitle) {
-                    NoteExportService.export(note, as: format, feedback: environment.feedback)
-                }
-            }
-        }
+        Button("导出 Markdown…") { environment.exportTipTapNote(note) }
         if note.hasPreservedRichContent {
             Button("创建纯文本副本") { _ = notes.createPlainTextCopy(note.id) }
         }
-        Button("转换为任务") { _ = notes.convertToTask(note.id) }
         Divider()
-        Button("移到垃圾桶", role: .destructive) { notes.delete(note.id) }
+        Button("移到垃圾桶", role: .destructive) { environment.trashTipTapNote(note.id) }
+    }
+
+    private func moveNote(_ id: UUID, to folder: String) {
+        notes.moveNoteToFolder(id, named: folder)
+        notes.expandAncestors(ofFolderNamed: folder)
     }
 
     private func copyPlainText(_ note: Note) {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         pasteboard.setString(notePlainTextBody(note.document), forType: .string)
-    }
-}
-
-// MARK: - 条件修饰
-
-private extension View {
-    /// SwiftUI 里没有可选值的 `if let` 修饰写法，抽一个小工具避免把树行拆成两份。
-    @ViewBuilder
-    func ifLet<T, Content: View>(_ value: T?,
-                                 @ViewBuilder transform: (Self, T) -> Content) -> some View {
-        if let value { transform(self, value) } else { self }
     }
 }

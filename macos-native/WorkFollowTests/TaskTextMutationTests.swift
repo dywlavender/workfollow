@@ -49,6 +49,49 @@ final class TaskTextMutationTests: XCTestCase {
         }
     }
 
+    func testNoteTextUsesSingleChangeAndRebasesHeadingThroughFolderUndo() throws {
+        let (store, actions, tasks) = fixture(count: 500)
+        let id = UUID()
+        let original = Note(id: id, title: "原笔记", document: NativeDocument(plainText: "原正文"),
+                            folder: "研究", updatedAt: Date(timeIntervalSince1970: 1))
+        var rows = tasks
+        rows[0].sourceNoteID = id
+        store.commit(rows + [original.migratedTask()])
+        store.clearUndo()
+        _ = actions.editNote(id) { $0.note?.folder = "归档" }
+        let move = store.latestUndoID
+        XCTAssertEqual(store.tasks(fromNote: id).map(\.id), [rows[0].id])
+        let indexBuilds = store.readIndexBuildCount
+        let fullDiffs = store.fullDiffBuildCount
+
+        var changes: [TaskChangeSet] = []
+        store.onTaskChanges = { changes.append($0) }
+        let heading = DocumentBlock(kind: .heading(1), runs: [.init(text: "新标题", marks: [.bold])])
+        let body = NativeDocument(plainText: "切换前保存的正文")
+        _ = actions.updateNoteText(id, title: "新标题", titleHeading: heading, document: body)
+
+        XCTAssertEqual(changes.count, 1)
+        XCTAssertEqual(changes.first?.entries.map(\.taskID), [id])
+        XCTAssertNil(changes.first?.order)
+        XCTAssertEqual(store.fullDiffBuildCount, fullDiffs)
+        XCTAssertEqual(store.latestUndoID, move)
+        XCTAssertEqual(store.tasks(fromNote: id).map(\.id), [rows[0].id])
+        XCTAssertEqual(store.readIndexBuildCount, indexBuilds)
+
+        store.undo()
+        let restored = try XCTUnwrap(store.task(id))
+        XCTAssertEqual(restored.note?.folder, "研究")
+        XCTAssertEqual(restored.note?.titleHeading, heading)
+        XCTAssertEqual(restored.title, "新标题")
+        XCTAssertEqual(restored.document, body)
+        store.redo()
+        XCTAssertEqual(store.task(id)?.note?.folder, "归档")
+        XCTAssertEqual(store.task(id)?.note?.titleHeading, heading)
+
+        _ = actions.complete(rows[0].id)
+        XCTAssertTrue(try XCTUnwrap(store.tasks(fromNote: id).first).isClosed)
+    }
+
     func testLaterBusinessSnapshotsDoNotInheritEarlierTextRebases() {
         let (store, actions, tasks) = fixture(count: 2)
         let first = tasks[0].id, second = tasks[1].id

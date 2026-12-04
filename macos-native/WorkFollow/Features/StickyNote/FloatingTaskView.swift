@@ -1,11 +1,11 @@
 import SwiftUI
 
-/// Task actions wrap the same floating editor used by notes.
+/// Task actions for the floating TipTap editor.
 struct FloatingTaskView: View {
     let taskID: UUID
     @ObservedObject var workspace: TaskWorkspaceModel
     let environment: AppEnvironment?
-    let editorHandle: DocumentEditorHandle
+    let editorHandle: TipTapCompactHandle
     let onClose: () -> Void
     let onOpenInMain: () -> Void
     private enum Picker { case tags, relation }
@@ -16,48 +16,21 @@ struct FloatingTaskView: View {
             FloatingEditorView(documentID: taskID,
                 title: Binding(get: { workspace.task(for: taskID)?.title ?? "" },
                                set: { _ = workspace.setTitle(taskID, $0) }),
-                titlePlaceholder: "未命名任务",
-                titleAccessibilityLabel: "任务标题",
                 document: task.document,
+                options: .task(task, floating: true, aiSelection: AISelectionWindowController.shared.isAvailable),
+                directory: environment?.workspaceDirectory ?? NativePreviewRepository.directory,
                 onDocumentChange: { _ = workspace.setDocument(taskID, $0) },
-                profile: profile(task), editorHandle: editorHandle,
+                taskActions: .forTask(taskID, workspace: workspace, environment: environment, createChild: {
+                    onOpenInMain()
+                    workspace.requestChildTitleEditor(for: taskID)
+                }, openTags: { picker = .tags }, openRelation: { picker = .relation }),
+                editorHandle: editorHandle,
+                onIssue: { environment?.feedback.show(FeedbackEvent(kind: .error, message: $0)) },
                 onClose: onClose, actions: actions(task),
                 topBar: {
                     FloatingTaskTopBar(taskID: taskID, workspace: workspace)
                 })
         }
-    }
-
-    private func profile(_ task: Task) -> DocumentProfile {
-        TaskDocumentProfile.make(task: task, host: TaskEditorHostActions(
-            createChild: {
-                onOpenInMain()
-                workspace.requestChildTitleEditor(for: taskID)
-            },
-            openTags: { picker = .tags }, openRelation: { picker = .relation },
-            openLink: { link in
-                guard let url = URL(string: link) else { return false }
-                return environment?.openResourceLink(url) ?? false
-            },
-            availableTags: { workspace.tagNames },
-            addTag: { tag in
-                guard let current = workspace.task(for: taskID), !current.tags.contains(tag) else { return }
-                workspace.setTags(taskID, current.tags + [tag])
-            },
-            availableLists: { workspace.availableListNames.filter { $0 != task.list.name } },
-            moveToList: { _ = workspace.moveToList(taskID, TaskList(name: $0)) },
-            pasteFiles: { urls in
-                guard let imported = try? NativeAttachmentFiles.importFiles(urls), !imported.isEmpty,
-                      let current = workspace.task(for: taskID) else { return }
-                workspace.setAttachments(taskID, current.attachments + imported)
-            },
-            checklistItem: { line in
-                workspace.checklistItemMeta(taskID, line: line)
-            },
-            setChecklistReminder: { line, date in
-                _ = workspace.setChecklistItemReminder(taskID, line: line, at: date)
-            },
-            checklistReminderNotice: { environment?.reminders.checklistReminderNotice }))
     }
 
     private func actions(_ task: Task) -> some View {
@@ -87,7 +60,7 @@ struct FloatingTaskView: View {
                         onSelect: { target in
                             guard TaskRelationSelection.apply(target, sourceTaskID: taskID,
                                 workspace: workspace, notes: environment?.notesWorkspace.notes ?? [],
-                                handle: editorHandle) else { return false }
+                                handle: editorHandle, requiresSelection: false) else { return false }
                             picker = nil
                             return true
                         }, onCancel: { picker = nil })

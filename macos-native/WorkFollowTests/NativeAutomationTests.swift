@@ -138,9 +138,9 @@ final class NativeAutomationTests: XCTestCase {
         XCTAssertFalse(try XCTUnwrap(result["content"]?.string).contains("```"))
         let restored = try JSONDecoder().decode(NativeDocument.self, from: JSONEncoder().encode(document))
         XCTAssertEqual(restored, document)
-        var codec = MilkdownDocumentCodec()
-        let wire = try codec.encode(restored)
-        XCTAssertEqual(try codec.decode(wire), document)
+        let rich = try LegacyQuillToTipTapMigrator.compactDocument(restored).nativeBody()
+        XCTAssertEqual(rich.plainText, document.plainText.replacingOccurrences(of: "\u{FFFC}", with: "函数 | 用途\nSUM | 求和"))
+        XCTAssertEqual(rich.blocks.map(\.kind), document.blocks.map(\.kind))
     }
 
     func testMarkdownAppendAndReplacePreserveExistingBlocksAndUndo() throws {
@@ -254,53 +254,34 @@ final class NativeAutomationTests: XCTestCase {
 
 @MainActor
 final class NativeAutomationMarkdownRuntimeTests: XCTestCase {
-    func testCLIImportedMarkdownRendersAndRemainsEditableInMilkdown() async throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let tasks = TaskWorkspaceModel(initialTasks: [])
-        let service = NativeAutomationService(tasks: tasks, notes: NotesWorkspaceModel(taskWorkspace: tasks), directory: root)
+    func testCLIImportedMarkdownRendersAndRemainsEditableInTipTap() async throws {
+        let root = try sqlDirectory()
         let source = "# Oracle SQL 复习\n\n## 核心知识\n- **重点**与 `SUM`\n\n| 函数 | 用途 |\n| --- | --- |\n| `SUM` | 求和 |\n| `RANK` | 排名 |\n\n```sql\nSELECT '<script>', '**literal**' FROM dual;\n```\n\n尾段"
-        let invocation = try AutomationInvocation.parse(["note", "create", "--content-file", "-", "--format", "markdown"]) { _ in source }
-        let created = try service.execute(XCTUnwrap(invocation.request))
-        let id = try XCTUnwrap(UUID(uuidString: try XCTUnwrap(created["id"]?.string)))
-        let document = try XCTUnwrap(service.notes.notes.first { $0.id == id }?.document)
-        let view = MilkdownWebView(frame: NSRect(x: 0, y: 0, width: 720, height: 640))
-        let window = InspectorPanelTestSupport.ownerWindow(for: view, width: 740, height: 660)
-        defer { view.detach(); window.contentView = nil; window.close() }
-        var edited: NativeDocument?
-        view.bind(.init(id: id, document: document, profile: .init(), readOnly: false,
-                        fontSize: 15, onChange: { edited = $0 }, onEscape: { .keepInspector }, onEditingChanged: { _ in }), handle: nil)
-        _ = try await MilkdownTestSupport.editorAsync(in: view, id: id)
-        XCTAssertEqual(try MilkdownTestSupport.script(view, "document.querySelectorAll('.ProseMirror [data-kind=heading]').length") as? Int, 2)
-        XCTAssertEqual(try MilkdownTestSupport.script(view, "document.querySelector('.ProseMirror strong').textContent") as? String, "重点")
-        XCTAssertEqual(try MilkdownTestSupport.script(view, "document.querySelectorAll('.ProseMirror table').length") as? Int, 1)
-        XCTAssertEqual(try MilkdownTestSupport.script(view, "document.querySelector('.ProseMirror table').rows.length") as? Int, 3)
-        XCTAssertEqual(try MilkdownTestSupport.script(view, "document.querySelector('.ProseMirror [data-kind=code] .wf-block-content').textContent") as? String,
-                       "SELECT '<script>', '**literal**' FROM dual;")
-        XCTAssertEqual(try MilkdownTestSupport.script(view, "document.querySelectorAll('.ProseMirror script').length") as? Int, 0)
-        if let path = ProcessInfo.processInfo.environment["WORKFOLLOW_MARKDOWN_SCREENSHOT"] {
-            let image: NSImage = try await withCheckedThrowingContinuation { continuation in
-                view.webView.takeSnapshot(with: nil) { image, error in
-                    if let error { continuation.resume(throwing: error) }
-                    else { continuation.resume(with: Result { try XCTUnwrap(image) }) }
-                }
-            }
-            let bitmap = try XCTUnwrap(NSBitmapImageRep(data: try XCTUnwrap(image.tiffRepresentation)))
-            try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: URL(fileURLWithPath: path))
-        }
-        try MilkdownTestSupport.select(view, NSRange(location: document.plainText.utf16.count, length: 0))
-        try MilkdownTestSupport.command(view, "insertText", ["text": "可编辑"])
-        await view.flush()
-        let changed = try XCTUnwrap(edited)
-        XCTAssertTrue(changed.plainText.hasSuffix("尾段可编辑"))
-        XCTAssertEqual(changed.blocks.first?.kind, .heading(1))
-        XCTAssertEqual(changed.blocks.flatMap(\.runs).compactMap(\.table).first?.rows,
+        let (_, id, document) = try importSQL(source, at: root)
+        let (view, window) = try await TipTapTaskTestSupport.open(document, id: id)
+        defer { window.close() }
+        let structure = try await view.evaluateJavaScript("""
+            (() => {
+              const root = document.querySelector('.note-body');
+              return [root.querySelectorAll('h1,h2').length, root.querySelector('strong')?.textContent,
+                root.querySelector('table')?.rows.length, root.querySelectorAll('script').length].join('|');
+            })()
+            """) as? String
+        XCTAssertEqual(structure, "2|重点|3|0")
+        XCTAssertEqual(try sqlRows(view).map(\.text), ["SELECT '<script>', '**literal**' FROM dual;"])
+        try TipTapTaskTestSupport.command(view, "focusEnd")
+        try TipTapTaskTestSupport.command(view, "insertText", ["text": "可编辑"])
+        try await view.flush()
+        XCTAssertTrue(view.document.plainText.hasSuffix("尾段可编辑"))
+        XCTAssertEqual(view.document.blocks.first?.kind, .heading(1))
+        XCTAssertEqual(view.document.blocks.flatMap(\.runs).compactMap(\.table).first?.rows,
                        [["函数", "用途"], ["SUM", "求和"], ["RANK", "排名"]])
+        if let path = ProcessInfo.processInfo.environment["WORKFOLLOW_MARKDOWN_SCREENSHOT"] {
+            try await sqlScreenshot(view, to: URL(fileURLWithPath: path))
+        }
     }
 
     private var sqlSegments: [String] {
-        // SQL keywords inside the comment can make automatic detection prefer VB.NET.
         ["SELECT account_id, SUM(amount) AS total\nFROM ledger\n/* opening comment\ncontinued on a different persisted line\nstill inside comment */\nWHERE amount > 0\n\nGROUP BY account_id;",
          "SELECT customer_id, COUNT(*) AS orders\nFROM orders\nGROUP BY customer_id;"]
     }
@@ -312,73 +293,61 @@ final class NativeAutomationMarkdownRuntimeTests: XCTestCase {
     func testSQLGroupsKeepBlankLinesContinuousGeometryAndMultilineHighlighting() async throws {
         let root = try sqlDirectory()
         let (_, id, document) = try importSQL(sqlMarkdown, at: root)
-        let (view, window) = try await sqlView(document, id: id)
-        defer { view.detach(); window.contentView = nil; window.close() }
+        let (view, window) = try await TipTapTaskTestSupport.open(document, id: id)
+        defer { window.close() }
         try assertSQLGroups(view, document: document, expected: sqlSegments, phase: "import")
-        let comments = try XCTUnwrap(MilkdownTestSupport.script(view, """
-            Array.from(document.querySelectorAll('.ProseMirror [data-kind=code] .wf-block-content'),
-              line => Array.from(line.querySelectorAll('.hljs-comment'), span => span.textContent).join(''))
-            """) as? [String])
-        XCTAssertEqual(Array(comments.prefix(8)), ["", "", "/* opening comment",
-            "continued on a different persisted line", "still inside comment */", "", "", ""])
-        XCTAssertTrue(document.blocks.filter { $0.kind == .code }.flatMap(\.runs).allSatisfy { $0.marks.isEmpty })
-        await view.flush()
-        XCTAssertEqual(view.document, document, "Decorations must not merge stored lines or change block IDs")
+        try await TipTapCompactTestSupport.wait("SQL 类型标签未显示") {
+            try await view.evaluateJavaScript("document.querySelector('.code-language').textContent.toLowerCase().includes('sql')") as? Bool == true
+        }
+        try await view.flush()
+        XCTAssertEqual(view.document, document)
     }
 
-    func testSQLGroupsSurviveBodyEditEnterCopyUndoRedoAndStorageReopen() async throws {
+    func testSQLGroupsSurviveBodyEditEnterUndoRedoAndStorageReopen() async throws {
         let root = try sqlDirectory()
         let (service, id, original) = try importSQL(sqlMarkdown, at: root)
-        var edited = original
-        let (view, window) = try await sqlView(original, id: id, onChange: { edited = $0 })
-        defer { view.detach(); window.contentView = nil; window.close() }
-        let highlightCount = try XCTUnwrap(MilkdownTestSupport.script(view, "window.workfollowEditor.highlightCount()") as? Int)
-        try MilkdownTestSupport.select(view, (original.plainText as NSString).range(of: "正文"))
-        try MilkdownTestSupport.command(view, "insertText", ["text": "正文已编辑"])
-        await view.flush()
-        XCTAssertTrue(edited.plainText.contains("正文已编辑"))
-        XCTAssertEqual(edited.blocks.filter { $0.kind == .code }, original.blocks.filter { $0.kind == .code })
-        XCTAssertEqual(try MilkdownTestSupport.script(view, "window.workfollowEditor.highlightCount()") as? Int, highlightCount)
-        try assertSQLGroups(view, document: edited, expected: sqlSegments, phase: "body-edit")
-
-        let beforeEnter = edited
-        let split = (edited.plainText as NSString).range(of: "FROM ledger")
-        XCTAssertNotEqual(split.location, NSNotFound)
-        try MilkdownTestSupport.select(view, NSRange(location: split.location + "FROM ".utf16.count, length: 0))
-        try MilkdownTestSupport.script(view, "document.querySelector('.ProseMirror').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',keyCode:13,which:13,bubbles:true,cancelable:true}))")
-        await view.flush()
-        let afterEnter = edited
+        let (view, window) = try await TipTapTaskTestSupport.open(original, id: id)
+        defer { window.close() }
+        try TipTapTaskTestSupport.run(view, """
+            const e = document.querySelector('.note-body').editor;
+            let paragraph, code;
+            e.state.doc.descendants((node,pos) => {
+              if (node.isTextblock && node.textContent === '正文') paragraph = pos + 1;
+              if (node.type.name === 'codeBlock' && code === undefined) code = pos + 1;
+            });
+            const needle = e.state.doc.resolve(code).parent.textContent.indexOf('FROM ledger') + 5;
+            e.view.dispatch(e.state.tr.insertText('正文已编辑', paragraph, paragraph + 2));
+            const delta = '正文已编辑'.length - 2;
+            e.commands.setTextSelection(code + delta + needle);
+            return true;
+            """)
+        try await view.flush()
+        let before = view.document
+        XCTAssertTrue(before.plainText.contains("正文已编辑"))
+        try assertSQLGroups(view, document: before, expected: sqlSegments, phase: "body-edit")
+        try TipTapTaskTestSupport.run(view, """
+            const e = document.querySelector('.note-body').editor;
+            e.view.dom.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',keyCode:13,bubbles:true,cancelable:true}));
+            return true;
+            """)
+        try await view.flush()
+        let after = view.document
         var expected = sqlSegments
         expected[0] = expected[0].replacingOccurrences(of: "FROM ledger", with: "FROM \nledger")
-        XCTAssertEqual(afterEnter.blocks.count, beforeEnter.blocks.count + 1)
-        let oldIDs = Set(beforeEnter.blocks.map(\.id))
-        XCTAssertTrue(oldIDs.isSubset(of: Set(afterEnter.blocks.map(\.id))))
-        XCTAssertEqual(Set(afterEnter.blocks.map(\.id)).count, afterEnter.blocks.count)
-        for block in beforeEnter.blocks where block.plainText != "FROM ledger" {
-            XCTAssertEqual(afterEnter.blocks.first { $0.id == block.id }, block)
-        }
-        try assertSQLGroups(view, document: afterEnter, expected: expected, phase: "enter")
-        // Partial first/last lines, including the internal empty line and comment.
-        let copied = String(expected[0].dropFirst("SELECT ".count).dropLast())
-        try MilkdownTestSupport.select(view, (afterEnter.plainText as NSString).range(of: copied))
-        try assertSQLCopy(view, expected: copied)
-        try MilkdownTestSupport.command(view, "undo"); await view.flush()
-        XCTAssertEqual(edited, beforeEnter)
-        try assertSQLGroups(view, document: edited, expected: sqlSegments, phase: "undo")
-        try MilkdownTestSupport.command(view, "redo"); await view.flush()
-        XCTAssertEqual(edited, afterEnter)
-        try assertSQLGroups(view, document: edited, expected: expected, phase: "redo")
+        try assertSQLGroups(view, document: after, expected: expected, phase: "enter")
+        try TipTapTaskTestSupport.command(view, "undo")
+        try await view.flush()
+        try assertSQLGroups(view, document: view.document, expected: sqlSegments, phase: "undo")
+        try TipTapTaskTestSupport.command(view, "redo")
+        try await view.flush()
+        try assertSQLGroups(view, document: view.document, expected: expected, phase: "redo")
 
-        let restored = try saveAndLoadSQL(edited, service: service, id: id, root: root)
-        view.detach(); window.orderOut(nil)
-        let (reopened, reopenedWindow) = try await sqlView(restored, id: id)
-        defer { reopened.detach(); reopenedWindow.contentView = nil; reopenedWindow.close() }
+        let restored = try saveAndLoadSQL(view.document, service: service, id: id, root: root)
+        let (reopened, reopenedWindow) = try await TipTapTaskTestSupport.open(restored, id: id)
+        defer { reopenedWindow.close() }
         try assertSQLGroups(reopened, document: restored, expected: expected, phase: "reopen")
-        await reopened.flush()
-        XCTAssertEqual(reopened.document, afterEnter)
     }
 
-    /// Manual full-document acceptance; never substitutes a small fixture for the 47 SQL fences.
     func testRealSQLDocumentAcceptance() async throws {
         let environment = ProcessInfo.processInfo.environment
         guard let path = environment["WORKFOLLOW_SQL_ACCEPTANCE_SOURCE"], !path.isEmpty else {
@@ -423,10 +392,10 @@ final class NativeAutomationMarkdownRuntimeTests: XCTestCase {
             var restored = try saveAndLoadSQL(imported, service: service, id: id, root: root)
             storageMatches = restored == imported
             for phase in ["sqlite-load", "save-reopen"] {
-                let (view, window) = try await sqlView(restored, id: id)
-                defer { view.detach(); window.contentView = nil; window.close() }
+                let (view, window) = try await TipTapTaskTestSupport.open(restored, id: id)
+                defer { window.close() }
                 results += try assertSQLGroups(view, document: restored, expected: expected, phase: phase)
-                await view.flush()
+                try await view.flush()
                 storageMatches = storageMatches && view.document == imported
                 XCTAssertEqual(view.document, imported, "Acceptance must preserve every stored block/ID")
                 if phase == "sqlite-load", let screenshotURL {
@@ -457,17 +426,6 @@ final class NativeAutomationMarkdownRuntimeTests: XCTestCase {
         return (service, id, try XCTUnwrap(service.notes.notes.first { $0.id == id }?.document))
     }
 
-    private func sqlView(_ document: NativeDocument, id: UUID,
-                         onChange: @escaping (NativeDocument) -> Void = { _ in }) async throws -> (MilkdownWebView, NSWindow) {
-        let view = MilkdownWebView(frame: NSRect(x: 0, y: 0, width: 720, height: 640))
-        let window = InspectorPanelTestSupport.ownerWindow(for: view, width: 740, height: 660)
-        view.bind(.init(id: id, document: document, profile: .init(), readOnly: false,
-                        fontSize: 15, onChange: onChange, onEscape: { .keepInspector }, onEditingChanged: { _ in }), handle: nil)
-        do { _ = try await MilkdownTestSupport.editorAsync(in: view, id: id) }
-        catch { view.detach(); window.contentView = nil; window.close(); throw error }
-        return (view, window)
-    }
-
     private func saveAndLoadSQL(_ document: NativeDocument, service: NativeAutomationService, id: UUID, root: URL) throws -> NativeDocument {
         let json = root.appendingPathComponent("document.json")
         try JSONEncoder().encode(document).write(to: json, options: .atomic)
@@ -482,135 +440,62 @@ final class NativeAutomationMarkdownRuntimeTests: XCTestCase {
         return restored
     }
 
-    private func assertSQLCopy(_ view: MilkdownWebView, expected: String) throws {
-        let board = NSPasteboard.general
-        let saved = board.pasteboardItems?.map { item in
-            item.types.compactMap { type in item.data(forType: type).map { (type, $0) } }
-        } ?? []
-        defer {
-            board.clearContents()
-            let items = saved.map { values in
-                let item = NSPasteboardItem()
-                for (type, data) in values { item.setData(data, forType: type) }
-                return item
-            }
-            if !items.isEmpty { board.writeObjects(items) }
-        }
-        board.clearContents()
-        try MilkdownTestSupport.script(view, "document.querySelector('.ProseMirror').dispatchEvent(new ClipboardEvent('copy',{bubbles:true,cancelable:true,clipboardData:new DataTransfer()}))")
-        try MilkdownTestSupport.wait("SQL selection was not copied") { DocumentClipboardCodec.read(from: board)?.document.plainText == expected }
-        let fragment = try XCTUnwrap(DocumentClipboardCodec.read(from: board))
-        XCTAssertEqual(fragment.document.plainText, expected)
-        // The public flavor is Markdown, not plain SQL; the private flavor above must be lossless.
-        XCTAssertEqual(board.string(forType: .string), DocumentClipboardCodec.markdown(fragment))
-        XCTAssertTrue(fragment.document.blocks.allSatisfy { $0.kind == .code })
-        XCTAssertFalse(fragment.startsAtParagraphBoundary)
-        XCTAssertFalse(fragment.endsAtParagraphBoundary)
+    private struct SQLRow: Codable {
+        let id, text: String
+        let visible: Bool
     }
 
-    private struct SQLGeometry: Codable {
-        let top, bottom, left, right: Double
-        let borderTop, borderBottom, paddingTop, paddingBottom: Double
-        let topLeft, topRight, bottomLeft, bottomRight: Double
-    }
-    private struct SQLRow: Decodable {
-        let id, group, text, start, end: String
-        let geometry: SQLGeometry
-    }
     private struct SQLGroupResult: Encodable {
         let phase: String
         let index: Int
         let groupID: String
-        let textMatches: Bool
-        let expectedLines: Int
         let issues: [String]
-        let lines: [SQLGeometry]
     }
 
-    private func sqlRows(_ view: MilkdownWebView) throws -> [SQLRow] {
-        let value = try XCTUnwrap(MilkdownTestSupport.script(view, """
-            Array.from(document.querySelectorAll('.ProseMirror [data-kind=code]'), node => {
-              const content = node.querySelector('.wf-block-content');
-              const css = getComputedStyle(content), r = content.getBoundingClientRect();
-              const plain = content.cloneNode(true);
-              plain.querySelectorAll('.wf-empty-run, .wf-ghost').forEach(placeholder => placeholder.remove());
-              const px = name => parseFloat(css[name]);
-              return {id:node.getAttribute('data-block-id') || '',
-                group:node.getAttribute('data-code-group') || '', text:plain.textContent,
-                start:node.getAttribute('data-code-start') || '', end:node.getAttribute('data-code-end') || '',
-                geometry:{top:r.top, bottom:r.bottom, left:r.left, right:r.right,
-                  borderTop:px('borderTopWidth'), borderBottom:px('borderBottomWidth'),
-                  paddingTop:px('paddingTop'), paddingBottom:px('paddingBottom'),
-                  topLeft:px('borderTopLeftRadius'), topRight:px('borderTopRightRadius'),
-                  bottomLeft:px('borderBottomLeftRadius'), bottomRight:px('borderBottomRightRadius')}};
+    private func sqlRows(_ view: TipTapCompactWebView) throws -> [SQLRow] {
+        let result = try XCTUnwrap(TipTapTaskTestSupport.script(view, """
+            Array.from(document.querySelectorAll('.note-code'), card => {
+              const code = card.querySelector('pre code'), rect = card.getBoundingClientRect();
+              const pos = document.querySelector('.note-body').editor.view.posAtDOM(code, 0);
+              const node = document.querySelector('.note-body').editor.state.doc.resolve(pos).parent;
+              return {id:node.attrs.id, text:node.textContent, visible:rect.height > 0 && rect.width > 0};
             })
             """))
-        return try JSONDecoder().decode([SQLRow].self, from: JSONSerialization.data(withJSONObject: value))
+        return try JSONDecoder().decode([SQLRow].self, from: JSONSerialization.data(withJSONObject: result))
     }
 
     @discardableResult
-    private func assertSQLGroups(_ view: MilkdownWebView, document: NativeDocument, expected: [String], phase: String,
-                                 file: StaticString = #filePath, line: UInt = #line) throws -> [SQLGroupResult] {
+    private func assertSQLGroups(_ view: TipTapCompactWebView, document: NativeDocument, expected: [String],
+                                 phase: String, file: StaticString = #filePath, line: UInt = #line) throws -> [SQLGroupResult] {
         let rows = try sqlRows(view)
-        var groups: [[SQLRow]] = [], blocks: [[DocumentBlock]] = []
-        for row in rows {
-            if groups.last?.last?.group == row.group { groups[groups.count - 1].append(row) }
-            else { groups.append([row]) }
-        }
-        var previousWasCode = false
-        for block in document.blocks {
-            if block.kind == .code {
-                if previousWasCode { blocks[blocks.count - 1].append(block) } else { blocks.append([block]) }
-            }
-            previousWasCode = block.kind == .code
-        }
-        XCTAssertEqual(groups.count, expected.count, "\(phase): DOM group count", file: file, line: line)
-        XCTAssertEqual(blocks.count, expected.count, "\(phase): stored contiguous code groups", file: file, line: line)
-        XCTAssertEqual(Set(rows.map(\.group)).count, expected.count, "\(phase): unique group IDs", file: file, line: line)
-        return (0..<max(expected.count, groups.count)).map { index in
-            let actual = index < groups.count ? groups[index] : []
-            let stored = index < blocks.count ? blocks[index] : []
-            let text = index < expected.count ? expected[index] : nil
-            let textMatches = text == actual.map(\.text).joined(separator: "\n")
+        let stored = try LegacyQuillToTipTapMigrator.compactDocument(document).children.filter { $0.type == "codeBlock" }
+        XCTAssertEqual(rows.count, expected.count, phase, file: file, line: line)
+        XCTAssertEqual(stored.count, expected.count, phase, file: file, line: line)
+        XCTAssertEqual(Set(rows.map(\.id)).count, rows.count, phase, file: file, line: line)
+        return expected.enumerated().map { index, text in
+            let row = rows.indices.contains(index) ? rows[index] : nil
+            let block = stored.indices.contains(index) ? stored[index] : nil
             var issues: [String] = []
-            func check(_ condition: Bool, _ message: String) {
-                if !condition { issues.append(message) }
-                XCTAssertTrue(condition, "\(phase) SQL \(index + 1): \(message)", file: file, line: line)
-            }
-            check(groups.count == expected.count && blocks.count == expected.count
-                  && Set(rows.map(\.group)).count == expected.count, "Group counts/unique IDs differ")
-            check(!actual.isEmpty && !stored.isEmpty && text != nil, "Missing/unexpected group")
-            check(textMatches, "Text differs from independent SQL source")
-            check(stored.map(\.plainText).joined(separator: "\n") == text, "Stored text differs from SQL source")
-            check(actual.count == stored.count, "DOM/stored line count differs")
-            check(actual.count == text?.components(separatedBy: "\n").count, "SQL line count differs")
-            let groupID = stored.first?.id.uuidString ?? ""
-            for (offset, row) in actual.enumerated() {
-                let g = row.geometry, first = offset == 0, last = offset == actual.count - 1
-                check(row.group == groupID, "Line \(offset + 1): group is not first block UUID")
-                check(offset < stored.count && row.id == stored[offset].id.uuidString, "Line \(offset + 1): block ID changed")
-                check(row.start == String(first) && row.end == String(last), "Line \(offset + 1): start/end flags")
-                check(g.bottom > g.top && g.right > g.left, "Line \(offset + 1): empty/invisible content rect")
-                check(first ? g.borderTop > 0 && g.paddingTop > 0 && g.topLeft > 0 && g.topRight > 0
-                            : g.borderTop == 0 && g.paddingTop == 0 && g.topLeft == 0 && g.topRight == 0,
-                      "Line \(offset + 1): top border/padding/radius")
-                check(last ? g.borderBottom > 0 && g.paddingBottom > 0 && g.bottomLeft > 0 && g.bottomRight > 0
-                           : g.borderBottom == 0 && g.paddingBottom == 0 && g.bottomLeft == 0 && g.bottomRight == 0,
-                      "Line \(offset + 1): bottom border/padding/radius")
-                if offset > 0 {
-                    let previous = actual[offset - 1].geometry
-                    check(abs(g.top - previous.bottom) <= 0.5, "Line \(offset + 1): content gap/overlap exceeds 0.5 CSS px")
-                    check(abs(g.left - previous.left) <= 0.5 && abs(g.right - previous.right) <= 0.5,
-                          "Line \(offset + 1): content edges are misaligned")
-                }
-            }
-            return SQLGroupResult(phase: phase, index: index + 1, groupID: actual.first?.group ?? "",
-                textMatches: textMatches, expectedLines: text?.components(separatedBy: "\n").count ?? 0,
-                issues: issues, lines: actual.map(\.geometry))
+            if row?.text != text || block?.string != text { issues.append("SQL text differs") }
+            if row?.id != block?.id?.uuidString { issues.append("Code block ID differs") }
+            if row?.visible != true { issues.append("Code panel has no bounds") }
+            XCTAssertTrue(issues.isEmpty, "\(phase) SQL \(index + 1): \(issues)", file: file, line: line)
+            return SQLGroupResult(phase: phase, index: index, groupID: row?.id ?? "", issues: issues)
         }
     }
 
-    /// Independent regex oracle: CRLF/CR normalization only; never trim SQL or use the production parser.
+    private func sqlScreenshot(_ view: TipTapCompactWebView, to url: URL) async throws {
+        _ = try await view.evaluateJavaScript("document.querySelector('.note-code')?.scrollIntoView({block:'center'})")
+        let image: NSImage = try await withCheckedThrowingContinuation { continuation in
+            view.takeSnapshot(with: nil) { image, error in
+                if let error { continuation.resume(throwing: error) }
+                else { continuation.resume(with: Result { try XCTUnwrap(image) }) }
+            }
+        }
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(data: try XCTUnwrap(image.tiffRepresentation)))
+        try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: url, options: .atomic)
+    }
+
     private func extractSQLFences(_ source: String) throws -> [String] {
         let normalized = source.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
         let regex = try NSRegularExpression(pattern: #"(?im)^[ \t]{0,3}(`{3,}|~{3,})[ \t]*sql[ \t]*\n([\s\S]*?)^[ \t]{0,3}\1[ \t]*(?:\n|$)"#)
@@ -635,25 +520,4 @@ final class NativeAutomationMarkdownRuntimeTests: XCTestCase {
         return url
     }
 
-    private func sqlScreenshot(_ view: MilkdownWebView, to url: URL) async throws {
-        let visible = try MilkdownTestSupport.script(view, """
-            (() => {
-              const rows = Array.from(document.querySelectorAll('.ProseMirror [data-kind=code]'));
-              const first = rows.find(node => node.dataset.codeStart === 'true' && node.dataset.codeEnd === 'false');
-              if (!first) return false;
-              first.querySelector('.wf-block-content').scrollIntoView({block:'center', behavior:'instant'});
-              const r = first.getBoundingClientRect();
-              return r.bottom > 0 && r.top < innerHeight;
-            })()
-            """) as? Bool
-        XCTAssertEqual(visible, true, "Screenshot must show a multiline SQL group")
-        let image: NSImage = try await withCheckedThrowingContinuation { continuation in
-            view.webView.takeSnapshot(with: nil) { image, error in
-                if let error { continuation.resume(throwing: error) }
-                else { continuation.resume(with: Result { try XCTUnwrap(image) }) }
-            }
-        }
-        let bitmap = try XCTUnwrap(NSBitmapImageRep(data: try XCTUnwrap(image.tiffRepresentation)))
-        try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: url, options: .atomic)
-    }
 }

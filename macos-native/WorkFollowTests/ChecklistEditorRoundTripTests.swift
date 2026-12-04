@@ -51,19 +51,4 @@ final class ChecklistEditorRoundTripTests: XCTestCase {
         XCTAssertNotEqual(typed.blocks[1].id, document.blocks[0].id)
     }
 
-    func testDocumentTextCodecDecodeKeepsMetadataThroughAnAttributedEdit() {
-        let document = NativeDocument(blocks: [
-            DocumentBlock(kind: .checklist(false), runs: [DocumentRun(text: "第一项")], checklist: meta),
-            DocumentBlock(kind: .checklist(false), runs: [DocumentRun(text: "第二项")])
-        ])
-        let rendered = NSMutableAttributedString(attributedString: DocumentTextCodec.render(document))
-        let range = (rendered.string as NSString).range(of: "第一项")
-        rendered.replaceCharacters(in: range, with: "第一项改")
-
-        let decoded = DocumentTextCodec.decode(rendered, preserving: document)
-
-        XCTAssertEqual(decoded.blocks[0].checklist, meta)
-        XCTAssertEqual(decoded.blocks[0].runs.map(\.text).joined(), "第一项改")
-        XCTAssertNil(decoded.blocks[1].checklist)
-    }
 }

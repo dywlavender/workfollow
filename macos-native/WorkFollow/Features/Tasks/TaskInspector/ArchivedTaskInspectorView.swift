@@ -5,6 +5,8 @@ import SwiftUI
 struct ArchivedTaskInspectorView: View {
     let task: Task
     let showsBack: Bool
+    var directory = NativePreviewRepository.directory
+    var onOpenLink: ((URL) -> Bool)? = nil
     let onClose: () -> Void
 
     var body: some View {
@@ -19,21 +21,18 @@ struct ArchivedTaskInspectorView: View {
                 Image(systemName: "archivebox").foregroundStyle(WFColors.secondaryText)
             }.padding(20)
             Divider()
-            ArchivedTaskDocument(task: task)
-                .compactScrollbars()
-        }
-    }
-}
-
-private struct ArchivedTaskDocument: View {
-    let task: Task
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(task.title).font(.system(size: 22, weight: .medium)).padding(.horizontal, 20).padding(.top, 20)
-            DocumentEditor(documentID: task.id, document: task.document,
-                onDocumentChange: { _ in }, onEscape: { .keepInspector }, onEditingChanged: { _ in },
-                profile: DocumentProfile(paragraphSpacing: 0), readOnly: true)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(task.title).font(.system(size: 22, weight: .medium)).padding(.top, 20)
+                    TipTapCompactEditorView(documentID: task.id, document: task.document,
+                        options: .init(label: "归档任务正文", contentSized: true), readOnly: true,
+                        directory: directory, onOpenLink: onOpenLink)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 20)
+                .padding(.bottom, 20)
+            }
+            .compactScrollbars()
         }
     }
 }

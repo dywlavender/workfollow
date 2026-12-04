@@ -48,6 +48,8 @@ private final class MinutesTestClock {
 
 @MainActor
 final class MeetingMinutesSchedulingTests: XCTestCase {
+    private let automaticInterval: TimeInterval = 30 * 60
+
     private func directory() throws -> URL {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("meeting-minutes-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -59,7 +61,8 @@ final class MeetingMinutesSchedulingTests: XCTestCase {
             if await condition() { return }
             try await _Concurrency.Task.sleep(nanoseconds: 5_000_000)
         }
-        XCTFail("Minutes generation did not settle")
+        throw NSError(domain: "MeetingMinutesSchedulingTests", code: 1,
+                      userInfo: [NSLocalizedDescriptionKey: "Minutes generation did not settle"])
     }
 
     func testManualMinutesButtonIsVisibleAndTriggersTheSharedGenerationSlot() async throws {
@@ -103,7 +106,7 @@ final class MeetingMinutesSchedulingTests: XCTestCase {
         }
     }
 
-    func testAutomaticRegenerationWaitsFiveMinutesAndUsesAllFinalizedSpeech() async throws {
+    func testAutomaticRegenerationWaitsThirtyMinutesAndUsesAllFinalizedSpeech() async throws {
         let ai = ControlledMinutesAI(), clock = MinutesTestClock()
         let store = MeetingStore(directory: try directory(), ai: ai, minutesTimer: clock.publisher)
         store.create(); let id = try XCTUnwrap(store.selectedID)
@@ -111,7 +114,7 @@ final class MeetingMinutesSchedulingTests: XCTestCase {
         store.appendTranscriptForTesting("周五交付", speaker: "B")
         store.startAutomaticMinutes(for: id)
 
-        clock.advance(by: 299)
+        clock.advance(by: automaticInterval - 1)
         XCTAssertFalse(store.updatingMinutes)
         let before = await ai.calls(); XCTAssertTrue(before.isEmpty)
         clock.advance(by: 1)
@@ -123,7 +126,7 @@ final class MeetingMinutesSchedulingTests: XCTestCase {
         try await wait { !store.updatingMinutes }
         XCTAssertEqual(store.selected?.summarizedLineCount, 2)
 
-        clock.advance(by: 299)
+        clock.advance(by: automaticInterval - 1)
         XCTAssertFalse(store.updatingMinutes)
         clock.advance(by: 1)
         try await wait { await ai.calls().count == 2 }
@@ -131,7 +134,7 @@ final class MeetingMinutesSchedulingTests: XCTestCase {
         XCTAssertEqual(calls[0].1.map(\.text), ["周一讨论", "周五交付"])
         XCTAssertEqual(calls[1].1.map(\.text), ["周一讨论", "周五交付", "新增验收要求"])
         XCTAssertTrue(calls.allSatisfy { $0.0.isEmpty })
-        XCTAssertTrue(clock.intervals.allSatisfy { $0 == 300 })
+        XCTAssertTrue(clock.intervals.allSatisfy { $0 == automaticInterval })
         await ai.complete()
         try await wait { !store.updatingMinutes }
         XCTAssertEqual(store.selected?.summarizedLineIDs, store.selected?.transcript.map(\.id))
@@ -142,18 +145,18 @@ final class MeetingMinutesSchedulingTests: XCTestCase {
         let store = MeetingStore(directory: try directory(), ai: ai, minutesTimer: clock.publisher)
         store.create(); store.appendTranscriptForTesting("明确决议", speaker: "A")
         store.startAutomaticMinutes(for: try XCTUnwrap(store.selectedID))
-        clock.advance(by: 299)
+        clock.advance(by: automaticInterval - 1)
         store.updateMinutesNow()
         store.updateMinutesNow()
         XCTAssertTrue(store.updatingMinutes)
         try await wait { await ai.calls().count == 1 }
-        clock.advance(by: 600)
+        clock.advance(by: automaticInterval * 2)
         let busyCalls = await ai.calls(); XCTAssertEqual(busyCalls.count, 1)
         await ai.complete()
         try await wait { !store.updatingMinutes }
         let completedCalls = await ai.calls(); XCTAssertEqual(completedCalls.count, 1)
 
-        clock.advance(by: 299)
+        clock.advance(by: automaticInterval - 1)
         XCTAssertFalse(store.updatingMinutes)
         clock.advance(by: 1)
         try await wait { await ai.calls().count == 2 }
@@ -167,14 +170,14 @@ final class MeetingMinutesSchedulingTests: XCTestCase {
         store.create(); let recording = try XCTUnwrap(store.selectedID)
         store.appendTranscriptForTesting("正在录音的会议", speaker: "A")
         store.startAutomaticMinutes(for: recording)
-        clock.advance(by: 300)
+        clock.advance(by: automaticInterval)
         try await wait { await ai.calls().count == 1 }
 
         store.create(); let other = try XCTUnwrap(store.selectedID)
         store.appendTranscriptForTesting("另一场历史会议", speaker: "B")
         XCTAssertFalse(store.canGenerateMinutes(for: try XCTUnwrap(store.selected)))
         store.updateMinutesNow()
-        clock.advance(by: 900)
+        clock.advance(by: automaticInterval * 3)
         let busyCalls = await ai.calls(); XCTAssertEqual(busyCalls.count, 1)
         await ai.complete("录音会议的纪要")
         try await wait { !store.updatingMinutes }
@@ -182,7 +185,7 @@ final class MeetingMinutesSchedulingTests: XCTestCase {
         XCTAssertEqual(store.meetings.first { $0.id == other }?.minutes, "")
         XCTAssertTrue(store.canGenerateMinutes(for: try XCTUnwrap(store.selected)))
 
-        clock.advance(by: 300)
+        clock.advance(by: automaticInterval)
         try await wait { await ai.calls().count == 2 }
         let calls = await ai.calls()
         XCTAssertEqual(calls[1].1.map(\.text), ["正在录音的会议"])
@@ -195,12 +198,12 @@ final class MeetingMinutesSchedulingTests: XCTestCase {
         let store = MeetingStore(directory: try directory(), ai: ai, minutesTimer: clock.publisher)
         store.create(); store.appendTranscriptForTesting("会议内容", speaker: "A")
         store.startAutomaticMinutes(for: try XCTUnwrap(store.selectedID))
-        clock.advance(by: 300)
+        clock.advance(by: automaticInterval)
         try await wait { await ai.calls().count == 1 }
         store.stopRecording()
         await ai.complete()
         try await wait { !store.updatingMinutes }
-        clock.advance(by: 900)
+        clock.advance(by: automaticInterval * 3)
         let calls = await ai.calls(); XCTAssertEqual(calls.count, 1)
         XCTAssertFalse(store.updatingMinutes)
     }
@@ -210,13 +213,13 @@ final class MeetingMinutesSchedulingTests: XCTestCase {
         let store = MeetingStore(directory: try directory(), ai: ai, minutesTimer: clock.publisher)
         store.create(); store.appendTranscriptForTesting("已确认对话", speaker: "A")
         store.startAutomaticMinutes(for: try XCTUnwrap(store.selectedID))
-        clock.advance(by: 300)
+        clock.advance(by: automaticInterval)
         try await wait { await ai.calls().count == 1 }
         store.editMinutes("用户在等待中修改的文字")
         await ai.complete("旧请求的输出")
         try await wait { !store.updatingMinutes }
         XCTAssertEqual(store.selected?.minutes, "用户在等待中修改的文字")
-        clock.advance(by: 600)
+        clock.advance(by: automaticInterval * 2)
         let editedCalls = await ai.calls(); XCTAssertEqual(editedCalls.count, 1)
 
         store.updateMinutesNow()
@@ -225,7 +228,7 @@ final class MeetingMinutesSchedulingTests: XCTestCase {
         try await wait { !store.updatingMinutes }
         XCTAssertEqual(store.selected?.minutes, "重新编写的纪要")
         XCTAssertFalse(store.selected?.minutesIsManual ?? true)
-        clock.advance(by: 300)
+        clock.advance(by: automaticInterval)
         try await wait { await ai.calls().count == 3 }
         await ai.complete()
         try await wait { !store.updatingMinutes }
@@ -235,18 +238,18 @@ final class MeetingMinutesSchedulingTests: XCTestCase {
         let ai = ControlledMinutesAI(), clock = MinutesTestClock()
         let store = MeetingStore(directory: try directory(), ai: ai, minutesTimer: clock.publisher)
         store.create(); store.startAutomaticMinutes(for: try XCTUnwrap(store.selectedID))
-        clock.advance(by: 300)
+        clock.advance(by: automaticInterval)
         XCTAssertFalse(store.updatingMinutes)
         XCTAssertFalse(store.canGenerateMinutes(for: try XCTUnwrap(store.selected)))
         let emptyCalls = await ai.calls(); XCTAssertTrue(emptyCalls.isEmpty)
         store.appendTranscriptForTesting("首次对话", speaker: "A")
-        clock.advance(by: 300)
+        clock.advance(by: automaticInterval)
         try await wait { await ai.calls().count == 1 }
         await ai.fail()
         try await wait { !store.updatingMinutes }
         XCTAssertNotNil(store.error)
         XCTAssertTrue(store.canGenerateMinutes(for: try XCTUnwrap(store.selected)))
-        clock.advance(by: 300)
+        clock.advance(by: automaticInterval)
         try await wait { await ai.calls().count == 2 }
         await ai.complete()
         try await wait { !store.updatingMinutes }

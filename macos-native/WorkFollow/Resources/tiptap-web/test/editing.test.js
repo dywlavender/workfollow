@@ -1,0 +1,223 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { Schema } from '@tiptap/pm/model';
+import { EditorState, TextSelection } from '@tiptap/pm/state';
+import { history, undo } from '@tiptap/pm/history';
+import { adjustBlockIndent, clearFormatting, convertBlock, currentBlock, currentParagraphStyle, findMatches, indentableBackspaceOrEnter, indentCode, moveParagraph, noteRuleEnter, pasteMatchingStyle, setParagraphStyle } from '../src/editing.js';
+import { applyBlockBatch, moveSelectedBlocks, multiBlockPlugin, selectBlocks } from '../src/multi-select.js';
+import { reattachSourceMetadata } from '../src/source-mode.js';
+
+const attrs = { id: { default: null }, bg: { default: null } };
+const textBlockAttrs = { ...attrs, nativeIndent: { default: null }, align: { default: null } };
+const schema = new Schema({
+  nodes: {
+    doc: { content: 'noteTitle block+' }, noteTitle: { content: 'inline*', attrs },
+    paragraph: { content: 'inline*', group: 'block', attrs: textBlockAttrs }, heading: { content: 'inline*', group: 'block', attrs: { ...textBlockAttrs, level: { default: 1 } } },
+    bulletList: { content: 'listItem+', group: 'block', attrs }, listItem: { content: 'paragraph block*' },
+    orderedList: { content: 'listItem+', group: 'block', attrs },
+    taskList: { content: 'taskItem+', group: 'block', attrs },
+    taskItem: { content: 'paragraph block*', attrs: { checked: { default: false } } },
+    codeBlock: { content: 'text*', group: 'block', code: true, marks: '', attrs },
+    callout: { content: 'block+', group: 'block', attrs: { ...attrs, kind: { default: 'note' } } },
+    toggle: { content: 'block+', group: 'block', attrs },
+    columns: { content: 'column column', group: 'block', attrs },
+    column: { content: 'block+' },
+    wikiLink: { inline: true, group: 'inline', atom: true, attrs: { href: { default: '' } } },
+    text: { group: 'inline' },
+  },
+  marks: { bold: {} },
+});
+function block(type, text, id) {
+  return schema.node(type, { id }, text ? schema.text(text) : null);
+}
+const paragraph = (text, id) => block('paragraph', text, id);
+const title = block('noteTitle', '笔记');
+const body = (...nodes) => schema.node('doc', null, [title, ...nodes]);
+
+function viewOf(doc, from, to = from, plugins = []) {
+  return {
+    editable: true,
+    state: EditorState.create({ schema, doc, selection: TextSelection.create(doc, from, to), plugins: [history(), ...plugins] }),
+    dispatch(tr) { this.state = this.state.apply(tr); },
+    focus() {},
+  };
+}
+const children = node => Array.from({ length: node.childCount }, (_, index) => node.child(index));
+
+test('block and list moves preserve the title, ids, and selected characters', () => {
+  const first = paragraph('第一块', 'first'), second = paragraph('第二块内容', 'second');
+  const view = viewOf(body(first, second), title.nodeSize + first.nodeSize + 2, title.nodeSize + first.nodeSize + 4);
+  assert.equal(moveParagraph(view, -1), true);
+  assert.deepEqual(children(view.state.doc).map(node => node.attrs.id), [null, 'second', 'first']);
+  assert.equal(view.state.doc.textBetween(view.state.selection.from, view.state.selection.to), '二块');
+  assert.equal(moveParagraph(view, -1), false);
+  const list = schema.node('bulletList', null, [first, second].map(node => schema.node('listItem', null, node)));
+  const listView = viewOf(body(list), title.nodeSize + 3);
+  assert.equal(moveParagraph(listView, 1), true);
+  assert.deepEqual(children(listView.state.doc.lastChild).map(item => item.firstChild.attrs.id), ['second', 'first']);
+});
+
+test('moving nonadjacent blocks keeps their relative order and undoes them together', () => {
+  const first = paragraph('甲', 'first'), second = paragraph('乙', 'second'), third = paragraph('丙', 'third');
+  const doc = body(first, second, third);
+  const view = viewOf(doc, title.nodeSize + 1, title.nodeSize + 1, [multiBlockPlugin]);
+  const positions = [title.nodeSize, title.nodeSize + first.nodeSize, title.nodeSize + first.nodeSize + second.nodeSize];
+  selectBlocks(view, new Set([positions[0], positions[2]]));
+  assert.equal(moveSelectedBlocks(view, doc.content.size, doc), true);
+  assert.deepEqual(children(view.state.doc).slice(1).map(node => node.attrs.id), ['second', 'first', 'third']);
+  assert.equal(undo(view.state, tr => view.dispatch(tr)), true);
+  assert.ok(view.state.doc.eq(doc));
+  selectBlocks(view, new Set(positions));
+  assert.equal(applyBlockBatch(view, 'delete'), true);
+  assert.equal(view.state.doc.childCount, 2);
+  assert.equal(view.state.doc.lastChild.textContent, '');
+  assert.equal(undo(view.state, tr => view.dispatch(tr)), true);
+  assert.ok(view.state.doc.eq(doc));
+});
+
+test('plain paste keeps marks and does not interpret Markdown', () => {
+  const p = schema.node('paragraph', null, schema.text('原文', [schema.marks.bold.create()]));
+  const view = viewOf(body(p), title.nodeSize + 2);
+  pasteMatchingStyle(view, '**内容**\r\n下一行');
+  assert.equal(view.state.doc.child(1).textContent, '原**内容**');
+  assert.equal(view.state.doc.child(2).textContent, '下一行文');
+  assert.equal(view.state.doc.child(1).firstChild.marks[0].type.name, 'bold');
+  assert.equal(undo(view.state, tr => view.dispatch(tr)), true);
+  assert.equal(view.state.doc.lastChild.textContent, '原文');
+});
+
+test('search respects punctuation, case and atom offsets', () => {
+  const p = schema.node('paragraph', null, [schema.text('Alpha. '), schema.node('wikiLink'), schema.text(' alpha.')]);
+  const doc = body(p);
+  const matches = findMatches(doc, 'alpha.', false);
+  assert.equal(matches.length, 2);
+  assert.deepEqual(matches.map(({ from, to }) => doc.textBetween(from, to)), ['Alpha.', 'alpha.']);
+  assert.equal(findMatches(doc, 'alpha.', true).length, 1);
+  assert.equal(findMatches(doc, 'Alpha?', false).length, 0);
+});
+
+test('block conversion keeps nested text and survives undo', () => {
+  const nested = schema.node('callout', { id: 'box', bg: 'blue' }, [paragraph('甲'), paragraph('乙')]);
+  const view = viewOf(body(nested), title.nodeSize + 2);
+  assert.equal(convertBlock(view, currentBlock(view), 'taskList'), true);
+  assert.equal(view.state.doc.lastChild.attrs.bg, 'blue');
+  assert.deepEqual(children(view.state.doc.lastChild).map(item => item.textContent), ['甲', '乙']);
+  undo(view.state, tr => view.dispatch(tr));
+  assert.ok(view.state.doc.lastChild.eq(nested));
+});
+
+test('paragraph styles keep the enclosing column, card and adjacent list item', () => {
+  const list = schema.node('bulletList', null, ['甲', '乙'].map(text => schema.node('listItem', null, paragraph(text))));
+  const card = schema.node('callout', { id: 'card' }, [list, paragraph('丙', 'third')]);
+  const column = child => schema.node('column', null, child);
+  const columns = schema.node('columns', { id: 'cols' }, [column(card), column(paragraph('右栏'))]);
+  const doc = body(columns);
+  let start;
+  doc.descendants((node, pos) => { if (node.isTextblock && node.textContent === '乙') start = pos + 1; });
+  const view = viewOf(doc, start);
+  assert.equal(currentParagraphStyle(view.state.selection).format, 'bulletList');
+  assert.equal(setParagraphStyle(view, 'h2'), true);
+  const result = view.state.doc.lastChild.firstChild.firstChild;
+  assert.equal(result.attrs.id, 'card');
+  assert.equal(result.child(0).firstChild.textContent, '甲');
+  assert.equal(result.child(1).type.name, 'heading');
+  assert.equal(result.child(1).attrs.level, 2);
+  assert.equal(result.child(1).textContent, '乙');
+  assert.equal(result.child(2).textContent, '丙');
+  assert.equal(view.state.doc.lastChild.lastChild.textContent, '右栏');
+  assert.equal(undo(view.state, tr => view.dispatch(tr)), true);
+  assert.ok(view.state.doc.eq(doc));
+});
+
+test('clear formatting resets selected text and block styles in a single undo', () => {
+  const heading = schema.node('heading', { id: 'head', bg: 'teal', align: 'center', nativeIndent: 2, level: 2 },
+    schema.text('标题', [schema.marks.bold.create()]));
+  const unselected = schema.node('paragraph', { bg: 'red' }, schema.text('其他'));
+  const doc = body(schema.node('toggle', { id: 'toggle' }, [heading, unselected]));
+  const start = title.nodeSize + 2;
+  const view = viewOf(doc, start, start + heading.content.size);
+  assert.equal(clearFormatting(view), true);
+  const container = view.state.doc.lastChild;
+  assert.equal(container.attrs.id, 'toggle');
+  assert.equal(container.firstChild.type.name, 'paragraph');
+  assert.deepEqual({ ...container.firstChild.attrs }, { id: 'head', bg: null, nativeIndent: null, align: null });
+  assert.equal(container.firstChild.firstChild.marks.length, 0);
+  assert.ok(container.lastChild.eq(unselected));
+  assert.equal(undo(view.state, tr => view.dispatch(tr)), true);
+  assert.ok(view.state.doc.eq(doc));
+});
+
+test('converting to a list removes paragraph indentation and code Tab keeps multiline indentation local', () => {
+  const indented = schema.node('paragraph', { nativeIndent: 3 }, schema.text('甲'));
+  const view = viewOf(body(indented), title.nodeSize + 1);
+  assert.equal(setParagraphStyle(view, 'taskList'), true);
+  assert.equal(view.state.doc.lastChild.firstChild.firstChild.attrs.nativeIndent, null);
+  const code = block('codeBlock', '甲\n乙\n丙');
+  const codeView = viewOf(body(code), title.nodeSize + 1, title.nodeSize + 4);
+  assert.equal(indentCode(codeView, 1), true);
+  assert.equal(codeView.state.doc.lastChild.textContent, '  甲\n  乙\n丙');
+  assert.equal(indentCode(codeView, -1), true);
+  assert.equal(codeView.state.doc.lastChild.textContent, code.textContent);
+});
+
+test('edited source keeps matched block identities after insertion', () => {
+  const old = body(paragraph('甲', 'a'), paragraph('乙', 'b'));
+  const next = body(paragraph('新'), paragraph('甲'), paragraph('乙'));
+  assert.deepEqual(children(reattachSourceMetadata(old, next)).map(node => node.attrs.id), [null, null, 'a', 'b']);
+});
+
+test('each list conversion keeps the block link target and background through serialization', () => {
+  for (const format of ['bulletList', 'orderedList', 'taskList']) {
+    const source = schema.node('paragraph', { id: 'block', bg: 'blue' }, schema.text('验收记录'));
+    const view = viewOf(body(source), title.nodeSize + 2);
+    assert.equal(convertBlock(view, currentBlock(view), format), true);
+    const restored = schema.nodeFromJSON(view.state.doc.toJSON());
+    restored.check();
+    assert.equal(restored.lastChild.type.name, format);
+    assert.deepEqual({ ...restored.lastChild.attrs }, { id: 'block', bg: 'blue' });
+  }
+});
+
+test('Return converts bare and quoted alert markers into editable cards', () => {
+  for (const [marker, kind] of [['[!NOTE]', 'note'], ['> [!tip]', 'tip']]) {
+    const doc = body(paragraph(marker));
+    const view = viewOf(doc, title.nodeSize + 1 + marker.length);
+    assert.equal(noteRuleEnter(view), true);
+    const card = view.state.doc.lastChild;
+    assert.equal(card.type.name, 'callout');
+    assert.equal(card.attrs.kind, kind);
+    assert.equal(card.textContent, '');
+    assert.equal(view.state.selection.$from.parent, card.firstChild);
+    assert.equal(undo(view.state, tr => view.dispatch(tr)), true);
+    assert.ok(view.state.doc.eq(doc));
+  }
+  const marker = '[!WARNING]';
+  const code = viewOf(body(block('codeBlock', marker)), title.nodeSize + 1 + marker.length);
+  assert.equal(noteRuleEnter(code), false);
+  const list = schema.node('bulletList', null, schema.node('listItem', null, paragraph(marker)));
+  const listView = viewOf(body(list), title.nodeSize + 3 + marker.length);
+  assert.equal(noteRuleEnter(listView), false);
+});
+
+test('block indent adjusts paragraphs across selection, clamps range, and outdents on Backspace/Enter', () => {
+  const first = paragraph('第一段', 'p1'), second = paragraph('第二段', 'p2');
+  const view = viewOf(body(first, second), title.nodeSize + 2, title.nodeSize + first.nodeSize + 3);
+  assert.equal(adjustBlockIndent(view, 1), true);
+  assert.deepEqual([view.state.doc.child(1).attrs.nativeIndent, view.state.doc.child(2).attrs.nativeIndent], [1, 1]);
+  assert.equal(adjustBlockIndent(view, -1), true);
+  assert.deepEqual([view.state.doc.child(1).attrs.nativeIndent, view.state.doc.child(2).attrs.nativeIndent], [null, null]);
+
+  const indented = schema.node('paragraph', { id: 'p3', nativeIndent: 2 }, schema.text('缩进段落'));
+  const atStart = viewOf(body(indented), title.nodeSize + 1);
+  let prevented = false;
+  assert.equal(indentableBackspaceOrEnter(atStart, { key: 'Backspace', preventDefault() { prevented = true; } }), true);
+  assert.equal(prevented, true);
+  assert.equal(atStart.state.doc.child(1).attrs.nativeIndent, 1);
+
+  const emptyIndented = schema.node('paragraph', { id: 'p4', nativeIndent: 1 });
+  const onEmpty = viewOf(body(emptyIndented), title.nodeSize + 1);
+  prevented = false;
+  assert.equal(indentableBackspaceOrEnter(onEmpty, { key: 'Enter', preventDefault() { prevented = true; } }), true);
+  assert.equal(prevented, true);
+  assert.equal(onEmpty.state.doc.child(1).attrs.nativeIndent, null);
+});

@@ -28,57 +28,12 @@ final class FloatingReadOnlyPreviewTests: XCTestCase {
         return environment
     }
 
-    private func editors(in view: NSView) -> [MilkdownWebView] {
-        ([view as? MilkdownWebView].compactMap { $0 }) + view.subviews.flatMap { editors(in: $0) }
+    private func editors(in view: NSView) -> [TipTapCompactWebView] {
+        ([view as? TipTapCompactWebView].compactMap { $0 }) + view.subviews.flatMap { editors(in: $0) }
     }
 
     private func textFields(in view: NSView) -> [NSTextField] {
         ([view as? NSTextField].compactMap { $0 }) + view.subviews.flatMap { textFields(in: $0) }
-    }
-
-    func testFloatingNoteLeavesRichReadOnlyPreviewInMainPane() throws {
-        let environment = try fixture()
-        let notes = environment.notesWorkspace
-        let id = notes.create()
-        notes.edit(id) {
-            $0.title = "只读预览"
-            $0.document = NativeDocument(blocks: [
-                DocumentBlock(kind: .heading(1), runs: [DocumentRun(text: "标题")]),
-                DocumentBlock(kind: .quote, runs: [DocumentRun(text: "引用")]),
-                DocumentBlock(kind: .paragraph, runs: [DocumentRun(text: "正文")]),
-            ])
-        }
-        environment.navigation.destination = .notes
-        let host = NSHostingView(rootView: NotesWorkspaceView(notes: notes,
-            navigation: environment.navigation, tasks: environment.taskWorkspace)
-            .environmentObject(environment).frame(width: 1100, height: 720))
-        let owner = InspectorPanelTestSupport.ownerWindow(for: host, width: 1100, height: 720)
-        defer { FloatingNoteWindowController.shared.close(noteID: id); owner.close() }
-        InspectorPanelTestSupport.settle(owner)
-        XCTAssertTrue(editors(in: host).contains { !$0.isReadOnly && $0.documentIdentity == id })
-
-        FloatingNoteWindowController.shared.open(noteID: id)
-        InspectorPanelTestSupport.settle(owner)
-        let preview = try MilkdownTestSupport.editor(in: host, readOnly: true)
-        XCTAssertEqual(preview.document.plainText, "标题\n引用\n正文", "预览必须是富文本投影，不是 plainText")
-        XCTAssertEqual(try MilkdownTestSupport.script(preview, "document.querySelector('[data-wf-block]').dataset.kind") as? String, "heading")
-        XCTAssertEqual(preview.document.blocks[1].kind, .quote)
-        XCTAssertFalse(editors(in: host).contains { !$0.isReadOnly && $0.documentIdentity == id })
-
-        try MilkdownTestSupport.select(preview, NSRange(location: 0, length: 2))
-        XCTAssertEqual(try MilkdownTestSupport.script(preview, "document.getElementById('wf-selection').hidden") as? Bool, true)
-
-        // 浮窗里的编辑要实时反映到原编辑栏的只读预览。
-        let floating = try XCTUnwrap(FloatingEditorWindowController.shared.panel(for: .note(id)))
-        InspectorPanelTestSupport.settle(floating)
-        let floatingEditor = try MilkdownTestSupport.editor(in: try XCTUnwrap(floating.contentView))
-        try MilkdownTestSupport.command(floatingEditor, "focusEnd")
-        try MilkdownTestSupport.command(floatingEditor, "insertText", ["text": "新增"])
-        InspectorPanelTestSupport.settle(owner)
-        let refreshed = try MilkdownTestSupport.editor(in: host, readOnly: true)
-        try MilkdownTestSupport.wait("只读正文未跟随浮窗更新") { refreshed.document.plainText.contains("新增") }
-        XCTAssertTrue(refreshed.document.plainText.contains("新增"), "预览应跟随浮窗内容更新")
-        XCTAssertFalse(!refreshed.isReadOnly)
     }
 
     func testFloatingTaskLeavesRichReadOnlyPreviewAndFreezesTitle() throws {
@@ -99,16 +54,16 @@ final class FloatingReadOnlyPreviewTests: XCTestCase {
 
         StickyNoteWindowController.shared.open(taskID: id)
         InspectorPanelTestSupport.settle(owner)
-        let preview = try MilkdownTestSupport.editor(in: host, readOnly: true)
+        let preview = try TipTapTaskTestSupport.editor(in: host, readOnly: true)
         XCTAssertEqual(preview.document.plainText, "标题\n正文")
-        XCTAssertEqual(try MilkdownTestSupport.script(preview, "document.querySelector('[data-wf-block]').dataset.kind") as? String, "heading")
+        XCTAssertEqual(try TipTapTaskTestSupport.script(preview, "document.querySelector('.note-body > h1').textContent") as? String, "标题")
         let readOnlyTitle = try XCTUnwrap(textFields(in: host).first { $0.accessibilityLabel() == "任务标题" })
         XCTAssertFalse(readOnlyTitle.isEditable, "浮窗接管期间标题也不能编辑")
         XCTAssertEqual(readOnlyTitle.stringValue, "浮窗只读")
 
         StickyNoteWindowController.shared.close(taskID: id)
         InspectorPanelTestSupport.settle(owner)
-        _ = try MilkdownTestSupport.editor(in: host, id: id, readOnly: false)
+        _ = try TipTapTaskTestSupport.editor(in: host, id: id, readOnly: false)
         let restoredTitle = try XCTUnwrap(textFields(in: host).first { $0.accessibilityLabel() == "任务标题" })
         XCTAssertTrue(restoredTitle.isEditable)
         XCTAssertTrue(editors(in: host).contains { !$0.isReadOnly && $0.documentIdentity == id })

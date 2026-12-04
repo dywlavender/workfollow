@@ -18,7 +18,9 @@ final class UXWorkflowSurfaceTests: XCTestCase {
         /// 的那个＝本轮渲染真正在屏幕上的锚点；取第一个会点到待拆除的旧副本
         /// （尤其摘要页这类反复重建的分栏）。
         func attachedView(_ identifier: String) -> NSView? {
-            actions[identifier]?.lazy.reversed().compactMap(\.view).first { $0.window != nil }
+            actions[identifier]?.lazy.reversed().compactMap(\.view).first {
+                $0.window != nil && !$0.isHiddenOrHasHiddenAncestor && !$0.visibleRect.isEmpty
+            }
         }
     }
     @MainActor private final class Fixture {
@@ -116,6 +118,10 @@ final class UXWorkflowSurfaceTests: XCTestCase {
         try fixture.click("search.task-" + ids[17].uuidString)
         fixture.settle()
         XCTAssertEqual(environment.taskWorkspace.selectedTaskID, ids[17])
+        try InspectorPanelTestSupport.waitUntil("搜索窗口关闭后才能点击返回搜索") {
+            fixture.window.attachedSheet == nil && fixture.window.isKeyWindow
+        }
+        InspectorPanelTestSupport.settle(fixture.window, duration: 0.20)
         try fixture.click("feedback.destination")
         fixture.settle()
         XCTAssertTrue(environment.commandPalettePresented)

@@ -19,11 +19,11 @@ struct NoteAIPaneView: View {
     let noteTitle: String
     let noteContentIsEmpty: Bool
     let canReplaceBody: Bool
+    var sourceModeActive = false
     @Binding var destination: String
     @Binding var sectionID: String?
-    let makeContext: () -> NoteAIContext
-    let onPrepareDocument: () -> Void
-    let onReplaceBody: (String) -> Void
+    let makeContext: () async -> NoteAIContext?
+    let onReplaceBody: (NoteAIContext, String) async -> Bool
     let onEditDraft: (UUID, UUID, CGRect) -> Void
     let onRevealTasks: ([UUID]) -> Void
     let onOpenNote: (UUID) -> Void
@@ -32,11 +32,24 @@ struct NoteAIPaneView: View {
     @EnvironmentObject private var environment: AppEnvironment
     @Environment(\.workfollowPageCanvasActive) private var pageCanvasActive
     @State private var selectionAdoptError: String?
+    @State private var preparing = false
+    @State private var adoptingSelection = false
+
+    fileprivate static let sourceModeHint = "返回笔记编辑后可发送消息或写回结果。"
 
     var body: some View {
         VStack(spacing: 0) {
             header
             Divider()
+            if sourceModeActive {
+                Text(Self.sourceModeHint)
+                    .font(WFType.caption)
+                    .foregroundStyle(WFColors.secondaryText)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16).padding(.vertical, 8)
+                    .workflowActionAnchor("note.ai.sourceModeHint")
+                Divider()
+            }
             if let historyModel = model.viewingHistory {
                 // 只读回看归档会话：不显示输入区，随时回到当前会话。
                 VStack(spacing: 0) {
@@ -49,7 +62,8 @@ struct NoteAIPaneView: View {
                     }.padding(.horizontal, 16).padding(.vertical, 8)
                     Divider()
                     AIConversationView(model: historyModel, generate: generate,
-                        compact: true, identifierPrefix: "note.ai.history", readOnly: true)
+                        compact: true, identifierPrefix: "note.ai.history",
+                        submissionDisabled: sourceModeActive, readOnly: true)
                         .id(historyModel.record.id)
                         .environment(\.openURL, OpenURLAction { url in
                             environment.openResourceLink(url) ? .handled : .systemAction
@@ -63,12 +77,12 @@ struct NoteAIPaneView: View {
                         compact: true, identifierPrefix: "note.ai",
                         leadingContent: AnyView(VStack(alignment: .leading, spacing: 14) { greeting; actionCards }),
                         artifactContent: { message in AnyView(resultCards(message)) },
-                        submit: sendMessage)
+                        submit: sendMessage, submissionDisabled: sourceModeActive)
                         .id(model.conversation.record.id)
                         .environment(\.openURL, OpenURLAction { url in
                             environment.openResourceLink(url) ? .handled : .systemAction
                         })
-                    if let selectionAdoptError {
+                    if let selectionAdoptError, !sourceModeActive {
                         Text(selectionAdoptError)
                             .font(WFType.caption)
                             .foregroundStyle(WFColors.danger)
@@ -82,6 +96,7 @@ struct NoteAIPaneView: View {
                             Text("已\(lastWrite.kind)到原文").font(WFType.caption).foregroundStyle(WFColors.secondaryText)
                             Button("撤销本次写入") { undoLastWrite() }
                                 .buttonStyle(.plain).font(WFType.caption).foregroundStyle(WFColors.accent)
+                                .disabled(sourceModeActive)
                             Spacer()
                             Button { model.dismissLastWrite() } label: {
                                 Image(systemName: "xmark").font(.system(size: 9, weight: .semibold))
@@ -212,7 +227,7 @@ struct NoteAIPaneView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .disabled(!isAllowed(action) || model.isRunning || model.attachments.isImporting)
+                .disabled(!isAllowed(action) || model.isRunning || model.attachments.isImporting || preparing)
                 .opacity(isAllowed(action) ? 1 : 0.45)
                 .hoverTip(isAllowed(action) ? action.title : disabledTip(action))
                 .workflowActionAnchor(action.workflowAnchor)
@@ -221,6 +236,7 @@ struct NoteAIPaneView: View {
     }
 
     private func isAllowed(_ action: NoteAIAction) -> Bool {
+        guard !sourceModeActive else { return false }
         if !model.attachments.items.isEmpty { return true }
         return switch action {
         case .extract: !noteContentIsEmpty || !noteTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -229,7 +245,8 @@ struct NoteAIPaneView: View {
     }
 
     private func disabledTip(_ action: NoteAIAction) -> String {
-        action == .extract ? "笔记还没有内容" : "笔记还没有正文"
+        if sourceModeActive { return Self.sourceModeHint }
+        return action == .extract ? "笔记还没有内容" : "笔记还没有正文"
     }
 
     @ViewBuilder
@@ -248,8 +265,10 @@ struct NoteAIPaneView: View {
                        model.selectionTarget(for: message) != nil {
                         HStack(spacing: 18) {
                             Button("替换") { adoptSelection(message, artifact.content, inserting: false) }
+                                .disabled(sourceModeActive)
                                 .accessibilityIdentifier("ai.selection.replace").workflowActionAnchor("ai.selection.replace")
                             Button("插入") { adoptSelection(message, artifact.content, inserting: true) }
+                                .disabled(sourceModeActive)
                                 .accessibilityIdentifier("ai.selection.insert").workflowActionAnchor("ai.selection.insert")
                             Button("复制") {
                                 NSPasteboard.general.clearContents()
@@ -257,7 +276,7 @@ struct NoteAIPaneView: View {
                             }
                             Spacer()
                         }.buttonStyle(.plain).foregroundStyle(WFColors.accent)
-                            .disabled(model.isRunning)
+                            .disabled(model.isRunning || adoptingSelection)
                     }
                 }
             }
@@ -267,11 +286,12 @@ struct NoteAIPaneView: View {
                     NoteAITaskExchangeView(exchange: exchange, session: session,
                         destination: $destination, sectionID: $sectionID, tasks: tasks,
                         onEditDraft: { draftID, rect in onEditDraft(exchange.id, draftID, rect) },
-                        onReveal: onRevealTasks,
+                        onReveal: onRevealTasks, retryDisabled: sourceModeActive,
                         onRetry: { model.retry(messageID: message.id, using: generate) })
                 } else if let session = exchange.rewriteSession {
                     NoteAIRewriteExchangeView(exchange: exchange, session: session,
-                        canReplaceBody: canReplaceBody, onReplaceBody: onReplaceBody, onOpenNote: onOpenNote,
+                        canReplaceBody: canReplaceBody, sourceModeActive: sourceModeActive,
+                        onReplaceBody: onReplaceBody, onOpenNote: onOpenNote,
                         onRetry: { model.retry(messageID: message.id, using: generate) })
                 }
             }
@@ -282,7 +302,10 @@ struct NoteAIPaneView: View {
     /// 快照、动作行随之收起，并给出「撤销本次写入」入口；原文已变或已切
     /// 笔记时明确报错，快照保留。
     private func adoptSelection(_ message: AIConversationMessage, _ text: String, inserting: Bool) {
+        guard !sourceModeActive, !adoptingSelection else { return }
+        adoptingSelection = true
         _Concurrency.Task { @MainActor in
+            defer { adoptingSelection = false }
             guard let target = model.selectionTarget(for: message) else {
                 selectionAdoptError = "这条结果的原文快照已失效，请重新选中文字后生成。"
                 return
@@ -299,6 +322,7 @@ struct NoteAIPaneView: View {
 
     /// 撤销最近一次写入：写入之后原文又有改动时引导用户手动 ⌘Z。
     private func undoLastWrite() {
+        guard !sourceModeActive else { return }
         _Concurrency.Task { @MainActor in
             if await model.undoLastWriteAsync() {
                 selectionAdoptError = nil
@@ -310,14 +334,26 @@ struct NoteAIPaneView: View {
 
     private func start(_ action: NoteAIAction) {
         guard !model.isRunning, isAllowed(action) else { return }
-        onPrepareDocument()
-        model.ask(action, context: makeContext(), using: generate)
+        prepareContext { model.ask(action, context: $0, using: generate) }
     }
 
     private func sendMessage() {
         guard model.canSend else { return }
-        onPrepareDocument()
-        model.send(context: makeContext(), using: generate)
+        prepareContext { model.send(context: $0, using: generate) }
+    }
+
+    private func prepareContext(_ submit: @escaping (NoteAIContext) -> Void) {
+        guard !sourceModeActive, !preparing else { return }
+        preparing = true
+        _Concurrency.Task { @MainActor in
+            defer { preparing = false }
+            guard let context = await makeContext() else {
+                selectionAdoptError = "笔记正在载入或编辑，请稍后再发送。"
+                return
+            }
+            selectionAdoptError = nil
+            submit(context)
+        }
     }
 
     private var generate: AIConversationModel.Generate {
@@ -336,6 +372,7 @@ private struct NoteAITaskExchangeView: View {
     @ObservedObject var tasks: TaskWorkspaceModel
     let onEditDraft: (UUID, CGRect) -> Void
     let onReveal: ([UUID]) -> Void
+    let retryDisabled: Bool
     let onRetry: () -> Void
 
     @EnvironmentObject private var environment: AppEnvironment
@@ -345,7 +382,7 @@ private struct NoteAITaskExchangeView: View {
         case .loading:
             streaming
         case let .failed(message):
-            AIWorkflowFailureView(message: message, retryAt: session.retryAt, retry: onRetry)
+            AIWorkflowFailureView(message: message, retryAt: session.retryAt, retry: onRetry, retryDisabled: retryDisabled)
                 .padding(12)
                 .background(WFColors.content, in: RoundedRectangle(cornerRadius: 8))
                 .overlay {
@@ -387,6 +424,7 @@ private struct NoteAITaskExchangeView: View {
                 Text("原有内容和任务保持不变").font(WFType.caption)
                     .foregroundStyle(WFColors.secondaryText)
                 Button("重新生成", action: onRetry).font(WFType.caption)
+                    .disabled(retryDisabled)
             }
             .padding(10)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -654,13 +692,15 @@ private struct NoteAIRewriteExchangeView: View {
     @ObservedObject var exchange: NoteAIExchange
     @ObservedObject var session: NoteRewriteSession
     let canReplaceBody: Bool
-    let onReplaceBody: (String) -> Void
+    let sourceModeActive: Bool
+    let onReplaceBody: (NoteAIContext, String) async -> Bool
     let onOpenNote: (UUID) -> Void
     let onRetry: () -> Void
 
     @EnvironmentObject private var environment: AppEnvironment
     @State private var confirmReplace = false
     @State private var saving = false
+    @State private var replacing = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
@@ -668,9 +708,10 @@ private struct NoteAIRewriteExchangeView: View {
             case .loading:
                 streaming
             case let .failed(message):
-                AIWorkflowFailureView(message: message, retryAt: session.retryAt, retry: onRetry)
-                .padding(12)
-                .background(WFColors.content, in: RoundedRectangle(cornerRadius: 8))
+                AIWorkflowFailureView(message: message, retryAt: session.retryAt, retry: onRetry,
+                    retryDisabled: sourceModeActive)
+                    .padding(12)
+                    .background(WFColors.content, in: RoundedRectangle(cornerRadius: 8))
             case .ready:
                 ready
             }
@@ -719,9 +760,9 @@ private struct NoteAIRewriteExchangeView: View {
                     .workflowActionAnchor("note.ai.save")
                 Button("替换正文") { confirmReplace = true }
                     .buttonStyle(.bordered)
-                    .disabled(!canReplaceBody || exchange.didReplaceBody)
+                    .disabled(!canReplaceBody || sourceModeActive || exchange.didReplaceBody || replacing)
                     .workflowActionAnchor("note.ai.replace")
-                    .hoverTip(canReplaceBody ? "用结果覆盖当前笔记正文" : "浮窗编辑中或笔记保留了原始富文本，暂不支持替换")
+                    .hoverTip(replaceHint)
                 Spacer()
                 Button { copy() } label: {
                     Image(systemName: "doc.on.doc").frame(width: 24, height: 24)
@@ -774,9 +815,21 @@ private struct NoteAIRewriteExchangeView: View {
     }
 
     private func replace() {
-        guard canReplaceBody else { return }
-        onReplaceBody(session.draft)
-        exchange.markReplaced()
+        guard canReplaceBody, !sourceModeActive, !replacing else { return }
+        replacing = true
+        _Concurrency.Task { @MainActor in
+            defer { replacing = false }
+            if await onReplaceBody(exchange.context, session.draft) {
+                exchange.markReplaced()
+            } else {
+                exchange.saveError = "原文已改变或已切换笔记。请重新生成，或将结果保存为新笔记。"
+            }
+        }
+    }
+
+    private var replaceHint: String {
+        if sourceModeActive { return NoteAIPaneView.sourceModeHint }
+        return canReplaceBody ? "用结果覆盖当前笔记正文" : "浮窗编辑中或笔记保留了原始富文本，暂不支持替换"
     }
 
     private func copy() {

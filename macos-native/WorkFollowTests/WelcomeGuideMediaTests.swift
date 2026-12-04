@@ -168,7 +168,12 @@ final class WelcomeGuideMediaTests: XCTestCase {
 
         func animatingImage() -> NSImageView? {
             descendants(of: host).compactMap { $0 as? NSImageView }
-                .first { $0.animates && $0.window != nil }
+                .first { view in
+                    view.window != nil && view.image?.representations.contains { representation in
+                        let frames = (representation as? NSBitmapImageRep)?.value(forProperty: .frameCount) as? NSNumber
+                        return (frames?.intValue ?? 0) > 1
+                    } == true
+                }
         }
 
         func descendants(of view: NSView) -> [NSView] {

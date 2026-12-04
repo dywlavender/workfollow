@@ -750,6 +750,7 @@ struct MeetingWorkspaceView: View {
                     }
                     .controlSize(.small)
                     .accessibilityIdentifier("meeting.edit-minutes")
+                    .workflowActionAnchor("meeting.edit-minutes")
                     .help(editingMinutes ? "结束编辑，回到渲染视图" : "编辑 Markdown 源码")
                 }
                 Button(store.updatingMinutes ? "AI 编写中…" : "AI 编写纪要") {

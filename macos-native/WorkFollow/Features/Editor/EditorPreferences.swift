@@ -3,7 +3,7 @@ import Foundation
 /// 编辑器偏好（UserDefaults 单一来源，供设置页与所有编辑器实例共用）。
 ///
 /// 拼写检查：滴答把它做成偏好项（`isContinuousSpellCheckingEnabled`），默认关；
-/// 智能替换不开放——它会破坏 Markdown 字面（见 `NativeTextView.init`）。
+/// 智能替换不开放——它会破坏 Markdown 字面。
 /// 正文字号：只作用于没有单独选字号档位的段落，存量文档按新值重排。
 enum EditorPreferences {
     static let spellCheckingKey = "workfollow.editor.spellChecking"

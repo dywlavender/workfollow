@@ -91,6 +91,11 @@ final class DeferredDocument {
         lock.lock(); defer { lock.unlock() }
         if case .success? = result { return true }; return false
     }
+    var hasResolved: Bool {
+        guard lock.try() else { return false }
+        defer { lock.unlock() }
+        return result != nil
+    }
     var loadError: Error? {
         lock.lock(); defer { lock.unlock() }
         if case .failure(let error)? = result { return error }; return nil

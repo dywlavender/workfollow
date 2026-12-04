@@ -92,33 +92,10 @@ final class AIConversationInteractionTests: XCTestCase {
         let deleteID = "ai.chat.delete.\(model.record.id)"
         let delete = try XCTUnwrap(anchors[deleteID])
         try InspectorPanelTestSupport.click(delete.bounds, in: delete, window: window)
-        func dialog(_ title: String) -> NSPanel? {
-            (window.childWindows ?? []).compactMap { $0 as? NSPanel }
-                .first { $0.title == title && $0.isVisible }
+        try await wait("deleted conversation after one click") {
+            environment.aiChat.records.map(\.id) == [secondID]
         }
-        try await wait("delete confirmation") { dialog("删除这段对话？") != nil }
-        let cancelDialog = try XCTUnwrap(dialog("删除这段对话？"))
-        try await wait("cancel button") {
-            guard let anchor = anchors["dialog.button.取消"] else { return false }
-            return anchor.window === cancelDialog && anchor.bounds.width >= 68 && anchor.bounds.height >= 30
-        }
-        InspectorPanelTestSupport.settle(cancelDialog)
-        let cancelButton = try XCTUnwrap(anchors["dialog.button.取消"])
-        try InspectorPanelTestSupport.click(cancelButton.bounds, in: cancelButton, window: cancelDialog)
-        try await wait("cancel deletion") { !cancelDialog.isVisible }
-        XCTAssertEqual(environment.aiChat.records.count, 2)
-        try InspectorPanelTestSupport.click(delete.bounds, in: delete, window: window)
-        try await wait("delete confirmation again") { dialog("删除这段对话？") != nil }
-        let confirmDialog = try XCTUnwrap(dialog("删除这段对话？"))
-        try await wait("confirm button") {
-            guard let anchor = anchors["dialog.button.删除"] else { return false }
-            return anchor.window === confirmDialog && anchor.bounds.width >= 68 && anchor.bounds.height >= 30
-        }
-        InspectorPanelTestSupport.settle(confirmDialog)
-        let confirmButton = try XCTUnwrap(anchors["dialog.button.删除"])
-        try InspectorPanelTestSupport.click(confirmButton.bounds, in: confirmButton, window: confirmDialog)
-        try await wait("confirm dismissed") { !confirmDialog.isVisible }
-        try await wait("deleted conversation") { environment.aiChat.records.count == 1 }
+        XCTAssertNil(anchors["dialog.button.删除"], "删除对话不应弹出确认")
         XCTAssertEqual(environment.aiChat.current.record.id, secondID)
         XCTAssertEqual(environment.aiChat.current.latestResult, "第1轮回复：清楚的虚构文字")
         let sessionFile = environment.aiChat.sessionDirectory.appendingPathComponent("chat")
@@ -236,26 +213,6 @@ final class AIConversationInteractionTests: XCTestCase {
         try await wait("return to live model") { store.current === running }
         XCTAssertEqual(store.current.record.messages.last?.text, "虚构任务仍在执行")
 
-        // The adjacent delete control must retain its own click target. Cancelling
-        // its confirmation must neither select another record nor stop generation.
-        try await openHistory()
-        try await click(deleteID)
-        try await wait("running conversation delete confirmation") {
-            visible("dialog.button.取消") && anchors["dialog.button.取消"]?.window?.title == "删除这段对话？"
-        }
-        let confirmation = try XCTUnwrap(anchors["dialog.button.取消"]?.window)
-        try await wait("laid out cancel button") {
-            guard let button = anchors["dialog.button.取消"] else { return false }
-            return button.window === confirmation && button.bounds.width >= 68 && button.bounds.height >= 30
-        }
-        InspectorPanelTestSupport.settle(confirmation)
-        let cancelButton = try XCTUnwrap(anchors["dialog.button.取消"])
-        try InspectorPanelTestSupport.click(cancelButton.bounds, in: cancelButton, window: confirmation)
-        try await wait("delete cancellation") { !confirmation.isVisible }
-        XCTAssertTrue(store.current === running)
-        XCTAssertTrue(running.isRunning)
-        XCTAssertEqual(store.records.count, 2)
-
         try await openHistory()
         try await click("ai.chat.new")
         try await wait("new while streaming") { store.current.record.id != running.record.id }
@@ -309,104 +266,15 @@ final class AIConversationInteractionTests: XCTestCase {
         try await openHistory()
         XCTAssertFalse(visible(spinnerID), "重新打开历史不应恢复过期转圈")
         XCTAssertFalse(visible(dotID), "查看后蓝点不应恢复")
-    }
-
-    /// 选区 AI 不再弹独立浮窗：结果落在笔记右侧 AI 栏，「替换」写回原选区且可撤销。
-    /// 两轮润色后每条结果各自绑定选区快照：动作按条出现在结果下方，互不覆盖，
-    /// 回写第一轮仍落在第一轮的选区上。真实 Milkdown 编辑器 + 真实窗口 + 真实上下文菜单。
-    func testSelectedTextOpensNoteAIPaneAndReplacementIsUndoable() async throws {
-        let environment = try fixture()
-        let noteID = environment.notesWorkspace.create()
-        environment.notesWorkspace.edit(noteID) { $0.title = "虚构笔记"; $0.document = NativeDocument(plainText: "前文。原句。后文。") }
-        environment.navigation.destination = .notes
-        var anchors: [String: [NSView]] = [:]
-        let host = NSHostingView(rootView: RootShellView(workspace: environment.taskWorkspace, navigation: environment.navigation)
-            .environmentObject(environment)
-            .environment(\.workflowActionObservation, { anchors[$0, default: []].append($1) })
-            .frame(width: 1100, height: 740))
-        let window = InspectorPanelTestSupport.ownerWindow(for: host, width: 1100, height: 740)
-        defer { window.contentView = nil; window.close() }
-        let editor = try await MilkdownTestSupport.editorAsync(in: host, id: noteID)
-        func polish(_ text: String) throws {
-            try MilkdownTestSupport.select(editor, (editor.document.plainText as NSString).range(of: text))
-            try MilkdownTestSupport.script(editor, "document.querySelector('.ProseMirror').dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,clientX:100,clientY:60}))")
-            try MilkdownTestSupport.chooseMenu(editor, title: "AI 润色")
+        try await click(deleteID)
+        try await wait("delete directly from history") {
+            store.records.map(\.id) == [other.record.id] && !visible(rowID)
         }
-        try polish("原句")
-        let model = NoteAIConversationStore.shared.model(for: noteID)
-        try await wait("右栏选区会话") { !model.conversation.record.messages.isEmpty && !model.selectionTargets.isEmpty }
-        XCTAssertNil(AISelectionWindowController.shared.panel, "笔记页的选区 AI 不应再弹独立浮窗")
-        try await wait("AI 栏已展开") { anchors["note.ai.pane"]?.last?.window === window }
-        XCTAssertEqual(model.conversation.submittedSource?.kind, "selection")
-        XCTAssertEqual(model.conversation.submittedSource?.content, "原句")
-        XCTAssertNil(model.conversation.submittedSource?.id, "带 id 会把选区结果误投影成替换整篇正文的卡片")
-        XCTAssertTrue(model.exchanges.isEmpty)
-        try await wait("第一轮生成完成") { !model.isRunning }
-        // SwiftUI 重渲染会重复上报同一按钮，按去重后的对象数判断。
-        try await wait("第一轮替换按钮") { Set((anchors["ai.selection.replace"] ?? []).map(ObjectIdentifier.init)).count >= 1 }
-
-        // 第二轮换一段选区再润色：两条结果各自绑定快照，动作各自成组、互不覆盖。
-        try polish("后文")
-        try await wait("第二轮生成完成") {
-            !model.isRunning && model.conversation.latestWritingResult == "第2轮回复：清楚的虚构文字"
-        }
-        try await wait("第二轮替换按钮") { Set((anchors["ai.selection.replace"] ?? []).map(ObjectIdentifier.init)).count >= 2 }
-        let assistantMessages = model.conversation.record.messages.filter { $0.role == .assistant }
-        XCTAssertEqual(assistantMessages.count, 2)
-        let firstTarget = try XCTUnwrap(model.selectionTarget(for: assistantMessages[0]), "第一轮快照仍可解析")
-        let secondTarget = try XCTUnwrap(model.selectionTarget(for: assistantMessages[1]), "第二轮快照仍可解析")
-        XCTAssertTrue(firstTarget !== secondTarget, "两轮各自持有快照")
-
-        // 回写第一轮：仍落在第一轮的选区（原句），不碰第二轮的（后文）。
-        let replace = try XCTUnwrap(anchors["ai.selection.replace"]?.first, "第一轮的动作行")
-        try InspectorPanelTestSupport.click(replace.bounds, in: replace, window: window)
-        try await wait("回写第一轮原选区") { editor.document.plainText == "前文。第1轮回复：清楚的虚构文字。后文。" }
-        // 回写在 JS 应用阶段就可见，消费发生在桥接回包之后，这里等消费落地。
-        try await wait("消费第一轮快照") { model.selectionTarget(for: assistantMessages[0]) == nil }
-        XCTAssertNotNil(model.selectionTarget(for: assistantMessages[1]), "第二轮快照不受影响")
-        try MilkdownTestSupport.command(editor, "undo")
-        XCTAssertEqual(editor.document.plainText, "前文。原句。后文。")
-        model.stop(); model.clearSelectionTargets()
+        XCTAssertNil(anchors["dialog.button.删除"], "删除对话不应弹出确认")
+        XCTAssertTrue(store.current === other)
     }
 
-    func testSelectionContextMenuOffersTranslateWithDistinctPreset() async throws {
-        XCTAssertEqual(MilkdownWebView.selectionIntent(for: "ai.translate"), .translate)
-        XCTAssertEqual(MilkdownWebView.selectionIntent(for: "ai.summarize"), .organize)
-        XCTAssertEqual(MilkdownWebView.selectionIntent(for: "ai.polish"), .polish)
-        let environment = try fixture()
-        let noteID = environment.notesWorkspace.create()
-        environment.notesWorkspace.edit(noteID) { $0.document = NativeDocument(plainText: "前文。原句。后文。") }
-        environment.navigation.destination = .notes
-        var anchors: [String: NSView] = [:]
-        let host = NSHostingView(rootView: RootShellView(workspace: environment.taskWorkspace, navigation: environment.navigation)
-            .environmentObject(environment)
-            .environment(\.workflowActionObservation, { anchors[$0] = $1 })
-            .frame(width: 1100, height: 740))
-        let window = InspectorPanelTestSupport.ownerWindow(for: host, width: 1100, height: 740)
-        defer { window.contentView = nil; window.close() }
-        let editor = try await MilkdownTestSupport.editorAsync(in: host, id: noteID)
-        try MilkdownTestSupport.select(editor, (editor.document.plainText as NSString).range(of: "原句"))
-        try MilkdownTestSupport.script(editor, "document.querySelector('.ProseMirror').dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,clientX:100,clientY:60}))")
-        try MilkdownTestSupport.chooseMenu(editor, title: "AI 翻译")
-        let model = NoteAIConversationStore.shared.model(for: noteID)
-        try await wait("翻译进入右栏") { !model.conversation.record.messages.isEmpty }
-        XCTAssertNil(AISelectionWindowController.shared.panel)
-        XCTAssertEqual(model.conversation.record.messages.first?.text, AIConversationPreset.translate.question,
-                       "翻译入口要携带中英互译问句，而不是润色问句")
-        XCTAssertEqual(model.conversation.submittedSource?.content, "原句")
-        XCTAssertEqual(model.conversation.submittedPreset, .translate)
-        // fixture 返回的是纯文本（模型没按 workfollow-note 结果块的格式回）。
-        // 翻译也必须投影成可采纳文稿，否则右栏不会出现"替换 / 插入"，
-        // 用户拿到的就是一段只能复制、写不回选区的译文。
-        try await wait("翻译结果可采纳") { !model.isRunning && model.conversation.latestWritingResult != nil }
-        XCTAssertEqual(model.conversation.latestWritingResult, "第1轮回复：清楚的虚构文字")
-        try await wait("翻译的替换按钮") { anchors["ai.selection.replace"] != nil }
-        let replace = try XCTUnwrap(anchors["ai.selection.replace"])
-        try InspectorPanelTestSupport.click(replace.bounds, in: replace, window: window)
-        try await wait("翻译回写原选区") { editor.document.plainText == "前文。第1轮回复：清楚的虚构文字。后文。" }
-        try await wait("消费翻译快照") { model.selectionTargets.isEmpty }
-        model.stop(); model.clearSelectionTargets()
-    }
+
 
     // MARK: - 会话窗的收起规则（没有右侧 AI 栏的宿主仍用独立浮窗）
 
@@ -416,19 +284,20 @@ final class AIConversationInteractionTests: XCTestCase {
     private func plainEditorHost() -> (NSHostingView<AnyView>, NSWindow, UUID) {
         let id = UUID()
         let host = NSHostingView(rootView: AnyView(
-            DocumentEditor(documentID: id, document: NativeDocument(plainText: "前文。原句。后文。"),
-                           onDocumentChange: { _ in }, onEscape: { .keepInspector },
-                           onEditingChanged: { _ in })
+            TipTapCompactEditorView(documentID: id, document: NativeDocument(plainText: "前文。原句。后文。"),
+                                    options: .init(taskMode: true, aiSelection: true))
                 .frame(width: 700, height: 400)))
         let window = InspectorPanelTestSupport.ownerWindow(for: host, width: 700, height: 400)
         return (host, window, id)
     }
 
     private func openSelectionConversation(in host: NSView, noteID: UUID) async throws {
-        let editor = try await MilkdownTestSupport.editorAsync(in: host, id: noteID)
-        try MilkdownTestSupport.select(editor, (editor.document.plainText as NSString).range(of: "原句"))
-        try MilkdownTestSupport.script(editor, "document.querySelector('.ProseMirror').dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,clientX:100,clientY:60}))")
-        try MilkdownTestSupport.chooseMenu(editor, title: "AI 润色")
+        let editor = try await TipTapTaskTestSupport.loadedEditor(in: host, id: noteID)
+        try TipTapTaskTestSupport.select(editor, (editor.document.plainText as NSString).range(of: "原句"))
+        let captured = try await editor.call("aiSelectionSnapshot")
+        var packet = try XCTUnwrap(captured as? [String: Any])
+        packet["intent"] = "polish"
+        AISelectionWindowController.shared.present(editor: editor, packet: packet)
         try await wait("AI 润色会话窗未打开") { AISelectionWindowController.shared.panel != nil }
     }
 

@@ -41,7 +41,7 @@ enum WelcomeGuide {
             case .focus: return "打开专注"
             case .meetings: return "打开会议纪要"
             case .notes: return "打开笔记"
-            case .floatingNote: return "新建悬浮笔记"
+            case .floatingNote: return "打开笔记"
             case .allTasks: return "打开所有任务"
             case .summary: return "打开摘要"
             case .commandPalette: return "快速打开"
@@ -155,22 +155,13 @@ enum WelcomeGuide {
                 "会议和任务互相关联，回看时能追到出处。"
              ]),
         Item(section: .explore,
-             title: "📝 笔记：想法和任务放在一起",
+             title: "📝 笔记：记录和整理",
              action: .notes,
-             summary: "想法先记成笔记，需要行动时再转成任务。",
+             summary: "在一页里写作、浏览和整理笔记。",
              steps: [
-                "打开笔记页，新建笔记，支持富文本、清单和附件。",
-                "选中一段文字，可以直接「用所选文字创建任务」。",
-                "笔记和任务可以互相引用，搜索时一起出现。"
-             ]),
-        Item(section: .explore,
-             title: "🪟 悬浮笔记：边看资料边记",
-             action: .floatingNote,
-             summary: "把笔记固定在桌面最上层，一边看 PDF 一边记录。",
-             steps: [
-                "菜单「文件 → 新建悬浮笔记」，或按 ⌥⌘N。",
-                "点击笔记输入内容；鼠标移到 PDF 上滚轮翻页，键盘输入仍在笔记里。",
-                "关闭浮窗后内容会保留，可在笔记页继续编辑。"
+                "新建笔记，直接输入首行大标题。",
+                "输入 / 插入列表、图片或表格，选中文字可以设置格式。",
+                "用左侧目录和搜索找回笔记，也可以导出 Markdown。"
              ]),
         Item(section: .explore,
              title: "🏷 标签与过滤器：按场景找任务",
@@ -204,7 +195,7 @@ enum WelcomeGuide {
              action: .commandPalette,
              summary: "记住几个快捷键，日常操作会快很多。",
              steps: [
-                "⌘K 快速打开；⌘N 新建任务；⌥⌘N 新建悬浮笔记。",
+                "⌘K 快速打开。⌘N 在当前页面新建任务或笔记。",
                 "⌘F 在正文里查找；⌘Z / ⇧⌘Z 撤销和重做。",
                 "这份引导被删了，可以在「帮助 → 重置新手引导」重新生成。"
              ])

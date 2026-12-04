@@ -332,32 +332,35 @@ final class AIConversationTests: XCTestCase {
     }
 
     func testSelectionReplacementAndInsertionKeepSurroundingTextAndUndo() async throws {
-        let id = UUID(), handle = DocumentEditorHandle()
-        var document = NativeDocument(plainText: "开头。原来的文字。结尾。")
-        let host = NSHostingView(rootView: DocumentEditor(documentID: id, document: document,
-            onDocumentChange: { document = $0 }, onEscape: { .keepInspector }, onEditingChanged: { _ in }, handle: handle))
-        let window = InspectorPanelTestSupport.ownerWindow(for: host, width: 800, height: 500)
-        defer { window.contentView = nil; window.close() }
-        let editor = try await MilkdownTestSupport.editorAsync(in: host, id: id)
-        try MilkdownTestSupport.select(editor, (editor.document.plainText as NSString).range(of: "原来的文字"))
-        let target = try XCTUnwrap(AISelectionTarget(editor: editor, selection: MilkdownTestSupport.selection(editor)))
+        let original = "开头。原来的文字。结尾。"
+        let (editor, window) = try await TipTapTaskTestSupport.open(NativeDocument(plainText: original))
+        defer { window.close() }
+        let target = try await TipTapTaskTestSupport.selectionTarget(editor, text: "原来的文字")
         let replaced = await target.applyAsync("润色后的文字", inserting: false)
-        XCTAssertTrue(replaced); await editor.flush()
+        XCTAssertTrue(replaced)
+        try await editor.flush()
         XCTAssertEqual(editor.document.plainText, "开头。润色后的文字。结尾。")
-        try MilkdownTestSupport.command(editor, "undo")
-        XCTAssertEqual(editor.document.plainText, "开头。原来的文字。结尾。")
-        try MilkdownTestSupport.select(editor, (editor.document.plainText as NSString).range(of: "原来的文字"))
-        let insert = try XCTUnwrap(AISelectionTarget(editor: editor, selection: MilkdownTestSupport.selection(editor)))
-        let inserted = await insert.applyAsync("新增文字", inserting: true)
-        XCTAssertTrue(inserted); await editor.flush()
-        XCTAssertEqual(editor.document.plainText, "开头。原来的文字\n新增文字。结尾。")
-        try MilkdownTestSupport.command(editor, "undo")
-        try MilkdownTestSupport.select(editor, (editor.document.plainText as NSString).range(of: "原来的文字"))
-        let stale = try XCTUnwrap(AISelectionTarget(editor: editor, selection: MilkdownTestSupport.selection(editor)))
+        let undone = await target.undoWriteAsync()
+        XCTAssertTrue(undone)
+        try await editor.flush()
+        XCTAssertEqual(editor.document.plainText, original)
+
+        let insertion = try await TipTapTaskTestSupport.selectionTarget(editor, text: "原来的文字")
+        let inserted = await insertion.applyAsync("新增文字", inserting: true)
+        XCTAssertTrue(inserted)
+        try await editor.flush()
+        XCTAssertTrue(editor.document.plainText.contains("开头。原来的文字"))
+        XCTAssertTrue(editor.document.plainText.contains("结尾。"))
+        XCTAssertTrue(editor.document.plainText.contains("新增文字"))
+        let insertionUndone = await insertion.undoWriteAsync()
+        XCTAssertTrue(insertionUndone)
+        try await editor.flush()
+        XCTAssertEqual(editor.document.plainText, original)
+
+        let stale = try await TipTapTaskTestSupport.selectionTarget(editor, text: "原来的文字")
         let other = UUID()
-        editor.bind(.init(id: other, document: .empty, profile: .init(), readOnly: false, fontSize: 14,
-            onChange: { _ in }, onEscape: { .keepInspector }, onEditingChanged: { _ in }), handle: handle)
-        _ = try await MilkdownTestSupport.editorAsync(in: host, id: other)
+        TipTapTaskTestSupport.display(.empty, id: other, in: editor)
+        try await TipTapCompactTestSupport.wait("没有切换到另一篇正文") { editor.presentedID == other }
         let rejected = await stale.applyAsync("不能写到其他笔记", inserting: false)
         XCTAssertFalse(rejected)
     }

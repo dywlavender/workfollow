@@ -1,78 +1,76 @@
 import AppKit
 import SwiftUI
 
-/// The source document and UTF-16 range are captured before focus leaves the editor.
+@MainActor
+protocol TipTapAISelectionEditor: AnyObject {
+    var selectionDocumentID: UUID? { get }
+    var activeToken: String? { get }
+    var permitsEditing: Bool { get }
+    var window: NSWindow? { get }
+    func focusEditor()
+    func call(_ name: String, _ payload: [String: Any]) async throws -> Any?
+}
+
+extension TipTapNoteWebView: TipTapAISelectionEditor {
+    var selectionDocumentID: UUID? { presentedNoteID }
+}
+
+extension TipTapAIEditorVersion {
+    @MainActor
+    func matches(_ editor: any TipTapAISelectionEditor) -> Bool {
+        editor.permitsEditing && editor.selectionDocumentID == noteID && editor.activeToken == token
+    }
+}
+
+/// Selection anchors are captured before focus leaves the source editor.
 @MainActor
 final class AISelectionTarget {
-    weak var editor: NativeTextView?
-    private weak var webEditor: MilkdownWebView?
-    private var webSelection: MilkdownSelection?
-    private var webEpoch: UUID?
-    private var postWriteRevision: Int?
-    private let identity: UUID
+    private weak var editor: (any TipTapAISelectionEditor)?
+    private let version: TipTapAIEditorVersion
+    private let title: String
+    private let context: String?
     private let range: NSRange
-    private let original: String
+    private var postWriteRevision: Int?
     let text: String
 
-    init?(editor: NativeTextView) {
-        let range = editor.selectedRange(), source = editor.string as NSString
-        guard editor.isEditable, range.length > 0, range.location != NSNotFound,
-              NSMaxRange(range) <= source.length else { return nil }
-        self.editor = editor; identity = editor.documentIdentity
-        self.range = range; original = editor.string; text = source.substring(with: range)
+    var source: AIConversationSource {
+        .init(kind: "selection", title: title, content: text, context: context)
     }
 
-    init?(editor: MilkdownWebView, selection: MilkdownSelection) {
-        guard !editor.isReadOnly, selection.from < selection.to, let id = editor.documentIdentity else { return nil }
-        webEditor = editor; webSelection = selection; webEpoch = editor.epoch
-        identity = id; range = NSRange(location: selection.plainFrom, length: max(0, selection.plainTo - selection.plainFrom))
-        original = editor.document.plainText; text = selection.text
+    init?(editor: any TipTapAISelectionEditor, packet: [String: Any]) {
+        guard let version = TipTapAIEditorVersion(packet: packet), version.matches(editor),
+              let from = packet["from"] as? Int, let to = packet["to"] as? Int, from >= 0, to > from,
+              let text = packet["text"] as? String, !text.isEmpty else { return nil }
+        self.editor = editor
+        self.version = version
+        self.text = text
+        range = NSRange(location: from, length: to - from)
+        title = packet["title"] as? String ?? "选中文字"
+        context = packet["context"] as? String
     }
 
-    func applyAsync(_ text: String, inserting: Bool) async -> Bool {
-        guard let webEditor else { return apply(text, inserting: inserting) }
-        guard let selection = webSelection, let webEpoch, webEditor.documentIdentity == identity,
-              webEditor.epoch == webEpoch, !webEditor.isReadOnly else { return false }
+    func applyAsync(_ content: String, inserting: Bool) async -> Bool {
+        guard let editor, version.matches(editor) else { return false }
+        var packet = version.packet
+        packet["from"] = range.location
+        packet["to"] = NSMaxRange(range)
+        packet["original"] = text
+        packet["text"] = content
+        packet["inserting"] = inserting
         do {
-            var payload: [String: Any] = ["documentID": identity.uuidString,
-                "epoch": webEpoch.uuidString, "revision": selection.revision, "from": selection.from,
-                "to": selection.to, "text": text, "inserting": inserting]
-            let content = (inserting ? "\n" : "") + text
-            if let fragment = DocumentExternalClipboardCodec.fragment(fromMarkdown: content,
-                destinationKind: DocumentTextCodec.kind(selection.style.blockToken)) {
-                payload["doc"] = try webEditor.object(webEditor.encode(fragment.document))
-            }
-            return try await webEditor.call("applySelection", payload) as? Bool == true
+            guard let revision = try await editor.call("aiWriteSelection", packet) as? Int else { return false }
+            postWriteRevision = revision
+            if editor.window?.isKeyWindow == true, version.matches(editor) { editor.focusEditor() }
+            return true
         } catch { return false }
     }
 
-    @discardableResult
-    func apply(_ text: String, inserting: Bool) -> Bool {
-        guard let editor, editor.isEditable, editor.documentIdentity == identity,
-              editor.string == original, !editor.hasMarkedText() else { return false }
-        let replacement = inserting ? NSRange(location: NSMaxRange(range), length: 0) : range
-        editor.breakUndoCoalescing()
-        editor.window?.makeFirstResponder(editor)
-        editor.insertText(inserting ? "\n" + text : text, replacementRange: replacement)
-        editor.breakUndoCoalescing()
-        return true
-    }
-
-    /// 回写成功后记录当时的文档版本：撤销前校验「写入之后没有再改过」。
-    func noteApplied() { postWriteRevision = webEditor?.revision }
-
-    /// 撤销本次写入：触发编辑器自身的撤销栈；写入之后文档又被改过（版本对不上）
-    /// 则拒绝，交给用户在编辑器里手动 ⌘Z，绝不盲退到未知状态。
     func undoWriteAsync() async -> Bool {
-        if let webEditor {
-            guard let webEpoch, webEditor.documentIdentity == identity, webEditor.epoch == webEpoch,
-                  let postWriteRevision, webEditor.revision == postWriteRevision else { return false }
-            do { return try await webEditor.call("command", ["name": "undo", "payload": [:]]) as? Bool == true }
-            catch { return false }
-        }
-        guard let editor else { return false }
-        editor.undoManager?.undo()
-        return true
+        guard let editor, version.matches(editor), let postWriteRevision else { return false }
+        var packet = version.packet
+        packet["revision"] = postWriteRevision
+        do { return try await editor.call("aiUndoWrite", packet) as? Bool == true }
+        catch { return false }
     }
 }
 
@@ -94,14 +92,10 @@ final class AISelectionWindowController: NSObject, NSWindowDelegate {
     var actionObservation: ((String, NSView) -> Void)?
     #endif
 
-    func present(editor: NativeTextView, intent: AIConversationPreset = .polish) {
-        guard let target = AISelectionTarget(editor: editor) else { return }
-        present(target: target, owner: editor.window, intent: intent)
-    }
-
-    func present(editor: MilkdownWebView, selection: MilkdownSelection,
-                 intent: AIConversationPreset = .polish) {
-        guard let target = AISelectionTarget(editor: editor, selection: selection) else { return }
+    func present(editor: any TipTapAISelectionEditor, packet: [String: Any]) {
+        guard let raw = packet["intent"] as? String,
+              let intent = AIConversationPreset(rawValue: raw == "extract" ? "checklist" : raw),
+              let target = AISelectionTarget(editor: editor, packet: packet) else { return }
         present(target: target, owner: editor.window, intent: intent)
     }
 
@@ -133,7 +127,7 @@ final class AISelectionWindowController: NSObject, NSWindowDelegate {
         self.panel = panel
         registerDismissals(panel)
         panel.makeKeyAndOrderFront(nil)
-        model.ask(intent, source: .init(kind: "selection", title: "选中文字", content: target.text), using: generate)
+        model.ask(intent, source: target.source, using: generate)
     }
 
     /// 这个窗口绑定的是某个编辑器里的一段选区，切页、切笔记、点外部或按 Esc
@@ -208,6 +202,9 @@ extension AIConversationPreset {
         case .translate: "AI 翻译"
         case .organize: "AI 总结"
         case .extract: "AI 提取"
+        case .shorten: "AI 精简"
+        case .expand: "AI 扩写"
+        case .checklist: "AI 改写为待办清单"
         }
     }
 }

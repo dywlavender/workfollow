@@ -6,88 +6,10 @@ import XCTest
 @MainActor
 final class HeadingLevelTests: XCTestCase {
 
-    func testHeadingPickerOffersBodySizesThenFiveLevels() {
-        XCTAssertEqual(EditorCommandCatalog.headingPickerIDs,
-                       ["format.paragraph", "format.body1", "format.body2", "format.body3",
-                        "format.heading1", "format.heading2",
-                        "format.heading3", "format.heading4", "format.heading5"])
-        for level in 4...5 {
-            let command = EditorCommandCatalog.format("format.heading\(level)")
-            XCTAssertEqual(command?.block, .heading(level))
-            XCTAssertEqual(command?.title, ["四级标题", "五级标题"][level - 4])
-        }
-        XCTAssertFalse(EditorCommandCatalog.headingPickerIDs.contains("format.heading6"),
-                       "六级标题不再出现在标题选择器里")
-        XCTAssertNil(EditorCommandCatalog.format("format.heading6"),
-                     "六级标题命令已按产品口径删除（旧档仍可渲染）")
-        XCTAssertEqual(DocumentToolbarPicker.heading.titles,
-                       ["正文", "正文 1", "正文 2", "正文 3",
-                        "一级标题", "二级标题", "三级标题", "四级标题", "五级标题"])
-    }
-
     /// 正文 2 应用到段落：字号 16、块模型记住档位、Delta 往返不丢，再点一次回默认正文。
-    func testBodySizeAppliesTogglesAndRoundTripsThroughDelta() throws {
-        let view = NativeTextView(frame: NSRect(x: 0, y: 0, width: 600, height: 200), textContainer: nil)
-        view.textStorage?.setAttributedString(DocumentTextCodec.render(
-            NativeDocument(blocks: [DocumentBlock(kind: .paragraph,
-                                                  runs: [DocumentRun(text: "正文档位")])])))
-        view.setSelectedRange(NSRange(location: 0, length: 2))
-        let command = try XCTUnwrap(EditorCommandCatalog.format("format.body2"))
-        view.applyFormat(command)
-        let applied = DocumentTextCodec.decode(view.attributedString(), preserving: .empty)
-        XCTAssertEqual(applied.blocks.first?.bodySize, .medium)
-        XCTAssertEqual((view.attributedString().attribute(.font, at: 0, effectiveRange: nil) as? NSFont)?.pointSize,
-                       16)
-
-        let ops = QuillDeltaCodec.delta(from: applied)
-        XCTAssertEqual(QuillDeltaCodec.document(from: ops).blocks.first?.bodySize, .medium,
-                       "正文档位要写进 Delta 行属性并读回")
-
-        view.applyFormat(command)
-        let toggledOff = DocumentTextCodec.decode(view.attributedString(), preserving: .empty)
-        XCTAssertNil(toggledOff.blocks.first?.bodySize)
-        XCTAssertEqual((view.attributedString().attribute(.font, at: 0, effectiveRange: nil) as? NSFont)?.pointSize,
-                       EditorPreferences.bodyFontSize, "取消档位回到设置页的正文默认字号")
-    }
-
-    func testBodySizeCommandsMapToTwelveSixteenEighteenPoints() {
-        for (id, size, points) in [("format.body1", DocumentBodySize.small, CGFloat(12)),
-                                   ("format.body2", .medium, 16), ("format.body3", .large, 18)] {
-            let command = try? XCTUnwrap(EditorCommandCatalog.format(id))
-            XCTAssertEqual(command?.bodySize, size)
-            let attributes = DocumentTextCodec.attributes(kind: .paragraph, marks: [], bodySize: size)
-            XCTAssertEqual((attributes[.font] as? NSFont)?.pointSize, points, id)
-        }
-    }
-
     /// 四级及以下沿用 14pt（与 H3 同阶，`DocumentFormatStyleTests` 的滴答实测合同），
     /// 这里锁住"新增级别不偷偷改字阶"。
-    func testHeadingFourToSixKeepTheExistingScale() {
-        for level in 3...6 {
-            let attributes = DocumentTextCodec.attributes(kind: .heading(level), marks: [])
-            let font = try? XCTUnwrap(attributes[.font] as? NSFont)
-            XCTAssertEqual(font?.pointSize, 14, "H\(level) 应为 14pt")
-        }
-    }
-
     /// 输入期：`#### ` 起头已经是 H4（MarkdownSyntax 早就支持，本轮补的是命令/选择器）。
-    func testTypingFourHashesCreatesHeadingFour() throws {
-        let view = NativeTextView(frame: NSRect(x: 0, y: 0, width: 600, height: 200), textContainer: nil)
-        let window = NSWindow(contentRect: view.frame, styleMask: [.borderless],
-                              backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
-        window.contentView = view
-        window.makeFirstResponder(view)
-        defer { window.close() }
-        for character in "#### 标题四" {
-            view.insertText(String(character), replacementRange: view.selectedRange())
-        }
-
-        let document = DocumentTextCodec.decode(view.attributedString(), preserving: NativeDocument(plainText: ""),
-                                                trailing: view.pendingTrailingBlock)
-        XCTAssertEqual(document.blocks.first?.kind, .heading(4))
-        XCTAssertEqual(document.blocks.first?.runs.map(\.text).joined(), "标题四")
-    }
 }
 
 /// TI2-11：打印稿排版（打印动作本身走系统面板，测试只锁内容）。

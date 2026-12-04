@@ -20,7 +20,8 @@ struct SummaryWorkspaceView: View {
     @State private var configurationDismissAction: (() -> Void)?
     @State private var showsSaveTemplate = false
     @State private var templateName = ""
-    @StateObject private var editorHandle = DocumentEditorHandle()
+    @StateObject private var editorHandle = TipTapCompactHandle()
+    @AppStorage(TipTapFormattingToolbarPreference.summary) private var formatToolbarVisible = true
     @State private var document = NativeDocument.empty
     @State private var editorID = UUID()
     @State private var preview: DraftPreview?
@@ -100,12 +101,10 @@ struct SummaryWorkspaceView: View {
             filter: options.filter, tagDirectory: workspace.taskTags, focusRecords: focusRecords,
             range: range, listNames: selectedLists, listFolders: listFolders, listMetas: workspace.listMetas)
     }
-    private var linkProfile: DocumentProfile {
-        DocumentProfile(onOpenLink: { target in
-            guard let url = URL(string: target), let resource = NativeResourceLink(url: url) else { return false }
-            return NativeResourceLinkRouter.open(resource, tasks: workspace,
-                notes: environment.notesWorkspace, navigation: environment.navigation, meetings: environment.meetingStore)
-        })
+    private func openSummaryLink(_ url: URL) -> Bool {
+        guard let resource = NativeResourceLink(url: url) else { return false }
+        return NativeResourceLinkRouter.open(resource, tasks: workspace,
+            notes: environment.notesWorkspace, navigation: environment.navigation, meetings: environment.meetingStore)
     }
 
     var body: some View {
@@ -248,7 +247,11 @@ struct SummaryWorkspaceView: View {
                     Button(journalMode ? "周回顾" : "每日手记") { journalMode.toggle() }
                     if !journalMode {
                         Divider()
-                        Button("打印") { TaskPrintService.printDocument(title: "摘要 " + range.title(calendar: workspace.calendar), body: document.plainText) }
+                        Button("打印") {
+                            withLatestDocument { current in
+                                TaskPrintService.printDocument(title: "摘要 " + range.title(calendar: workspace.calendar), body: current.plainText)
+                            }
+                        }
                     }
                 } label: { Image(systemName: "ellipsis.circle") }
                     .fixedSize()
@@ -275,18 +278,26 @@ struct SummaryWorkspaceView: View {
                 }
             }
             VStack(spacing: 0) {
-                if aiRunning {
-                    AIStreamingTextView(text: aiPreview, status: aiStatus)
-                } else {
-                DocumentFormattingToolbarRow(handle: editorHandle,
-                                             leadingPadding: 10,
-                                             trailingPadding: 10)
-                Divider().overlay(WFColors.border)
-                DocumentEditor(documentID: editorID, document: document,
-                    onDocumentChange: { document = $0 }, onEscape: { .keepInspector },
-                    onEditingChanged: { _ in }, profile: linkProfile, handle: editorHandle)
-                    .padding(.horizontal, 12).padding(.vertical, 14)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                if !aiRunning && formatToolbarVisible {
+                    TipTapCompactFormattingToolbarRow(formatting: editorHandle.formatting, documentID: editorID,
+                        taskMode: false, noteInserts: false, leadingPadding: 12,
+                        perform: { editorHandle.performFormatting($0, for: editorID) })
+                        .id(editorID)
+                }
+                ZStack {
+                    TipTapCompactEditorView(documentID: editorID, document: document,
+                        options: .init(label: "摘要正文", placeholder: "随手记下…", toolbar: false, nativeToolbar: true,
+                                       toolbarPreferenceKey: TipTapFormattingToolbarPreference.summary, paragraphSpacing: 8),
+                        readOnly: aiRunning, directory: environment.workspaceDirectory, handle: editorHandle,
+                        onDocumentChange: { document = $0 }, onOpenLink: openSummaryLink,
+                        onIssue: showEditorIssue)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        .opacity(aiRunning ? 0 : 1)
+                        .allowsHitTesting(!aiRunning)
+                        .accessibilityHidden(aiRunning)
+                    if aiRunning {
+                        AIStreamingTextView(text: aiPreview, status: aiStatus)
+                    }
                 }
             }
             // 正文区与笔记页 / 任务详情页统一：铺同一层正文阅读面
@@ -369,13 +380,24 @@ struct SummaryWorkspaceView: View {
     }
 
     private func copySummary(as format: SummaryCopyFormat) {
-        editorHandle.prepareForDocumentChange()
-        do {
-            try SummaryCopyService.copy(document, format: format)
+        withLatestDocument { current in
+            try SummaryCopyService.copy(current, format: format)
             markCopied()
-        } catch {
-            environment.feedback.show(FeedbackEvent(kind: .error,
-                message: error.localizedDescription))
+        }
+    }
+
+    private func showEditorIssue(_ message: String) {
+        environment.feedback.show(FeedbackEvent(kind: .error, message: message))
+    }
+
+    private func withLatestDocument(_ action: @escaping (NativeDocument) throws -> Void) {
+        let id = editorID
+        _Concurrency.Task { @MainActor in
+            do {
+                try await editorHandle.flush()
+                guard editorID == id else { return }
+                try action(document)
+            } catch { showEditorIssue(error.localizedDescription) }
         }
     }
 
@@ -394,27 +416,27 @@ struct SummaryWorkspaceView: View {
     }
 
     private func emailSummary() {
-        editorHandle.prepareForDocumentChange()
-        guard let draft = SummaryMailDraft.make(subject: exportBaseName, document: document) else {
-            environment.feedback.show(FeedbackEvent(kind: .error,
-                message: SummaryExportError.emptyDocument.localizedDescription))
-            return
+        withLatestDocument { current in
+            guard let draft = SummaryMailDraft.make(subject: exportBaseName, document: current) else {
+                throw SummaryExportError.emptyDocument
+            }
+            guard let service = NSSharingService(named: .composeEmail),
+                  service.canPerform(withItems: [draft.body]) else {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(draft.plainText, forType: .string)
+                showEditorIssue("没有可用的邮件应用，摘要已复制到剪贴板")
+                return
+            }
+            service.subject = draft.subject
+            service.perform(withItems: [draft.body])
         }
-        guard let service = NSSharingService(named: .composeEmail),
-              service.canPerform(withItems: [draft.body]) else {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(draft.plainText, forType: .string)
-            environment.feedback.show(FeedbackEvent(kind: .error,
-                message: "没有可用的邮件应用，摘要已复制到剪贴板"))
-            return
-        }
-        service.subject = draft.subject
-        service.perform(withItems: [draft.body])
     }
 
     private func saveSummary(as format: SummaryExportFormat) {
-        editorHandle.prepareForDocumentChange()
-        let exportDocument = document
+        withLatestDocument { presentExport(for: $0, as: format) }
+    }
+
+    private func presentExport(for exportDocument: NativeDocument, as format: SummaryExportFormat) {
         let baseName = exportBaseName
         let panel = NSSavePanel()
         panel.title = "保存摘要"
@@ -554,7 +576,8 @@ struct SummaryWorkspaceView: View {
     }
 
     private func previewSheet(_ draft: DraftPreview) -> some View {
-        let review = SummaryDraftReview(original: document, candidate: draft.document)
+        let original = document
+        let review = SummaryDraftReview(original: original, candidate: draft.document)
         return VStack(spacing: 0) {
             DialogHeader(title: draft.title)
             Divider()
@@ -593,17 +616,17 @@ struct SummaryWorkspaceView: View {
                 onCancel: { preview = nil }, onSubmit: {
                     guard draft.selection == selection else { preview = nil; return }
                     let next = review.applying(selectedDraftSections)
-                    let previousDocument = document
-                    let accepted = editorHandle.replaceDocument(next, commit: { updated in
-                        document = updated
-                    }, inverseCommit: { _ in
-                        // TextKit may coalesce adjacent runs; restore the
-                        // structured blocks together with the replayed text.
-                        document = previousDocument
-                    })
-                    if accepted {
-                        preview = nil
-                        DispatchQueue.main.async { editorHandle.focusEditor() }
+                    let id = editorID
+                    _Concurrency.Task { @MainActor in
+                        do {
+                            try await editorHandle.flush()
+                            guard editorID == id, preview?.id == draft.id,
+                                  document == original else { return }
+                            if try await editorHandle.replaceDocument(next) {
+                                preview = nil
+                                DispatchQueue.main.async { editorHandle.focusEditor() }
+                            }
+                        } catch { showEditorIssue(error.localizedDescription) }
                     }
                 }) { Text("\(selectedDraftSections.count) 处改动") }
         }.workfollowPopupSurface().frame(width: 700, height: 590)
@@ -634,16 +657,18 @@ struct SummaryWorkspaceView: View {
         aiJob = _Concurrency.Task { await generateAI(generation: generation) }
     }
     private func generateAI(generation: UUID) async {
-        editorHandle.prepareForDocumentChange()
         let target = selection
-        let original = document
         let title = range.title(calendar: workspace.calendar)
         var request = aiOptions
         request.weeklyStructure = false
         request.isWeeklyPeriod = range.kind == .week
-        aiRunning = true; aiError = nil; aiPreview = ""; aiStatus = "正在生成…"
         defer { if aiGeneration == generation { aiRunning = false; aiJob = nil } }
         do {
+            try await editorHandle.flush()
+            try _Concurrency.Task.checkCancellation()
+            guard aiGeneration == generation, selection == target else { return }
+            let original = document
+            aiRunning = true; aiError = nil; aiPreview = ""; aiStatus = "正在生成…"
             var optimizer = SummaryPiOptimizer()
             optimizer.executable = environment.meetingStore.configuration.executable
             optimizer.model = environment.meetingStore.configuration.resolvedMinutesModel
@@ -677,7 +702,6 @@ struct SummaryWorkspaceView: View {
         let next = builder.document(for: report, options: options, now: workspace.clock())
         guard next != document else { return }
         preview = nil
-        editorHandle.prepareForDocumentChange()
         document = next
         editorID = UUID()
         copied = false

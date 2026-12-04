@@ -1,0 +1,23 @@
+{
+  "name": "workfollow-markdown-viewer",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@shikijs/langs": "4.6.0",
+    "@shikijs/themes": "4.6.0",
+    "dompurify": "3.5.0",
+    "katex": "0.19.1",
+    "markdown-it": "15.0.3",
+    "markdown-it-github-alerts": "1.0.1",
+    "markdown-it-task-lists": "2.1.1",
+    "mermaid": "12.4.0",
+    "shiki": "4.6.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.0"
+  }
+}

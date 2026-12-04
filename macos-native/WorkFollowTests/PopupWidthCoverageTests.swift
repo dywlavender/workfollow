@@ -415,30 +415,6 @@ final class PopupWidthThirdPassTests: XCTestCase {
         }
     }
 
-    /// Slash 菜单：宽度由 `SlashMenuMetrics` 的行内元素（14 槽 + 图标 + 11 隙 +
-    /// 文本 + 12 尾白）算出，不是"文字多宽就多宽"。这里只量**真实行结构**。
-    func testSlashMenuCompact() throws {
-        // 160 是 `SlashMenuMetrics.width` 的固定口径（14 槽 + 图标 + 11 隙 + 12 尾白），
-        // 不是"文字多宽就多宽"。菜单类刻意等宽，不动。
-        try add("Slash 菜单（compact，等宽型）", width: SlashMenuMetrics.width) {
-            VStack(alignment: .leading, spacing: 0) {
-                ForEach(["正文", "标题 1", "清单", "分割线"], id: \.self) { title in
-                    HStack(spacing: 0) {
-                        Color.clear.frame(width: SlashMenuMetrics.itemLeading)
-                        Image(systemName: "circle").frame(width: SlashMenuMetrics.glyphSlot)
-                        Color.clear.frame(width: SlashMenuMetrics.glyphGap)
-                        Text(title).font(.system(size: SlashMenuMetrics.labelSize)).lineLimit(1)
-                        Spacer(minLength: 0)
-                        Color.clear.frame(width: SlashMenuMetrics.itemTrailing)
-                    }
-                    .frame(height: SlashMenuMetrics.rowHeight)
-                    .padding(.horizontal, SlashMenuMetrics.itemInset)
-                }
-            }
-            .padding(SlashMenuMetrics.padding)
-        }
-    }
-
     private func add(_ name: String, width: CGFloat, @ViewBuilder content: () -> some View) throws {
         let host = NSHostingView(rootView: content().frame(width: width).background(Color.white))
         host.appearance = NSAppearance(named: .aqua)

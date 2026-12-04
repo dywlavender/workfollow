@@ -108,7 +108,9 @@ RUNNER="$WORK/WorkFollowTestsRunner.app"
 # executable aborts when WebContent asks for its owning application's extension.
 cp -cR "$APP" "$RUNNER"
 mkdir -p "$WORK/storage"
-plutil -replace CFBundleIdentifier -string com.workfollow.native.tests.runner "$RUNNER/Contents/Info.plist"
+# Each run gets its own app identity as well as its own data directory. A
+# prior test crash can otherwise block launch with the macOS restore prompt.
+plutil -replace CFBundleIdentifier -string "com.workfollow.native.tests.${WORK##*.}" "$RUNNER/Contents/Info.plist"
 plutil -replace WorkFollowAcceptanceStorageRoot -string "$WORK/storage" "$RUNNER/Contents/Info.plist"
 if ! /usr/bin/codesign --force --deep --sign - "$RUNNER" > "$WORK/sign.log" 2>&1; then
   cat "$WORK/sign.log" >&2

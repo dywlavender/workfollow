@@ -166,8 +166,10 @@ final class WeeklyPlanningTests: XCTestCase {
         let source = task("写交付文档", due: day(21))
         let builder = WeeklyReportBuilder(calendar: calendar)
         let report = builder.report(tasks: [source], weekOf: day(21))
-        let first = builder.document(for: report)
-        let regenerated = builder.document(for: report)
+        var options = SummaryDocumentOptions.standard
+        options.content = [.status]
+        let first = builder.document(for: report, options: options)
+        let regenerated = builder.document(for: report, options: options)
         XCTAssertEqual(regenerated.plainText, first.plainText)
         let links = regenerated.blocks.flatMap(\.runs).flatMap(\.marks)
         XCTAssertTrue(links.contains(.link(NativeResourceLink.task(source.id).url.absoluteString)))

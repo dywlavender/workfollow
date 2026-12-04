@@ -369,7 +369,7 @@ struct TaskContextMenuPopover: View {
                     else { perform { _ = environment.convertTaskToNote(task.id) } }
                 }
                 actionRow("删除", symbol: "trash") {
-                    perform { _ = workspace.delete(task.id) }
+                    perform { workspace.requestDelete(task.id) }
                 }
             }
             }

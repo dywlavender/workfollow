@@ -70,7 +70,8 @@ final class WorkspaceSnapshotDebouncerTests: XCTestCase {
     func testApplicationFlushPersistsLastEditBeforeDebounceDeadline() throws {
         guard let root = Bundle.main.object(forInfoDictionaryKey: "WorkFollowAcceptanceStorageRoot") as? String,
               !root.isEmpty else { throw XCTSkip("Requires isolated acceptance storage") }
-        let environment = AppEnvironment()
+        let directory = URL(fileURLWithPath: root, isDirectory: true)
+        let environment = AppEnvironment(directory: directory)
         let workspace = environment.taskWorkspace
         let id = try XCTUnwrap(workspace.createTask(title: "保存链路验收", in: .inbox).taskID)
         for index in 0..<20 {
@@ -85,7 +86,7 @@ final class WorkspaceSnapshotDebouncerTests: XCTestCase {
             wait(for: [done], timeout: 3)
         }
         flushApplication()
-        let repository = NativePreviewRepository(directory: URL(fileURLWithPath: root, isDirectory: true))
+        let repository = NativePreviewRepository(directory: directory)
         XCTAssertEqual(try repository.load()?.tasks.first(where: { $0.id == id })?.document.plainText,
                        "连续编辑19")
         // Remove only this disposable task from the isolated acceptance copy.

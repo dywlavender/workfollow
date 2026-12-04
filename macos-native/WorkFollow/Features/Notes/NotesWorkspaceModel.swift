@@ -1,24 +1,96 @@
 import Combine
 import Foundation
 
+enum NoteDirectoryFilter: String, CaseIterable {
+    case all = "全部", starred = "星标", recent = "最近"
+}
+
+enum NoteDirectoryOrder: String {
+    case recentlyEdited, title
+}
+
+enum NoteDirectoryDensity: String {
+    case tree, cards
+}
+
+struct NoteDirectoryOptions: Equatable {
+    var filter: NoteDirectoryFilter = .all
+    var tag: String?
+    var order: NoteDirectoryOrder = .recentlyEdited
+    var starsFirst = true
+    var density = NoteDirectoryDensity.tree
+    var isFiltered: Bool { filter != .all || tag != nil }
+}
+
 /// Notes are `Task(kind: .note)` now. This model is the Notes-page projection:
-/// it keeps the folder/favorite/linked-task API used by the view, while every
+/// it keeps the folder and linked-task API used by the view, while every
 /// read and write goes through the same task store and history as the task page.
 @MainActor
 final class NotesWorkspaceModel: ObservableObject {
+    struct DirectoryNote: Equatable {
+        let id: UUID
+        let title: String
+        let folder: String
+        let icon: String?
+        let favorite: Bool
+        let tags: [String]
+        let updatedAt: Date
+        let deletedAt: Date?
+
+        init?(_ task: Task?) {
+            guard let task, task.isNoteTask else { return nil }
+            id = task.id
+            title = task.title
+            folder = task.note?.folder ?? NoteFolderTree.unfiledName
+            icon = task.note?.icon
+            favorite = task.note?.isFavorite == true
+            tags = task.tags
+            updatedAt = task.updatedAt
+            deletedAt = task.deletedAt
+        }
+    }
+
+    private(set) var directoryRevision = 0
+    private(set) var directoryNotes: [DirectoryNote] = []
+    private(set) var noteTagCounts: [String: Int] = [:]
+    @Published var directoryFilter = NoteDirectoryFilter.all
+    @Published var directoryTag: String?
+    private var directorySortUpdate: _Concurrency.Task<Void, Never>?
+    private(set) var folderNodes: [NoteFolderNode] = []
+    private(set) var trashCount = 0
+    private var directoryOffsets: [UUID: Int] = [:]
+    let directoryRowChanges = PassthroughSubject<[DirectoryNote], Never>()
+    let folderMetadataChanges = PassthroughSubject<Void, Never>()
+    private var mostRecentlyDeletedID: UUID?
+    private var pathsByFolderName: [String: [String]] = [:]
+
     @Published private(set) var revealRequest: UUID?
     /// 搜索面板打开笔记后的一次性定位请求；消费后清空。
     @Published private(set) var searchRevealRequest: SearchRevealRequest?
+    let visitHistory = NoteVisitHistory()
 
     func reveal(_ id: UUID) {
-        folderFilter = nil; favoritesOnly = false; selectedID = id
+        if let note = note(id), note.deletedAt == nil { expandAncestors(ofFolderNamed: note.folder) }
+        folderFilter = nil; selectedID = id
         revealRequest = UUID()
     }
 
     func requestSearchReveal(noteID: UUID, query: String, blockID: UUID? = nil) {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || blockID != nil else { return }
+        if let note = note(noteID), note.deletedAt == nil { expandAncestors(ofFolderNamed: note.folder) }
+        if selectedID == noteID, let blockID { visitHistory.locate(blockID, in: noteID) }
         searchRevealRequest = SearchRevealRequest(targetID: noteID, query: trimmed, blockID: blockID)
+    }
+
+    func moveVisit(by offset: Int, openFloating: ((NoteVisitHistory.Visit) -> Bool)? = nil) {
+        guard let visit = visitHistory.move(by: offset, available: { id in
+            guard let note = note(id) else { return false }
+            return note.deletedAt == nil
+        }) else { return }
+        if openFloating?(visit) == true { return }
+        reveal(visit.noteID)
+        searchRevealRequest = visit.blockID.map { SearchRevealRequest(targetID: visit.noteID, query: "", blockID: $0) }
     }
 
     func consumeSearchReveal(for noteID: UUID) -> SearchRevealRequest? {
@@ -42,8 +114,7 @@ final class NotesWorkspaceModel: ObservableObject {
         }
     }
 
-    /// 树里展开的文件夹 ID。纯界面状态，单独持久化，绝不复用 `revision`：
-    /// AppEnvironment 订阅 `$revision` 写盘，折叠一次触发一次 SQLite 写太重。
+    /// 树里展开的文件夹 ID 属于布局偏好，单独保存。
     @Published var expandedFolderIDs: Set<String> = [] {
         didSet {
             layoutDefaults?.set(Array(expandedFolderIDs).sorted(),
@@ -67,8 +138,7 @@ final class NotesWorkspaceModel: ObservableObject {
     }
 
     /// 目录树当前**可见**的最大层级：「未归档」/ 顶层文件夹 = 0，其下笔记 = 1，
-    /// 子文件夹 = 1、孙笔记 = 2……与 `NotesFolderTreeListView.visibleFolderNodes`
-    /// 的折叠剪枝同口径：折叠的子树不计入需要的宽度。
+    /// 子文件夹 = 1、孙笔记 = 2……折叠的子树不计入需要的宽度。
     var requiredTreePaneWidth: CGFloat {
         var hidden = Set<String>()
         var deepest = 0
@@ -103,19 +173,26 @@ final class NotesWorkspaceModel: ObservableObject {
     func isFolderExpanded(_ id: String) -> Bool { expandedFolderIDs.contains(id) }
 
     func setFolderExpanded(_ id: String, _ expanded: Bool) {
+        guard isFolderExpanded(id) != expanded else { return }
         if expanded { expandedFolderIDs.insert(id) } else { expandedFolderIDs.remove(id) }
     }
 
     /// 打开某一篇笔记时，把它的父文件夹链全部展开（单击文件夹本身不改正文）。
     func expandAncestors(ofFolderNamed name: String) {
+        if name == NoteFolderTree.unfiledName {
+            setFolderExpanded(NoteFolderTree.unfiledNodeID, true)
+            return
+        }
         guard let record = folderRecords.first(where: { $0.name == name }) else { return }
-        var seen = Set<String>()
+        var next = expandedFolderIDs
+        var seen: Set<String> = [record.id]
         var cursor = record.parentID
         while let current = cursor, seen.insert(current).inserted {
-            expandedFolderIDs.insert(current)
+            next.insert(current)
             cursor = folderRecords.first(where: { $0.id == current })?.parentID
         }
-        expandedFolderIDs.insert(record.id)
+        next.insert(record.id)
+        if next != expandedFolderIDs { expandedFolderIDs = next }
     }
 
     /// Standalone initializer used by notes-only tests and previews. The app
@@ -172,20 +249,130 @@ final class NotesWorkspaceModel: ObservableObject {
         // 迁移快照里的 parentId 可能悬空或成环；读档后统一清洗一次，
         // 后面所有树遍历与展开操作都能假定父链无环。
         folderRecords = NoteFolderTree.sanitized(folderRecords)
+        refreshFolderDirectory()
     }
 
     private func bindTaskWorkspace() {
-        taskSubscription = taskWorkspace.$revision.dropFirst().sink { [weak self] _ in
-            self?.revision += 1
+        refreshNoteDirectory()
+        taskSubscription = taskWorkspace.taskChanges.sink { [weak self] changes in
+            self?.applyTaskChanges(changes)
         }
     }
 
-    @Published var selectedID: UUID?
+    private func applyTaskChanges(_ changes: TaskChangeSet) {
+        let noteChanges = changes.entries.filter { $0.before?.isNoteTask == true || $0.after?.isNoteTask == true }
+        let changedRows = noteChanges.compactMap { entry -> (before: DirectoryNote?, after: DirectoryNote?)? in
+            let before = DirectoryNote(entry.before), after = DirectoryNote(entry.after)
+            return before == after ? nil : (before, after)
+        }
+        let reordered = changes.order.map { ids in
+            ids.filter { directoryOffsets[$0] != nil } != directoryNotes.map(\.id)
+        } ?? false
+        let structural = changedRows.contains {
+            $0.before == nil || $0.after == nil || $0.before?.folder != $0.after?.folder
+                || $0.before?.deletedAt != $0.after?.deletedAt
+                || $0.before?.favorite != $0.after?.favorite || $0.before?.tags != $0.after?.tags
+        }
+        if reordered || structural {
+            refreshNoteDirectory()
+            if structural, changedRows.contains(where: {
+                implicitFolder(of: $0.before) != implicitFolder(of: $0.after)
+            }) {
+                folderMetadataChanges.send(())
+            }
+        } else if !changedRows.isEmpty {
+            let rows = changedRows.compactMap(\.after)
+            for row in rows {
+                if let index = directoryOffsets[row.id] { directoryNotes[index] = row }
+            }
+            directoryRowChanges.send(rows)
+            if changedRows.contains(where: { $0.before?.updatedAt != $0.after?.updatedAt }) {
+                scheduleDirectorySort()
+            }
+        }
+        if reordered || !noteChanges.isEmpty { revision += 1 }
+    }
+
+    private func implicitFolder(of note: DirectoryNote?) -> String? {
+        guard let note, note.deletedAt == nil, note.folder != NoteFolderTree.unfiledName,
+              !savedFolders.contains(note.folder), !folderRecords.contains(where: { $0.name == note.folder }) else { return nil }
+        return note.folder
+    }
+
+    private func refreshNoteDirectory() {
+        directoryNotes = taskWorkspace.noteTasks.compactMap { DirectoryNote($0) }
+        noteTagCounts = [:]
+        for note in directoryNotes where note.deletedAt == nil {
+            for tag in note.tags { noteTagCounts[tag, default: 0] += 1 }
+        }
+        if let directoryTag, noteTagCounts[directoryTag] == nil { self.directoryTag = nil }
+        directoryOffsets = Dictionary(uniqueKeysWithValues: directoryNotes.enumerated().map { ($0.element.id, $0.offset) })
+        let deleted = directoryNotes.compactMap { note in note.deletedAt.map { (note.id, $0) } }
+        trashCount = deleted.count
+        mostRecentlyDeletedID = deleted.max(by: { $0.1 < $1.1 })?.0
+        directoryRevision += 1
+    }
+
+    private func scheduleDirectorySort() {
+        directorySortUpdate?.cancel()
+        directorySortUpdate = _Concurrency.Task { [weak self] in
+            do { try await _Concurrency.Task.sleep(for: .milliseconds(500)) }
+            catch { return }
+            guard let self else { return }
+            directoryRevision += 1
+            objectWillChange.send()
+        }
+    }
+
+    func matchingDirectoryRows(_ options: NoteDirectoryOptions) -> [DirectoryNote] {
+        let since = clock().addingTimeInterval(-7 * 24 * 60 * 60)
+        return directoryNotes.filter { row in
+            row.deletedAt == nil &&
+            (options.tag == nil || row.tags.contains(options.tag ?? "")) &&
+            (options.filter != .starred || row.favorite) &&
+            (options.filter != .recent || row.updatedAt >= since)
+        }
+    }
+
+    func orderedDirectoryRows(_ options: NoteDirectoryOptions) -> [DirectoryNote] {
+        matchingDirectoryRows(options).sorted { left, right in
+            if options.starsFirst, left.favorite != right.favorite { return left.favorite }
+            if options.order == .recentlyEdited, left.updatedAt != right.updatedAt {
+                return left.updatedAt > right.updatedAt
+            }
+            let order = left.title.localizedStandardCompare(right.title)
+            if order != .orderedSame { return order == .orderedAscending }
+            return left.id.uuidString < right.id.uuidString
+        }
+    }
+
+    private func refreshFolderDirectory() {
+        folderNodes = NoteFolderTree.nodes(from: folderRecords)
+        var pathsByID: [String: [String]] = [:]
+        pathsByFolderName = [:]
+        for folder in folderNodes {
+            let path = (folder.parentID.flatMap { pathsByID[$0] } ?? []) + [folder.name]
+            pathsByID[folder.id] = path
+            pathsByFolderName[folder.name] = path
+        }
+        directoryRevision += 1
+    }
+
+    private func foldersDidChange() {
+        refreshFolderDirectory()
+        folderMetadataChanges.send(())
+        revision += 1
+    }
+
+    @Published var selectedID: UUID? {
+        didSet {
+            if let selectedID, let note = note(selectedID), note.deletedAt == nil { visitHistory.select(selectedID) }
+        }
+    }
     @Published var folderFilter: String?
-    @Published var favoritesOnly = false
     var folders: [String] {
         let names = Array(Set(savedFolders + folderRecords.map(\.name)
-                              + notes.filter { $0.deletedAt == nil }.map(\.folder)))
+                              + directoryNotes.filter { $0.deletedAt == nil }.map(\.folder)))
             .filter { $0 != "未归档" }
         let orderByName = Dictionary(folderRecords.map { ($0.name, $0.sortOrder) },
                                      uniquingKeysWith: { current, _ in current })
@@ -215,9 +402,6 @@ final class NotesWorkspaceModel: ObservableObject {
 
     // MARK: - 文件夹层级
 
-    /// 树视图用的深度优先节点序列。
-    var folderNodes: [NoteFolderNode] { NoteFolderTree.nodes(from: folderRecords) }
-
     var folderRecordsForTree: [NoteFolderMeta] { folderRecords }
 
     func folderName(forNodeID id: String) -> String? {
@@ -226,14 +410,12 @@ final class NotesWorkspaceModel: ObservableObject {
 
     /// 正文面包屑：从根到当前文件夹的完整路径（含自己）。
     func folderPath(named name: String) -> [String] {
-        guard name != NoteFolderTree.unfiledName,
-              let record = folderRecords.first(where: { $0.name == name }) else { return [name] }
-        return NoteFolderTree.path(toID: record.id, in: folderRecords) + [name]
+        pathsByFolderName[name] ?? [name]
     }
 
-    /// 树里某个文件夹直属的笔记；搜索与收藏作用域沿用 `rows` 的口径。
-    func notes(inFolderNamed name: String, query: String, favorites: Bool) -> [Note] {
-        rows(trash: false, query: query, folder: name, favorites: favorites)
+    /// 树里某个文件夹直属的笔记，按正文和标题搜索。
+    func notes(inFolderNamed name: String, query: String) -> [Note] {
+        rows(trash: false, query: query, folder: name)
     }
 
     /// 把文件夹挂到另一个文件夹下（nil = 根目录）。禁止挂到自己或自己的后代。
@@ -272,7 +454,7 @@ final class NotesWorkspaceModel: ObservableObject {
         guard reordered != sorted else { return true }
         for index in reordered.indices { reordered[index].sortOrder = index }
         folderRecords = reordered
-        revision += 1
+        foldersDidChange()
         return true
     }
 
@@ -280,7 +462,7 @@ final class NotesWorkspaceModel: ObservableObject {
         guard let index = folderRecords.firstIndex(where: { $0.id == id }),
               folderRecords[index].icon != icon else { return }
         folderRecords[index].icon = icon
-        revision += 1
+        foldersDidChange()
     }
 
     /// 文件夹名称字体颜色（#rrggbb）；nil 恢复主题默认墨色。
@@ -288,7 +470,7 @@ final class NotesWorkspaceModel: ObservableObject {
         guard let index = folderRecords.firstIndex(where: { $0.id == id }),
               folderRecords[index].nameColorHex != hex else { return }
         folderRecords[index].nameColorHex = hex
-        revision += 1
+        foldersDidChange()
     }
 
     func setNoteIcon(_ icon: String?, for id: UUID) {
@@ -297,6 +479,31 @@ final class NotesWorkspaceModel: ObservableObject {
             metadata.icon = icon
             task.note = metadata
         }
+    }
+
+    func setNoteCover(_ cover: String?, position: Double? = nil, for id: UUID) {
+        taskWorkspace.editNote(id) { task in
+            var metadata = task.note ?? TaskNoteMetadata()
+            metadata.cover = cover
+            metadata.coverPosition = position.flatMap { $0.isFinite ? min(100, max(0, $0)) : nil }
+            task.note = metadata
+        }
+    }
+
+    func tagChip(_ name: String) -> [String: String] {
+        let color = taskWorkspace.tag(named: name)?.colorARGB
+        return ["name": name, "color": color.map { String(format: "#%06X", $0 & 0xFFFFFF) } ?? ""]
+    }
+
+    func directoryPreview(for id: UUID) -> String {
+        taskWorkspace.task(for: id)?.document.firstLinePreview ?? ""
+    }
+
+    func matchingTagChips(_ query: String) -> [[String: String]] {
+        let matches = taskWorkspace.orderedTags.lazy.filter {
+            query.isEmpty || $0.name.localizedCaseInsensitiveContains(query)
+        }
+        return matches.prefix(12).map { tagChip($0.name) }
     }
 
     /// 在指定父节点下新建子文件夹，返回新 ID；名字仍要求全局唯一。
@@ -310,7 +517,7 @@ final class NotesWorkspaceModel: ObservableObject {
         savedFolders = folders + [name]
         folderRecords.append(record)
         if let resolved { expandedFolderIDs.insert(resolved) }
-        revision += 1
+        foldersDidChange()
         return record.id
     }
 
@@ -335,7 +542,7 @@ final class NotesWorkspaceModel: ObservableObject {
             }
         }
         if folderFilter == old { folderFilter = name }
-        revision += 1
+        foldersDidChange()
         return true
     }
 
@@ -358,7 +565,7 @@ final class NotesWorkspaceModel: ObservableObject {
             }
         }
         if folderFilter == name { folderFilter = "未归档" }
-        revision += 1
+        foldersDidChange()
     }
 
     @Published private(set) var revision = 0
@@ -366,13 +573,30 @@ final class NotesWorkspaceModel: ObservableObject {
         _ = revision
         return taskWorkspace.noteTasks.map(Note.init(task:))
     }
-    var selected: Note? { notes.first { $0.id == selectedID } }
+    func note(_ id: UUID) -> Note? {
+        guard let task = taskWorkspace.task(for: id), task.isNoteTask else { return nil }
+        return Note(task: task)
+    }
 
-    func rows(trash: Bool, query: String, folder: String?, favorites: Bool) -> [Note] {
+    var selected: Note? { selectedID.flatMap(note) }
+
+    func resolveBodyForOpening(_ document: NativeDocument) async {
+        await _Concurrency.Task.detached(priority: .userInitiated) {
+            _ = try? document.materialized()
+        }.value
+        if !_Concurrency.Task.isCancelled { revision += 1 }
+    }
+
+    func visibleNote(trash: Bool) -> Note? {
+        if let selected, (selected.deletedAt != nil) == trash { return selected }
+        let fallback = trash ? mostRecentlyDeletedID : directoryNotes.first { $0.deletedAt == nil }?.id
+        return fallback.flatMap(note)
+    }
+
+    func rows(trash: Bool, query: String, folder: String?) -> [Note] {
         let filtered = notes.filter {
             ($0.deletedAt != nil) == trash &&
             (trash || folder == nil || $0.folder == folder) &&
-            (trash || !favorites || $0.favorite) &&
             (query.isEmpty || $0.document.matches(query, prefix: $0.title))
         }
         return trash ? filtered.sorted { $0.deletedAt! > $1.deletedAt! } : filtered
@@ -380,7 +604,25 @@ final class NotesWorkspaceModel: ObservableObject {
 
     func sort(_ order: NoteListSort) {
         _ = taskWorkspace.sortNotes(byTitle: order == .title)
-        revision += 1
+    }
+
+    func toggleFavorite(_ id: UUID) {
+        edit(id) { $0.favorite.toggle() }
+    }
+
+    func setTags(_ tags: [String], for id: UUID) {
+        guard let note = note(id), note.deletedAt == nil else { return }
+        taskWorkspace.setTags(id, tags)
+    }
+
+    func addTag(_ tag: String, to id: UUID) {
+        guard let note = note(id) else { return }
+        setTags(note.tags + [tag], for: id)
+    }
+
+    func removeTag(_ tag: String, from id: UUID) {
+        guard let note = note(id) else { return }
+        setTags(note.tags.filter { $0 != tag }, for: id)
     }
 
     @discardableResult
@@ -390,7 +632,6 @@ final class NotesWorkspaceModel: ObservableObject {
         let id = taskWorkspace.createNote(title: title, document: document,
                                           folder: name, folderID: folderID(named: name)) ?? UUID()
         if select { selectedID = id }
-        revision += 1
         return id
     }
 
@@ -404,7 +645,6 @@ final class NotesWorkspaceModel: ObservableObject {
               note.document.isEmpty else { return false }
         taskWorkspace.discardNoteForCompensation(id)
         if selectedID == id { selectedID = nil }
-        revision += 1
         return true
     }
 
@@ -441,29 +681,71 @@ final class NotesWorkspaceModel: ObservableObject {
             noteTask.note = meta
         }
         selectedID = noteID
-        revision += 1
         return noteID
     }
 
     func discardCreatedNoteForUndo(_ id: UUID) {
         taskWorkspace.discardNoteForCompensation(id)
         if selectedID == id { selectedID = nil }
-        revision += 1
     }
 
     func restoreCreatedNoteForRedo(_ note: Note) {
         guard !notes.contains(where: { $0.id == note.id }) else { return }
         taskWorkspace.restoreNoteForCompensation(note)
         selectedID = note.id
-        revision += 1
     }
 
     func edit(_ id: UUID, _ mutation: (inout Note) -> Void) {
         taskWorkspace.editNote(id) { task in
             var note = Note(task: task)
             mutation(&note)
+            // A rename from the CLI updates the same heading shown in the editor.
+            if note.title != task.title, let heading = note.titleHeading, heading == task.note?.titleHeading {
+                let renamed = note.headingWithCurrentTitle(heading)
+                note.titleHeading = renamed
+                if note.document.blocks.first?.id == heading.id { note.document.blocks[0] = renamed }
+            }
             Self.apply(note: note, to: &task)
         }
+    }
+
+    /// An existing first heading keeps its identity and formatting in the body.
+    func adoptEditorTitle(_ id: UUID) {
+        guard let task = taskWorkspace.task(for: id), task.isNoteTask, task.deletedAt == nil,
+              task.note?.titleHeading == nil,
+              let heading = try? task.document.materialized().blocks.first, heading.kind == .heading(1) else { return }
+        taskWorkspace.updateNoteText(id, title: heading.plainText.trimmingCharacters(in: .whitespacesAndNewlines),
+                                     titleHeading: heading, document: nil)
+    }
+
+    func updateEditorDocument(_ id: UUID, _ document: NativeDocument) {
+        let rows = document.blocks
+        guard let heading = rows.first, heading.kind == .heading(1),
+              let note = note(id), note.deletedAt == nil else { return }
+        let body: NativeDocument?
+        if note.usesBodyHeadingAsTitle(note.document.blocks.first) {
+            body = document
+        } else if rows.count > 1 || !note.document.isEmpty {
+            body = NativeDocument(blocks: Array(rows.dropFirst()))
+        } else {
+            body = nil
+        }
+        taskWorkspace.updateNoteText(id, title: heading.plainText.trimmingCharacters(in: .whitespacesAndNewlines),
+                                     titleHeading: heading, document: body)
+    }
+
+    private(set) var isSavingTipTapNote = false
+
+    func saveTipTapNote(_ id: UUID, title: String, heading: DocumentBlock, document: NativeDocument) {
+        isSavingTipTapNote = true
+        defer { isSavingTipTapNote = false }
+        taskWorkspace.updateNoteText(id, title: title, titleHeading: heading, document: document)
+    }
+
+    func bodyLine(_ line: Int, forEditorOf id: UUID) -> Int? {
+        guard line > 0, let task = taskWorkspace.task(for: id), task.isNoteTask else { return nil }
+        let note = Note(task: task)
+        return note.usesBodyHeadingAsTitle(note.document.blocks.first) ? line : line - 1
     }
 
     /// 笔记正文的检查项/行内日期提醒写入。笔记即任务实体，落盘与通知排程
@@ -491,7 +773,10 @@ final class NotesWorkspaceModel: ObservableObject {
         meta.folderID = note.folderID
         meta.isFavorite = note.favorite
         meta.icon = note.icon
+        meta.cover = note.cover
+        meta.coverPosition = note.coverPosition
         meta.linkedTaskIDs = note.linkedTaskIDs
+        meta.titleHeading = note.titleHeading
         let storedChanged = note.storedOriginalContentForMigration != meta.storedOriginalContentForMigration
         let referenceChanged = note.deferredOriginalReference !== meta.deferredOriginalReference
         if storedChanged || referenceChanged {
@@ -513,7 +798,6 @@ final class NotesWorkspaceModel: ObservableObject {
         guard taskWorkspace.task(for: id)?.isNoteTask == true else { return .failure(.missingTask) }
         let result = taskWorkspace.setKind(id, .text)
         if result.taskID != nil, selectedID == id { selectedID = nil }
-        revision += 1
         return result
     }
 
@@ -522,20 +806,14 @@ final class NotesWorkspaceModel: ObservableObject {
     func purge(_ id: UUID) { _ = taskWorkspace.purgeNote(id); selectedID = nil }
     func emptyTrash() { _ = taskWorkspace.emptyNoteTrash(); selectedID = nil }
 
-    // MARK: - 任务数据接缝（Round B2 迁移）
-
-    /// NoteStore 拿不到任务数据；由主线在 AppEnvironment 注入：
-    /// `notesWorkspace.taskProvider = { [weak taskWorkspace] in taskWorkspace?.allTasks ?? [] }`。
-    /// 未接线时关联任务区只显示 linkedTaskIDs 命中的任务。
-    var taskProvider: (() -> [Task])?
+    // MARK: - 关联任务
 
     /// 打开关联任务的回调；由主线接 `taskWorkspace.select(id)`（必要时切换 destination）。
     var openTask: ((UUID) -> Void)?
 
     /// Flutter tasksLinkedToNote 语义：sourceNoteID 指向本笔记的未删除任务。
     func tasksLinkedToNote(_ note: Note) -> [Task] {
-        guard let taskProvider else { return [] }
-        return taskProvider().filter { $0.sourceNoteID == note.id && $0.deletedAt == nil }
+        taskWorkspace.tasks(fromNote: note.id)
     }
 
     /// 导入/迁移侧写入原始富文本 JSON；写入后该笔记进入受保护状态
@@ -559,15 +837,7 @@ final class NotesWorkspaceModel: ObservableObject {
             title: notePlainTextCopyTitle(source.title),
             document: NativeDocument(plainText: notePlainTextBody(source.document)),
             folder: source.folder, folderID: source.folderID) else { return nil }
-        if source.favorite {
-            taskWorkspace.editNote(copyID) { task in
-                var meta = task.note ?? TaskNoteMetadata()
-                meta.isFavorite = true
-                task.note = meta
-            }
-        }
         selectedID = copyID
-        revision += 1
         return copyID
     }
 
@@ -575,7 +845,7 @@ final class NotesWorkspaceModel: ObservableObject {
         guard let source = notes.first(where: { $0.id == request.noteID && $0.deletedAt == nil }) else {
             throw AITaskError.sourceMissing
         }
-        let body = DocumentExternalClipboardCodec.fragment(fromMarkdown: text)?.document ?? NativeDocument(plainText: text)
+        let body = DocumentMarkdownImporter.document(from: text) ?? NativeDocument(plainText: text)
         let link = DocumentBlock(kind: .paragraph, runs: [DocumentRun(text: "来源："),
             DocumentRun(text: request.title, marks: [.link(NativeResourceLink.note(source.id).url.absoluteString)])])
         guard let id = taskWorkspace.createNote(title: request.title + "（\(request.action.suffix)）",
@@ -583,7 +853,6 @@ final class NotesWorkspaceModel: ObservableObject {
             throw AITaskError.sourceMissing
         }
         if select { selectedID = id }
-        revision += 1
         return id
     }
 }

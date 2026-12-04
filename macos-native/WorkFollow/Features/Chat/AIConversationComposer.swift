@@ -8,12 +8,13 @@ struct AIConversationComposer<Model: AIConversationComposing>: View {
     var compact = false
     var identifierPrefix = "ai.chat"
     var instanceID: UUID? = nil
+    var submissionDisabled = false
     @Environment(\.workfollowBackgroundTheme) private var backgroundTheme
     @Environment(\.workfollowPageCanvasActive) private var pageCanvasActive
     @State private var inputIsLiveEmpty = true
 
     private var attachments: AIAttachmentDraft { model.attachments }
-    private var canSubmit: Bool { model.canSend && !model.isRunning && !attachments.isImporting }
+    private var canSubmit: Bool { !submissionDisabled && model.canSend && !model.isRunning && !attachments.isImporting }
     private var actionID: String { identifierPrefix + ".send" }
     private var themedInput: Bool { pageCanvasActive && backgroundTheme.isThemed }
 
@@ -67,7 +68,7 @@ struct AIConversationComposer<Model: AIConversationComposing>: View {
                 .accessibilityIdentifier(actionID).workflowActionAnchor(actionID)
                 .workflowActionAnchor(instanceID.map { actionID + "." + $0.uuidString } ?? actionID)
             }
-            if model.isRunning, !model.input.isEmpty {
+            if !submissionDisabled, model.isRunning, !model.input.isEmpty {
                 Text("生成中：按回车把这句话排入队尾，本轮结束后自动发送")
                     .font(WFType.caption).foregroundStyle(WFColors.tertiaryText)
             }
@@ -81,6 +82,7 @@ struct AIConversationComposer<Model: AIConversationComposing>: View {
     }
 
     private func send() {
+        guard !submissionDisabled else { return }
         if canSubmit { submit(); return }
         // 生成中按回车 = 引导（steer）：排队的话在本轮结束后自动发送。
         if model.isRunning, !attachments.isImporting,

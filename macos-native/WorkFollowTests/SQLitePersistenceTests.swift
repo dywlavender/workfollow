@@ -17,6 +17,11 @@ final class SQLitePersistenceTests: XCTestCase {
         Task(id: UUID(), title: title, list: .inbox, priority: .none, schedule: TaskSchedule(),
              parentID: nil, childOrder: 0, createdAt: now, updatedAt: now)
     }
+    private func storedTask(_ task: Task) throws -> Task {
+        var expected = task
+        expected.document = try TipTapTaskTestSupport.compactBody(task.document)
+        return expected
+    }
     private func flush(_ coordinator: PersistenceCoordinator) {
         let done = expectation(description: "database committed")
         coordinator.flush { error in XCTAssertNil(error); done.fulfill() }
@@ -39,7 +44,7 @@ final class SQLitePersistenceTests: XCTestCase {
         try bytes.write(to: legacy)
         let repository = NativePreviewRepository(directory: directory)
         let restored = try XCTUnwrap(try repository.load())
-        XCTAssertEqual(restored.tasks, original.tasks)
+        XCTAssertEqual(restored.tasks, try original.tasks.map(storedTask))
         XCTAssertEqual(restored.notes, original.notes)
         XCTAssertEqual(restored.taskLists, original.taskLists)
         XCTAssertEqual(restored.taskTags, original.taskTags)
@@ -95,7 +100,7 @@ final class SQLitePersistenceTests: XCTestCase {
         batch.metadata = NativeWorkspaceSnapshot(tasks: [], notes: [], taskTags: [root, renamed])
         try repository.apply(batch)
         XCTAssertEqual(try repository.load()?.taskTags, [root, renamed])
-        XCTAssertEqual(try repository.load()?.tasks, [tagged])
+        XCTAssertEqual(try repository.load()?.tasks, [try storedTask(tagged)])
         XCTAssertEqual(try db.rows("SELECT id FROM tag_body_audit").count, 0)
 
         let backup = try XCTUnwrap(repository.backupNow(now: now))
@@ -105,7 +110,7 @@ final class SQLitePersistenceTests: XCTestCase {
         try repository.apply(batch)
         try repository.restoreBackup(at: backup, now: now.addingTimeInterval(60))
         XCTAssertEqual(try repository.load()?.taskTags, [root, renamed])
-        XCTAssertEqual(try repository.load()?.tasks, [tagged])
+        XCTAssertEqual(try repository.load()?.tasks, [try storedTask(tagged)])
     }
 
     func testApplicationPersistsHydratedLegacyTagReferencesBeforeAnyTaskEdit() throws {
@@ -133,7 +138,7 @@ final class SQLitePersistenceTests: XCTestCase {
         XCTAssertEqual(snapshot.tasks.first?.tagReferences, references)
         XCTAssertEqual(snapshot.taskTags?.first { $0.name == "已有身份" }?.id, existingTagID)
         XCTAssertEqual(snapshot.taskTags?.first { $0.name == newTag.name }?.id, newTag.id)
-        XCTAssertEqual(snapshot.tasks.first?.document, legacyTask.document)
+        XCTAssertEqual(snapshot.tasks.first?.document, try TipTapTaskTestSupport.compactBody(legacyTask.document))
         XCTAssertEqual(environment.documentReadCount, 0)
         let restarted = TaskWorkspaceModel(clock: { self.now }, initialTasks: snapshot.tasks,
                                           initialTags: snapshot.taskTags)
@@ -159,7 +164,7 @@ final class SQLitePersistenceTests: XCTestCase {
         flush(coordinator)
         XCTAssertEqual(try db.rows("SELECT kind FROM audit WHERE kind='task'").count, 1)
         XCTAssertEqual(try db.rows("SELECT kind FROM audit WHERE kind='document'").count, 0)
-        XCTAssertEqual(try repository.load()?.tasks[0], current)
+        XCTAssertEqual(try repository.load()?.tasks[0], try storedTask(current))
         XCTAssertEqual(try repository.load()?.tasks.count, 1_000)
     }
 
@@ -174,7 +179,7 @@ final class SQLitePersistenceTests: XCTestCase {
         coordinator.schedule(changes: TaskChangeSet(before: [a, edited], after: [edited]))
         coordinator.schedule(changes: TaskChangeSet(before: [edited], after: [a, edited]))
         flush(coordinator)
-        XCTAssertEqual(try repository.load()?.tasks, [a, edited])
+        XCTAssertEqual(try repository.load()?.tasks, try [a, edited].map(storedTask))
     }
 
     func testFailedBatchRollsBackTaskAndNoteTogether() throws {
@@ -189,7 +194,7 @@ final class SQLitePersistenceTests: XCTestCase {
         batch.tasks[before.id] = TaskChangeSet(updatedFrom: before, to: next).entries.first
         batch.noteUpserts[note.id] = note
         XCTAssertThrowsError(try repository.apply(batch))
-        XCTAssertEqual(try repository.load()?.tasks, [before])
+        XCTAssertEqual(try repository.load()?.tasks, [try storedTask(before)])
         XCTAssertEqual(try repository.load()?.notes, [])
     }
 
@@ -201,7 +206,7 @@ final class SQLitePersistenceTests: XCTestCase {
         let summary = try XCTUnwrap(repository.taskSummaries(limit: 1).first)
         XCTAssertEqual(summary.title, original.title)
         XCTAssertEqual(summary.id, original.id)
-        XCTAssertEqual(try repository.taskDocument(id: original.id), original.document)
+        XCTAssertEqual(try repository.taskDocument(id: original.id), try TipTapTaskTestSupport.compactBody(original.document))
     }
 
     func testHistoryAppendEncodesOneRecordAndDateQueryIsBounded() throws {
@@ -247,7 +252,7 @@ final class SQLitePersistenceTests: XCTestCase {
         let done = expectation(description: "termination flush")
         environment.flush { error in XCTAssertNil(error); done.fulfill() }
         wait(for: [done], timeout: 5)
-        XCTAssertEqual(try repository.load()?.tasks, [replacement])
+        XCTAssertEqual(try repository.load()?.tasks, [try storedTask(replacement)])
         XCTAssertEqual(try repository.load()?.notes, [])
     }
 
@@ -315,10 +320,10 @@ final class SQLitePersistenceTests: XCTestCase {
         try repository.apply(batch)
         let backup = try XCTUnwrap(repository.backupNow(now: now))
         let reader = SQLiteWorkspaceRepository(directory: directory)
-        XCTAssertEqual(try reader.readBackup(at: backup).tasks, [changed])
+        XCTAssertEqual(try reader.readBackup(at: backup).tasks, [try storedTask(changed)])
         let json = directory.appendingPathComponent("old-backup.json")
         try JSONEncoder().encode(NativeWorkspaceSnapshot(tasks: [original], notes: [])).write(to: json)
         try repository.restoreBackup(at: json, now: now.addingTimeInterval(60))
-        XCTAssertEqual(try repository.load()?.tasks, [original])
+        XCTAssertEqual(try repository.load()?.tasks, [try storedTask(original)])
     }
 }

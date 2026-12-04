@@ -31,15 +31,11 @@ final class TaskRowTitleFocusTests: XCTestCase {
             try InspectorPanelTestSupport.click(try XCTUnwrap(frames[.init(taskID: id, part: .title)]),
                                                in: host, window: window)
         }
-        func inspector(in view: NSView) -> MilkdownWebView? {
-            if let native = view as? MilkdownWebView { return native }
-            return view.subviews.lazy.compactMap { inspector(in: $0) }.first
-        }
         try clickTitle(first)
         let firstField = try XCTUnwrap(titleFields(in: host).first { $0.stringValue == "第一条待改标题" })
         XCTAssertTrue(window.firstResponder === firstField.currentEditor())
         XCTAssertEqual(workspace.selectedTaskID, first)
-        XCTAssertEqual(inspector(in: host)?.documentIdentity, first)
+        _ = try TipTapTaskTestSupport.editor(in: host, id: first)
         let editor = try XCTUnwrap(firstField.currentEditor() as? NSTextView)
         editor.selectAll(nil)
         editor.insertText("已经修改的第一条", replacementRange: editor.selectedRange())
@@ -47,14 +43,14 @@ final class TaskRowTitleFocusTests: XCTestCase {
         try clickTitle(second)
         XCTAssertEqual(workspace.task(for: first)?.title, "已经修改的第一条")
         XCTAssertEqual(workspace.selectedTaskID, second)
-        XCTAssertEqual(inspector(in: host)?.documentIdentity, second)
+        let inspector = try TipTapTaskTestSupport.editor(in: host, id: second)
         let secondField = try XCTUnwrap(titleFields(in: host).first { $0.stringValue == "第二条待改标题" })
         XCTAssertTrue(window.firstResponder === secondField.currentEditor())
         XCTAssertFalse(firstField.editingSession)
         try clickTitle(second)
         XCTAssertEqual(workspace.selectedTaskID, second, "再次点击当前任务不能收起详情")
         XCTAssertTrue(window.firstResponder === secondField.currentEditor())
-        XCTAssertEqual(inspector(in: host)?.documentIdentity, second)
+        XCTAssertEqual(inspector.documentIdentity, second)
     }
 
     func testDeferredFocusRestoreDoesNotTakeFocusBackFromTheNextTask() throws {
@@ -90,7 +86,7 @@ final class TaskRowTitleFocusTests: XCTestCase {
         let titleHost = NSHostingView(rootView: TaskRowTitleField(title: "任务", color: .primary,
             onEditingRequested: {}, onEditingBegan: {},
             onEditingEnded: {}, onCommit: { _ in }).frame(height: 30))
-        let body = NativeTextView(frame: CGRect(x: 0, y: 40, width: 390, height: 60), textContainer: nil)
+        let body = NSTextView(frame: CGRect(x: 0, y: 40, width: 390, height: 60))
         let host = NSView(frame: CGRect(x: 0, y: 0, width: 390, height: 100))
         titleHost.frame = CGRect(x: 0, y: 0, width: 390, height: 30)
         host.addSubview(titleHost); host.addSubview(body)

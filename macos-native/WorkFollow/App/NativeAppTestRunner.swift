@@ -1,6 +1,7 @@
 import AppKit
 
 #if DEBUG && WORKFOLLOW_APP_TEST_HOST
+import MachO
 import XCTest
 import ObjectiveC.runtime
 #endif
@@ -36,14 +37,22 @@ enum NativeAppTestRunner {
                 owner.orderBack(nil)
                 let suite = XCTestSuite(name: "WorkFollow App tests")
                 if selected.isEmpty {
-                    let capacity = objc_getClassList(nil, 0)
-                    let classes = UnsafeMutablePointer<AnyClass>.allocate(capacity: Int(capacity))
-                    defer { classes.deallocate() }
-                    let count = objc_getClassList(AutoreleasingUnsafeMutablePointer(classes), capacity)
-                    for index in 0..<Int(count) {
-                        if let type = classes[index] as? XCTestCase.Type, NSStringFromClass(type).hasPrefix("WorkFollowTests.") {
-                            suite.addTest(type.defaultTestSuite)
-                        }
+                    var count: UInt32 = 0
+                    // Only inspect the loaded test image. Some macOS proxy
+                    // classes in the process cannot receive Swift cast messages.
+                    // The Objective-C runtime expects the exact path known to dyld.
+                    guard let executable = bundle.executableURL?.lastPathComponent,
+                          let image = (0..<_dyld_image_count()).lazy.compactMap({ _dyld_get_image_name($0) })
+                              .first(where: { URL(fileURLWithPath: String(cString: $0)).lastPathComponent == executable }),
+                          let classes = objc_copyClassNamesForImage(image, &count) else {
+                        throw AIBackendError.failed("无法枚举 XCTest 包内的测试类型。")
+                    }
+                    defer { free(UnsafeMutableRawPointer(classes)) }
+                    let testTypes = (0..<Int(count)).compactMap { index in
+                        objc_getClass(String(cString: classes[index])) as? XCTestCase.Type
+                    }
+                    for type in testTypes.sorted(by: { NSStringFromClass($0) < NSStringFromClass($1) }) {
+                        suite.addTest(type.defaultTestSuite)
                     }
                 } else {
                     for name in selected {

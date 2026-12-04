@@ -4,22 +4,39 @@ import XCTest
 
 @MainActor
 final class NoteFeatureTests: XCTestCase {
-    func testNoteChecklistToggleChangesOnlyClickedParagraphAndSupportsUndo() {
-        let view = NativeTextView(frame: .zero, textContainer: nil)
-        view.profile = DocumentProfile(noteSlash: true)
+    func testDirectoryChangesOnlyWhenNoteRowsChange() throws {
+        let tasks = TaskWorkspaceModel(seedDemoData: false)
+        let notes = NotesWorkspaceModel(taskWorkspace: tasks)
+        let first = notes.create(title: "A")
+        let second = notes.create(title: "B")
+        let originalDirectory = notes.directoryRevision
+
+        let task = try XCTUnwrap(tasks.createTask(title: "普通任务", in: .inbox).taskID)
+        _ = tasks.setTitle(task, "更改任务标题")
+        notes.edit(second) { $0.document = NativeDocument(plainText: "更新笔记正文") }
+        XCTAssertEqual(notes.directoryRevision, originalDirectory)
+        XCTAssertEqual(notes.visibleNote(trash: false)?.document.plainText, "更新笔记正文")
+
+        notes.sort(.title)
+        XCTAssertEqual(notes.directoryNotes.map(\.id), [first, second])
+        XCTAssertGreaterThan(notes.directoryRevision, originalDirectory)
+        notes.edit(second) { $0.title = "改名" }
+        XCTAssertEqual(notes.directoryNotes.first { $0.id == second }?.title, "改名")
+    }
+
+    func testNoteChecklistToggleChangesOnlyClickedParagraphAndSupportsUndo() async throws {
         let document = NativeDocument(blocks: [
-            DocumentBlock(kind: .checklist(false), runs: [DocumentRun(text: "第一项")]),
-            DocumentBlock(kind: .checklist(false), runs: [DocumentRun(text: "第二项")])
+            DocumentBlock(kind: .checklist(false), runs: [.init(text: "第一项")]),
+            DocumentBlock(kind: .checklist(false), runs: [.init(text: "第二项")])
         ])
-        view.textStorage?.setAttributedString(DocumentTextCodec.render(document))
-        view.setSelectedRange(NSRange(location: 5, length: 0))
-        view.toggleNoteChecklist(at: 0)
-        let result = DocumentTextCodec.decode(view.attributedString(), preserving: document)
-        XCTAssertEqual(result.blocks.map(\.kind), [.checklist(true), .checklist(false)])
-        XCTAssertEqual(view.selectedRange(), NSRange(location: 5, length: 0))
-        view.undoManager?.undo()
-        XCTAssertEqual(DocumentTextCodec.decode(view.attributedString(), preserving: document).blocks.map(\.kind),
-                       [.checklist(false), .checklist(false)])
+        let (editor, window) = try await TipTapTaskTestSupport.open(document)
+        defer { window.close() }
+        try TipTapTaskTestSupport.script(editor, "document.querySelectorAll('.note-body li input[type=checkbox]')[1].click()")
+        try await editor.flush()
+        XCTAssertEqual(editor.document.blocks.map(\.kind), [.checklist(false), .checklist(true)])
+        try TipTapTaskTestSupport.command(editor, "undo")
+        try await editor.flush()
+        XCTAssertEqual(editor.document.blocks.map(\.kind), [.checklist(false), .checklist(false)])
     }
 
     func testFolderChangesAlsoApplyToTrashWithoutChangingDeletionOrder() throws {
@@ -68,24 +85,18 @@ final class NoteFeatureTests: XCTestCase {
         XCTAssertNil(model.folderNodes.first { $0.id == id }?.nameColorHex)
     }
 
-    func testNoteSlashMatchesFlutterSharedDocumentCommands() {
-        let profile = DocumentProfile(noteSlash: true)
-        XCTAssertEqual(profile.slashCommands.map(\.title), ["一级标题", "二级标题", "三级标题", "无序列表", "有序列表", "检查项", "引用", "水平分割线", "附件", "流程图（draw.io）"])
-        XCTAssertFalse(profile.taskSlash)
-        XCTAssertTrue(profile.compactSlash)
-    }
     func testNoteIndexSortAndCreationInCurrentFolder() {
         let a = Note(id: UUID(), title: "A", document: .empty, folder: "工作", favorite: true,
                      updatedAt: Date(timeIntervalSince1970: 1))
         let b = Note(id: UUID(), title: "B", document: .empty, folder: "未归档",
                      updatedAt: Date(timeIntervalSince1970: 2))
         let model = NotesWorkspaceModel(initialNotes: [a, b])
-        XCTAssertEqual(model.rows(trash: false, query: "", folder: nil, favorites: false).map(\.title), ["A", "B"])
+        XCTAssertEqual(model.rows(trash: false, query: "", folder: nil).map(\.title), ["A", "B"])
         model.sort(.recentlyEdited)
-        XCTAssertEqual(model.rows(trash: false, query: "", folder: nil, favorites: false).map(\.title), ["B", "A"])
+        XCTAssertEqual(model.rows(trash: false, query: "", folder: nil).map(\.title), ["B", "A"])
         model.sort(.title)
-        XCTAssertEqual(model.rows(trash: false, query: "", folder: nil, favorites: false).map(\.title), ["A", "B"])
-        XCTAssertEqual(model.rows(trash: false, query: "", folder: "工作", favorites: true).map(\.id), [a.id])
+        XCTAssertEqual(model.rows(trash: false, query: "", folder: nil).map(\.title), ["A", "B"])
+        XCTAssertEqual(model.rows(trash: false, query: "", folder: "工作").map(\.id), [a.id])
         model.create(folder: "工作")
         XCTAssertEqual(model.selected?.folder, "工作")
         XCTAssertEqual(model.folders, ["工作"])
@@ -131,17 +142,17 @@ final class NoteFeatureTests: XCTestCase {
         model.create()
         let second = try XCTUnwrap(model.selectedID)
         model.edit(second) { $0.title = "B" }
-        model.edit(first) { $0.document = NativeDocument(plainText: "更新正文"); $0.favorite = true }
-        XCTAssertEqual(model.rows(trash: false, query: "", folder: nil, favorites: false).map(\.id), [second, first])
+        model.edit(first) { $0.document = NativeDocument(plainText: "更新正文") }
+        XCTAssertEqual(model.rows(trash: false, query: "", folder: nil).map(\.id), [second, first])
         model.sort(.title)
         model.edit(second) { $0.title = "0" }
-        XCTAssertEqual(model.rows(trash: false, query: "", folder: nil, favorites: false).map(\.id), [first, second])
+        XCTAssertEqual(model.rows(trash: false, query: "", folder: nil).map(\.id), [first, second])
         let data = try JSONEncoder().encode(NativeWorkspaceSnapshot(tasks: [], notes: model.notes))
         let saved = try JSONDecoder().decode(NativeWorkspaceSnapshot.self, from: data)
         let reopened = NotesWorkspaceModel(initialNotes: saved.notes)
-        XCTAssertEqual(reopened.rows(trash: false, query: "", folder: nil, favorites: false).map(\.id), [first, second])
+        XCTAssertEqual(reopened.rows(trash: false, query: "", folder: nil).map(\.id), [first, second])
         reopened.create()
-        XCTAssertEqual(reopened.rows(trash: false, query: "", folder: nil, favorites: false).first?.id, reopened.selectedID)
+        XCTAssertEqual(reopened.rows(trash: false, query: "", folder: nil).first?.id, reopened.selectedID)
     }
 
     // MARK: - 页脚字数统计（去空白 rune 计数）
@@ -181,6 +192,7 @@ final class NoteFeatureTests: XCTestCase {
         } ?? false)
         // 副本是本地笔记，不再受保护；原笔记与原文 JSON 保持不动
         XCTAssertFalse(copy?.hasPreservedRichContent ?? true)
+        XCTAssertEqual(copy?.favorite, false)
         XCTAssertEqual(model.notes.first { $0.id == source.id }?.originalContentJson, source.originalContentJson)
         XCTAssertEqual(model.notes.first { $0.id == source.id }?.document, document)
 
@@ -224,59 +236,32 @@ final class NoteFeatureTests: XCTestCase {
         XCTAssertEqual(legacyNote, note)
     }
 
-    // MARK: - 关联任务区：taskProvider / openTask 接缝
+    // MARK: - 关联任务区
 
-    func testTaskProviderSeamListsTasksLinkedToNote() {
+    func testLinkedTasksUseCurrentWorkspaceRows() {
         let noteID = UUID()
         let note = Note(id: noteID, title: "笔记", document: .empty, folder: "未归档",
                         updatedAt: Date(timeIntervalSince1970: 0))
         let linked = makeTask(id: UUID(), title: "来自笔记的行动项", sourceNoteID: noteID)
         let deleted = makeTask(id: UUID(), title: "已删除", sourceNoteID: noteID, deletedAt: Date(timeIntervalSince1970: 5))
         let other = makeTask(id: UUID(), title: "别人的任务", sourceNoteID: UUID())
-        let model = NotesWorkspaceModel(initialNotes: [note])
-
-        // 未接线时安全降级为空
-        XCTAssertNil(model.taskProvider)
-        XCTAssertTrue(model.tasksLinkedToNote(note).isEmpty)
-
-        model.taskProvider = { [linked, deleted, other] }
-        XCTAssertEqual(model.tasksLinkedToNote(note).map(\.title), ["来自笔记的行动项"])
+        let tasks = TaskWorkspaceModel(initialTasks: [note.migratedTask(), linked, deleted, other])
+        let model = NotesWorkspaceModel(taskWorkspace: tasks)
+        XCTAssertEqual(model.tasksLinkedToNote(note).map(\.id), [linked.id])
+        _ = tasks.complete(linked.id)
+        XCTAssertTrue(model.tasksLinkedToNote(note).first?.isClosed == true)
     }
 
     // MARK: - 格式工具条命令覆盖（迁移项：高亮/链接/时间/代码/引用/附件全部走命令通道）
 
-    func testFormatToolbarCommandSetCoversMigratedMarksAndBlocks() {
-        for mark in [DocumentMark.bold, .italic, .underline, .strikethrough, .highlight, .code] {
-            XCTAssertNotNil(DocumentFormatCommand.commands.first { $0.mark == mark }, "缺少 \(mark) 命令")
-        }
-        let blocks: [DocumentBlockKind] = [.paragraph, .heading(1), .heading(2), .heading(3),
-                                           .quote, .code, .bullet, .ordered, .checklist(false)]
-        for kind in blocks {
-            XCTAssertNotNil(DocumentFormatCommand.commands.first { $0.block == kind }, "缺少 \(kind) 命令")
-        }
-    }
-
     // MARK: - 链接 / 高亮 mark 命令往返（DocumentContentTests 风格）
 
-    func testHighlightAndLinkMarkCommandsRoundTrip() throws {
-        let editor = NativeTextView(frame: .zero, textContainer: nil)
-        let document = NativeDocument(blocks: [DocumentBlock(kind: .paragraph, runs: [DocumentRun(text: "重点句子")])])
-        editor.textStorage?.setAttributedString(DocumentTextCodec.render(document))
-        editor.setSelectedRange(NSRange(location: 0, length: 4))
-
-        let highlight = try XCTUnwrap(DocumentFormatCommand.commands.first { $0.mark == .highlight })
-        editor.applyFormat(highlight)
-        editor.setDocumentLink("https://example.com/path", range: NSRange(location: 0, length: 4))
-
-        let decoded = DocumentTextCodec.decode(editor.attributedString(), preserving: document)
-        XCTAssertEqual(decoded.plainText, "重点句子")
-        XCTAssertTrue(decoded.blocks[0].runs[0].marks.contains(.highlight))
-        XCTAssertTrue(decoded.blocks[0].runs[0].marks.contains(.link("https://example.com/path")))
-
-        // JSON 往返 + 再渲染仍保留
-        let restored = try JSONDecoder().decode(NativeDocument.self, from: JSONEncoder().encode(decoded))
-        let rerendered = DocumentTextCodec.decode(DocumentTextCodec.render(restored), preserving: restored)
-        XCTAssertEqual(rerendered.blocks[0].runs[0].marks, decoded.blocks[0].runs[0].marks)
+    func testHighlightAndLinkMarksRoundTrip() throws {
+        let link = DocumentMark.link("https://example.com/")
+        let old = NativeDocument(blocks: [.init(kind: .paragraph, runs: [.init(text: "文字", marks: [link, .highlight])])])
+        let rich = try LegacyQuillToTipTapMigrator.compactDocument(old).nativeBody()
+        let restored = try JSONDecoder().decode(NativeDocument.self, from: JSONEncoder().encode(rich))
+        XCTAssertEqual(restored.blocks.first?.runs.first?.marks, [link, .highlight])
     }
 
     // MARK: - 图片粘贴：data URL 附件块承载并往返
@@ -298,23 +283,12 @@ final class NoteFeatureTests: XCTestCase {
         let document = NativeDocument(blocks: [DocumentBlock(kind: .paragraph, runs: [
             DocumentRun(text: "前文 "), DocumentRun(text: "\u{FFFC}", attachment: attachment)
         ])])
-        let rendered = DocumentTextCodec.render(document)
-        // data URL 附件渲染成真实图片，而不是 📎 文本单元（“前文 ”为 3 个 UTF-16 单元，附件在其后）
-        let textAttachment = try XCTUnwrap(rendered.attribute(.attachment, at: 3, effectiveRange: nil) as? NSTextAttachment)
-        XCTAssertNotNil(textAttachment.image)
-        // data URL 不是文件路径：url(for:) 返回 nil，双击不会误打开
+        XCTAssertNotNil(NativeAttachmentFiles.pastedImage(from: attachment))
         XCTAssertNil(NativeAttachmentFiles.url(for: attachment))
-
-        let decoded = DocumentTextCodec.decode(rendered, preserving: document)
-        XCTAssertEqual(decoded.plainText, "前文 \u{FFFC}")
-        XCTAssertEqual(decoded.blocks[0].runs[1].attachment, attachment)
-        let restored = try JSONDecoder().decode(NativeDocument.self, from: JSONEncoder().encode(decoded))
-        XCTAssertEqual(restored.blocks[0].runs[1].attachment, attachment)
-        XCTAssertEqual(DocumentTextCodec.decode(DocumentTextCodec.render(restored), preserving: restored)
-            .blocks[0].runs[1].attachment, attachment)
-
-        // 缩放护栏：小于上限的图原样返回
-        XCTAssertEqual(NativeTextView.normalizedPNG(png), png)
+        let rich = try LegacyQuillToTipTapMigrator.compactDocument(document).nativeBody()
+        let restored = try JSONDecoder().decode(NativeDocument.self, from: JSONEncoder().encode(rich))
+        XCTAssertEqual(restored.blocks.flatMap(\.runs).first(where: { $0.attachment != nil })?.attachment?.storedName,
+                       attachment.storedName)
     }
 
     // MARK: - 工具

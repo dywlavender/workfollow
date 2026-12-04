@@ -77,6 +77,13 @@ enum NativeAttachmentFiles {
         return attachments
     }
 
+    static func pastedImage(from file: NativeAttachment) -> NSImage? {
+        guard file.storedName.hasPrefix("data:image/"),
+              let comma = file.storedName.firstIndex(of: ","),
+              let data = Data(base64Encoded: String(file.storedName[file.storedName.index(after: comma)...])) else { return nil }
+        return NSImage(data: data)
+    }
+
     static func url(for attachment: NativeAttachment) -> URL? {
         guard attachment.storedName == (attachment.storedName as NSString).lastPathComponent else { return nil }
         return directory.appendingPathComponent(attachment.storedName)

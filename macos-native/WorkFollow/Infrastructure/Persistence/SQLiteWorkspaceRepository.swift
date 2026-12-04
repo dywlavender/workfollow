@@ -35,7 +35,7 @@ final class SQLiteWorkspaceRepository {
         let db = try SQLiteDatabase(url: url)
         let version = try db.rows("PRAGMA user_version").first?.first.flatMap { $0 }
             .flatMap { String(data: $0, encoding: .utf8) }.flatMap(Int.init) ?? 0
-        guard version <= 3 else { throw incompatible() }
+        guard version <= 4 else { throw incompatible() }
         if version == 0 {
             try db.transaction {
                 try db.execute("CREATE TABLE IF NOT EXISTS workspace_state (key TEXT PRIMARY KEY, value BLOB NOT NULL)")
@@ -66,6 +66,18 @@ final class SQLiteWorkspaceRepository {
             try db.transaction {
                 try rebuildDocumentSummaries(db)
                 try db.execute("PRAGMA user_version=3")
+            }
+        }
+        if version < 4 {
+            try db.transaction {
+                let migrated = try db.rows("PRAGMA table_info(task_documents)").contains {
+                    $0[1].flatMap { String(data: $0, encoding: .utf8) } == "block_doc"
+                }
+                if !migrated {
+                    try db.execute("ALTER TABLE task_documents ADD COLUMN block_doc TEXT")
+                    try db.execute("ALTER TABLE task_documents ADD COLUMN block_projection BLOB")
+                    try db.execute("PRAGMA user_version=4")
+                }
             }
         }
         return db
@@ -142,9 +154,9 @@ final class SQLiteWorkspaceRepository {
             }
             return Self.snapshot(metadata: metadata, tasks: tasks, notes: notes)
         }
-        let tasks = try db.rows("SELECT t.metadata, d.document FROM tasks t JOIN task_documents d ON d.id=t.id ORDER BY t.position").map { row -> Task in
+        let tasks = try db.rows("SELECT t.metadata, COALESCE(d.block_projection,d.document), d.block_doc FROM tasks t JOIN task_documents d ON d.id=t.id ORDER BY t.position").map { row -> Task in
             var task = try decoder.decode(Task.self, from: row[0]!)
-            task.document = try decoder.decode(NativeDocument.self, from: row[1]!)
+            task.document = try Self.decodeTaskDocument(row[1]!, blocks: row[2])
             attachLegacyOriginal(to: &task)
             return task
         }
@@ -181,7 +193,12 @@ final class SQLiteWorkspaceRepository {
             try writeMetadata(snapshot, db: db)
             if verifyImport {
                 let restored = try load(from: db)
-                guard restored?.tasks == snapshot.tasks, restored?.notes == snapshot.notes,
+                let expectedTasks = try snapshot.tasks.map { task in
+                    var expected = task
+                    expected.document = try Self.persistedBody(for: task)
+                    return expected
+                }
+                guard restored?.tasks == expectedTasks, restored?.notes == snapshot.notes,
                       try encoder.encode(restored.map { Self.snapshot(metadata: $0, tasks: [], notes: []) }) ==
                           encoder.encode(Optional(Self.snapshot(metadata: snapshot, tasks: [], notes: []))) else {
                     throw NSError(domain: "WorkFollow.Storage", code: 2,
@@ -243,6 +260,31 @@ final class SQLiteWorkspaceRepository {
                 merged = NativeWorkspaceSnapshot(tasks: [], notes: [], notesMergedIntoTasks: true)
             }
             try writeMetadata(merged, db: db)
+        }
+    }
+
+    func importMarkdownComparisonNotes(from source: URL) throws -> Bool {
+        guard FileManager.default.fileExists(atPath: source.path) else { return false }
+        let db = try database()
+        return try db.transaction {
+            guard try db.rows("SELECT 1 FROM workspace_state WHERE key='markdown_notes_imported'").isEmpty else { return false }
+            struct ImportedNote: Decodable { let id: UUID; let title: String; let markdown: String }
+            let records = try decoder.decode([ImportedNote].self, from: Data(contentsOf: source))
+            let updated = (try source.resourceValues(forKeys: [.contentModificationDateKey])).contentModificationDate ?? Date()
+            for record in records.reversed() {
+                guard try db.rows("SELECT 1 FROM tasks WHERE id=?", [.text(record.id.uuidString)]).isEmpty else { continue }
+                let code = DocumentCodeMetadata(groupID: UUID(), language: LegacyQuillToTipTapMigrator.comparisonPageSource)
+                let raw = record.markdown.components(separatedBy: "\n").map {
+                    DocumentBlock(kind: .code, runs: [DocumentRun(text: $0)], code: code)
+                }
+                let note = Note(id: record.id, title: record.title, document: NativeDocument(blocks: raw),
+                                folder: "Markdown 笔记", updatedAt: updated)
+                try write(note.migratedTask(), position: nil, document: true, db: db)
+            }
+            if try state(db) == nil { try writeMetadata(NativeWorkspaceSnapshot(tasks: [], notes: []), db: db) }
+            try db.execute("INSERT INTO workspace_state(key,value) VALUES ('markdown_notes_imported','1')")
+            if !records.isEmpty { try knowledgeIndex.invalidate(in: db) }
+            return !records.isEmpty
         }
     }
 
@@ -315,12 +357,45 @@ final class SQLiteWorkspaceRepository {
                 task.schedule.dueAt.map { .real($0.timeIntervalSince1970) } ?? .null,
                 task.deletedAt.map { .real($0.timeIntervalSince1970) } ?? .null, .blob(try encoder.encode(metadata))])
         if document {
-            try db.execute("INSERT INTO task_documents(id,document,plain_text) VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET document=excluded.document,plain_text=excluded.plain_text",
-                [id, .blob(try encoder.encode(task.document)), .text(task.document.plainText)])
+            let body = try Self.persistedBody(for: task)
+            if let blocks = body.noteBlocks {
+                let projection = try encoder.encode(BlockProjection(blocks: body.blocks))
+                let json = String(decoding: try encoder.encode(blocks), as: UTF8.self)
+                try db.execute("""
+                    INSERT INTO task_documents(id,document,plain_text,block_doc,block_projection) VALUES (?,?,?,?,?)
+                    ON CONFLICT(id) DO UPDATE SET plain_text=excluded.plain_text,
+                    block_doc=excluded.block_doc,block_projection=excluded.block_projection
+                    """, [id, .blob(projection), .text(body.plainText), .text(json), .blob(projection)])
+            } else {
+                // A note imported by the CLI may still use the compatibility body until it is edited.
+                try db.execute("""
+                    INSERT INTO task_documents(id,document,plain_text) VALUES (?,?,?)
+                    ON CONFLICT(id) DO UPDATE SET
+                    document=CASE WHEN block_projection IS NULL THEN excluded.document ELSE document END,
+                    plain_text=excluded.plain_text,block_doc=NULL,
+                    block_projection=CASE WHEN block_projection IS NULL THEN NULL ELSE excluded.document END
+                    """, [id, .blob(try encoder.encode(body)), .text(body.plainText)])
+            }
             let summary = DocumentSummary(task.document,
                 hasOriginalContent: task.isNoteTask ? task.note?.hasPreservedRichContent : nil)
             try db.execute("UPDATE tasks SET document_summary=? WHERE id=?", [.blob(try encoder.encode(summary)), id])
         }
+    }
+
+    private struct BlockProjection: Encodable { let blocks: [DocumentBlock] }
+
+    private static func persistedBody(for task: Task) throws -> NativeDocument {
+        let body = try task.document.materialized()
+        guard !task.isNoteTask else { return body }
+        return NativeDocument(blocks: body.blocks, noteBlocks: try LegacyQuillToTipTapMigrator.compactDocument(body))
+    }
+
+    private static func decodeTaskDocument(_ data: Data, blocks: Data?) throws -> NativeDocument {
+        let decoder = JSONDecoder()
+        let projection = try decoder.decode(NativeDocument.self, from: data)
+        guard let blocks else { return projection }
+        let root = try decoder.decode(TipTapNoteNode.self, from: blocks)
+        return NativeDocument(blocks: projection.blocks, noteBlocks: root)
     }
 
     private func write(_ note: Note, position: Int, document: Bool = true, db: SQLiteDatabase) throws {
@@ -342,9 +417,10 @@ final class SQLiteWorkspaceRepository {
         let value = try decoder.decode(DocumentSummary.self, from: summary)
         return NativeDocument(deferred: DeferredDocument(summary: value, loader: { [self] in
             let db = try SQLiteDatabase(url: url, readOnly: true)
-            let table = notes ? "note_documents" : "task_documents"
-            guard let data = try db.rows("SELECT document FROM \(table) WHERE id=?", [.text(id.uuidString)]).first?[0] else { throw missingDocument() }
-            let document = try JSONDecoder().decode(NativeDocument.self, from: data)
+            let select = notes ? "SELECT document,NULL FROM note_documents WHERE id=?"
+                : "SELECT COALESCE(block_projection,document),block_doc FROM task_documents WHERE id=?"
+            guard let row = try db.rows(select, [.text(id.uuidString)]).first, let data = row[0] else { throw missingDocument() }
+            let document = try Self.decodeTaskDocument(data, blocks: row[1])
             readsLock.lock(); documentReads += 1; readsLock.unlock()
             return document
         }, search: { [self] query, lowercase in
@@ -426,8 +502,9 @@ final class SQLiteWorkspaceRepository {
     }
     func taskDocument(id: UUID) throws -> NativeDocument? {
         let db = try database()
-        return try db.rows("SELECT document FROM task_documents WHERE id=?", [.text(id.uuidString)]).first?[0]
-            .map { try decoder.decode(NativeDocument.self, from: $0) }
+        guard let row = try db.rows("SELECT COALESCE(block_projection,document),block_doc FROM task_documents WHERE id=?",
+                                    [.text(id.uuidString)]).first, let data = row[0] else { return nil }
+        return try Self.decodeTaskDocument(data, blocks: row[1])
     }
     func backup(to target: URL) throws { try database().backup(to: target) }
     func hasWorkspace() throws -> Bool {

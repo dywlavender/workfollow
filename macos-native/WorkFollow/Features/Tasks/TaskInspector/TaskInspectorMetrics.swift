@@ -6,7 +6,7 @@ import Foundation
 enum TaskInspectorMetrics {
     static let headerHeight: CGFloat = 62
     static let completionSize: CGFloat = 15
-    static let footerHeight: CGFloat = DocumentEditorPresentationMetrics.footerHeight
+    static let footerHeight: CGFloat = 48
     /// 内容原点距 Inspector 左缘的基准（规范：`task-inspector-content-alignment.md`）。
     /// 注意两条线的差别：本值是**内容原点**的距离；可见分栏线在内容原点外约 1pt，
     /// 因此"距分栏线"的实测值约为 21pt。
@@ -15,7 +15,7 @@ enum TaskInspectorMetrics {
     static let titleDocumentGap: CGFloat = 16
     // NSTextContainer's default fragment padding is additional to the host inset.
     // Task inspector and note page both subtract it so body ink meets the title.
-    static let documentFragmentPadding = DocumentEditorPresentationMetrics.textContainerFragmentPadding
+    static let documentFragmentPadding: CGFloat = 5
     static var documentLeadingPadding: CGFloat { horizontalPadding - documentFragmentPadding }
     static let headerDividerWidth: CGFloat = 1
     static let headerDividerHeight: CGFloat = 20

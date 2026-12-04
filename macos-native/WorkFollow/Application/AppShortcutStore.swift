@@ -122,7 +122,7 @@ enum AppShortcutAction: String, CaseIterable, Identifiable {
     case newTask, newFloatingNote, quickOpen, openSettings, globalQuickAdd
     case today, inbox, nextSevenDays, calendar, notes, matrix, toggleSidebar
     case clearTaskDate, taskToday, taskTomorrow, taskNextWeek
-    case undo, redo, findBody, bold, italic, underline
+    case undo, redo, findBody, pasteMatchingStyle, moveParagraphUp, moveParagraphDown, bold, italic, underline
     case createFromSearch, quickAddDescription, toggleTaskCompletion, sendAI, applyAITasks, saveDrawing, pauseFocus, endFocus
 
     enum Group: String, CaseIterable {
@@ -175,6 +175,9 @@ enum AppShortcutAction: String, CaseIterable, Identifiable {
         case .undo: return .init("撤销", .editor, "z")
         case .redo: return .init("重做", .editor, "z", [.command, .shift])
         case .findBody: return .init("查找正文", .editor, "f")
+        case .pasteMatchingStyle: return .init("粘贴并匹配样式", .editor, "v", [.command, .shift], scope: .editor)
+        case .moveParagraphUp: return .init("段落上移", .editor, .upArrow, [.command, .option], scope: .editor)
+        case .moveParagraphDown: return .init("段落下移", .editor, .downArrow, [.command, .option], scope: .editor)
         case .bold: return .init("正文加粗", .editor, "b", scope: .editor)
         case .italic: return .init("正文斜体", .editor, "i", scope: .editor)
         case .underline: return .init("正文下划线", .editor, "u", scope: .editor)
@@ -199,7 +202,9 @@ enum AppShortcutAction: String, CaseIterable, Identifiable {
         }
     }
 
-    static let webActions: [Self] = [.undo, .redo, .bold, .italic, .underline]
+    static let webActions: [Self] = [
+        .undo, .redo, .findBody, .pasteMatchingStyle, .moveParagraphUp, .moveParagraphDown, .bold, .italic, .underline
+    ]
 }
 
 enum AppShortcutError: LocalizedError {
@@ -212,6 +217,32 @@ enum AppShortcutError: LocalizedError {
         case .occupied(let action): return "这个键位已用于“\(action.title)”。"
         case .globalUnavailable: return "这个全局快捷键不可用，可能已被系统或其他应用占用。"
         }
+    }
+}
+
+enum NoteFormattingShortcut: String, CaseIterable, Identifiable {
+    case toggleStrike, toggleHighlight, addLink
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .toggleStrike: "删除线"
+        case .toggleHighlight: "最近或默认高亮"
+        case .addLink: "添加链接"
+        }
+    }
+
+    var chords: [AppShortcutChord] {
+        switch self {
+        case .toggleStrike: [.init("x", [.command, .shift]), .init("s", [.command, .shift])]
+        case .toggleHighlight: [.init("h", [.command, .option])]
+        case .addLink: [.init("k", [.command, .option])]
+        }
+    }
+
+    static func matching(_ event: NSEvent) -> Self? {
+        guard let chord = AppShortcutChord(event: event) else { return nil }
+        return allCases.first { $0.chords.contains { $0.sameKeys(as: chord) } }
     }
 }
 
@@ -294,5 +325,5 @@ final class AppShortcutStore: ObservableObject {
 
     private static let reserved: [AppShortcutChord] =
         Array("qwhmacxv").map { AppShortcutChord(KeyEquivalent($0)) }
-        + [.init(.tab), .init(.space), .init("h", [.command, .option])]
+        + [.init(.tab), .init(.space)] + NoteFormattingShortcut.allCases.flatMap(\.chords)
 }

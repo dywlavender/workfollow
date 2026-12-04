@@ -13,6 +13,7 @@ final class StickyNoteWindowController: ObservableObject {
     private var windowSubscription: AnyCancellable?
     private var revisionSubscription: AnyCancellable?
     private var appearanceSubscription: AnyCancellable?
+    private var pendingOpens: [UUID: _Concurrency.Task<Void, Never>] = [:]
 
     init(windows: FloatingEditorWindowController = .shared) {
         self.windows = windows
@@ -49,10 +50,43 @@ final class StickyNoteWindowController: ObservableObject {
     func isOpen(_ taskID: UUID) -> Bool { openTaskIDs.contains(taskID) }
 
     func open(taskID: UUID) {
-        guard let workspace, let task = workspace.task(for: taskID), task.deletedAt == nil else { return }
-        windows.open(id: .task(taskID), title: "任务浮窗", appearance: environment?.appearance ?? .system) { handle in
-            FloatingTaskView(taskID: taskID, workspace: workspace, environment: environment,
-                editorHandle: handle, onClose: { [weak self] in self?.close(taskID: taskID) },
+        guard let workspace, let task = workspace.task(for: taskID), task.deletedAt == nil,
+              pendingOpens[taskID] == nil else { return }
+        if isOpen(taskID) { bringToFront(taskID: taskID); return }
+        guard let inspector = TipTapCompactEditorRegistry.shared.taskInspector(for: taskID) else {
+            openPanel(taskID: taskID, workspace: workspace)
+            return
+        }
+        pendingOpens[taskID] = _Concurrency.Task { [weak self, weak workspace, weak inspector] in
+            defer { self?.pendingOpens[taskID] = nil }
+            guard let self, let workspace else { return }
+            do {
+                try await inspector?.pauseForHandoff()
+                guard !_Concurrency.Task.isCancelled, self.workspace === workspace,
+                      let current = workspace.task(for: taskID), current.deletedAt == nil else {
+                    inspector?.resumeAfterHandoff()
+                    return
+                }
+                openPanel(taskID: taskID, workspace: workspace)
+            } catch {
+                inspector?.resumeAfterHandoff()
+                environment?.feedback.show(FeedbackEvent(kind: .error, message: error.localizedDescription))
+            }
+        }
+    }
+
+    private func openPanel(taskID: UUID, workspace: TaskWorkspaceModel) {
+        windows.open(id: .task(taskID), title: "任务浮窗", appearance: environment?.appearance ?? .system) { panel in
+            panel.saveBeforeClose = { [weak panel, weak self] in
+                do { try await panel?.editorHandle.flush(); return true }
+                catch {
+                    self?.environment?.feedback.show(FeedbackEvent(kind: .error, message: error.localizedDescription))
+                    return false
+                }
+            }
+            panel.saveOnResignKey = { [weak panel] in try? await panel?.editorHandle.flush() }
+            return FloatingTaskView(taskID: taskID, workspace: workspace, environment: environment,
+                editorHandle: panel.editorHandle, onClose: { [weak self] in self?.close(taskID: taskID) },
                 onOpenInMain: { [weak self] in self?.openInMain(taskID) })
                 .environment(\.workfollowBackgroundTheme, environment?.backgroundTheme ?? .none)
                 .environment(\.workfollowBackgroundIntensity, environment?.backgroundIntensity ?? .medium)
@@ -61,8 +95,11 @@ final class StickyNoteWindowController: ObservableObject {
     }
 
     func bringToFront(taskID: UUID) { windows.bringToFront(.task(taskID)) }
-    func close(taskID: UUID) { windows.close(.task(taskID)) }
-    func closeAll() { for id in openTaskIDs { close(taskID: id) } }
+    func close(taskID: UUID) {
+        pendingOpens[taskID]?.cancel()
+        windows.close(.task(taskID))
+    }
+    func closeAll() { for id in Set(openTaskIDs).union(pendingOpens.keys) { close(taskID: id) } }
 
     private func openInMain(_ id: UUID) {
         close(taskID: id)

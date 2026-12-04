@@ -95,8 +95,6 @@ private struct AISelectableMessageText: NSViewRepresentable {
 }
 
 /// 一个「不可编辑但可选中」的 `NSTextView`。
-/// 不复用 `NativeTextView`：后者带着整套编辑器状态（工具条、斜杠面板、
-/// 标签补全、撤销栈），只读正文用不上，也会让它多背一份文档生命周期。
 private final class NativeReadonlyTextView: NSTextView {
     override var acceptsFirstResponder: Bool { true }
     // 只读但仍接受鼠标拖选。

@@ -57,9 +57,12 @@ final class WorkspaceSearchSession: ObservableObject {
             guard CommandPaletteProjection.openTask(id, workspace: environment.taskWorkspace,
                 navigation: navigation, query: entry.revealQuery ?? query, blockID: entry.blockID) else { return false }
         case .openNote(let id):
-            guard CommandPaletteProjection.openNote(id, workspace: environment.notesWorkspace,
-                taskWorkspace: environment.taskWorkspace, navigation: navigation,
-                query: entry.revealQuery ?? query, blockID: entry.blockID) else { return false }
+            let match = entry.revealQuery ?? query
+            if !environment.revealFloatingNote(id, query: match, blockID: entry.blockID) {
+                guard CommandPaletteProjection.openNote(id, workspace: environment.notesWorkspace,
+                    taskWorkspace: environment.taskWorkspace, navigation: navigation,
+                    query: match, blockID: entry.blockID) else { return false }
+            }
         case .navigate(let destination): environment.navigate(to: destination)
         case .toggleAppearance: environment.appearance = CommandPaletteProjection.nextAppearance(after: environment.appearance)
         }

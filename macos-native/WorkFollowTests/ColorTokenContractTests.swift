@@ -20,7 +20,6 @@ final class ColorTokenContractTests: XCTestCase {
         // ARGB / hex 解析器：颜色来自数据或外部色表。
         "FocusOverviewPane.swift",
         "TaskManagementViews.swift",
-        "CodeSyntaxHighlighter.swift",
         // 固定外部参照的色板：象限四色对齐 WorkFollowColorTokens。
         "PlanningMetrics.swift",
     ]

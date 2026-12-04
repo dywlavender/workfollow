@@ -249,6 +249,10 @@ def build(output, build_number, identity):
         except (OSError, ValueError, RuntimeError) as error:
             raise AppError(str(error)) from error
         ai_bundle.sign(package, identity, log)
+        backend = package / "Contents/Resources/AIBackend"
+        run_logged([str(backend / "runtime/arm64/python/bin/python3"), "-I", "-B", "-c",
+                    "import runpy, sys; runpy.run_path(sys.argv[1])",
+                    str(backend / "backend/ai_entry.py")], log)
         plist = package / "Contents/Info.plist"
         value = info(package)
         # 增量构建可能不重处理 Info.plist，显式写回本次构建号。

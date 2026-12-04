@@ -8,7 +8,6 @@ struct AIChatWorkspaceView: View {
     @EnvironmentObject private var environment: AppEnvironment
     @Environment(\.openSettings) private var openSettings
     @State private var historyPresented = false
-    @State private var deletionTarget: AIConversationRecord?
     @State private var referencesPresented = false
     @State private var scheduledTasksPresented = false
 
@@ -26,24 +25,6 @@ struct AIChatWorkspaceView: View {
                     close: { scheduledTasksPresented = false })
                     .disabled(!environment.canSeedWelcomeGuide)
             }
-            .workfollowAlert(
-                "删除这段对话？",
-                message: "将删除“\(deletionTarget?.title ?? "")”及其本地会话记录，无法恢复。已创建的待办和笔记会保留。",
-                isPresented: Binding(
-                    get: { deletionTarget != nil }, set: { if !$0 { deletionTarget = nil } }
-                ),
-                actions: [
-                    .cancel(),
-                    .destructive("删除") {
-                        guard let record = deletionTarget else { return }
-                        deletionTarget = nil
-                        _Concurrency.Task {
-                            await store.delete(record.id) { id in
-                                try await environment.conversationClient().delete(id: id)
-                            }
-                        }
-                    }
-                ])
     }
 
     private var history: some View {
@@ -75,15 +56,13 @@ struct AIChatWorkspaceView: View {
                 Text("暂无对话").font(WFType.supporting).foregroundStyle(WFColors.secondaryText)
                     .frame(maxWidth: .infinity, alignment: .leading).padding(12)
             } row: { record, moveMenu in
-                let delete = { historyPresented = false; deletionTarget = record }
+                let delete = { deleteConversation(record.id) }
                 AIChatHistoryRow(record: record, selected: record.id == store.current.record.id,
                                  running: store.runningIDs.contains(record.id),
                                  unviewed: store.unviewedIDs.contains(record.id),
-                                 deleting: store.deletingIDs.contains(record.id)) {
+                                 deleting: store.deletingIDs.contains(record.id), onSelect: {
                     store.select(record.id); historyPresented = false
-                } onDelete: {
-                    delete()
-                }
+                }, onDelete: delete)
                 .businessContextMenu {
                     moveMenu.disabled(store.deletingIDs.contains(record.id))
                     if !moveMenu.folders.isEmpty { Divider() }
@@ -116,6 +95,15 @@ struct AIChatWorkspaceView: View {
                 .workflowActionAnchor("ai.chat.settings")
         }.frame(maxHeight: .infinity)
             .accessibilityIdentifier("ai.chat.history").workflowActionAnchor("ai.chat.history")
+    }
+
+    private func deleteConversation(_ id: UUID) {
+        historyPresented = false
+        _Concurrency.Task {
+            await store.delete(id) { id in
+                try await environment.conversationClient().delete(id: id)
+            }
+        }
     }
 
     private func reopenBriefing() {

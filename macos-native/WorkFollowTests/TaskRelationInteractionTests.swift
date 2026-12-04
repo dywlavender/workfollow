@@ -12,10 +12,8 @@ final class TaskRelationInteractionTests: XCTestCase {
         _ = workspace.setDocument(source, original)
         workspace.select(source)
         let note = Note(id: UUID(), title: "关联笔记", document: .empty, folder: "资料", updatedAt: Date())
-        let handle = DocumentEditorHandle()
-        let host = NSHostingView(rootView: DocumentEditor(documentID: source, document: original,
-            onDocumentChange: { _ = workspace.setDocument(source, $0) },
-            onEscape: { .keepInspector }, onEditingChanged: { _ in }, handle: handle)
+        let handle = TipTapCompactHandle()
+        let host = NSHostingView(rootView: TaskRelationTestEditor(workspace: workspace, id: source, handle: handle)
             .frame(width: 360, height: 180).background(Color.white))
         let window = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 360, height: 180),
                               styleMask: [.titled], backing: .buffered, defer: false)
@@ -25,26 +23,26 @@ final class TaskRelationInteractionTests: XCTestCase {
         window.makeKeyAndOrderFront(nil)
         defer { window.close() }
         RunLoop.current.run(until: Date().addingTimeInterval(0.1))
-        let editor = try MilkdownTestSupport.editor(in: host)
-        try MilkdownTestSupport.command(editor, "focusEnd")
+        let editor = try TipTapTaskTestSupport.editor(in: host)
+        try TipTapTaskTestSupport.command(editor, "focusEnd")
         XCTAssertTrue(TaskRelationSelection.apply(.note(note), sourceTaskID: source,
             workspace: workspace, notes: [note], handle: handle))
-        try MilkdownTestSupport.wait("关联事务未提交") { workspace.task(for: source)?.sourceNoteID == note.id }
-        XCTAssertTrue(MilkdownTestSupport.isFocused(editor))
+        try TipTapTaskTestSupport.wait("关联事务未提交") { workspace.task(for: source)?.sourceNoteID == note.id }
+        XCTAssertTrue(TipTapTaskTestSupport.isFocused(editor))
         let linked = try XCTUnwrap(workspace.task(for: source)?.document)
         XCTAssertEqual(workspace.task(for: source)?.sourceNoteID, note.id)
-        let client = try MilkdownTestSupport.inputClient(editor)
+        let client = try TipTapTaskTestSupport.inputClient(editor)
         client.insertText("快速续写", replacementRange: NSRange(location: NSNotFound, length: 0))
-        try MilkdownTestSupport.wait("续写未提交") { workspace.task(for: source)?.document.plainText.hasSuffix("快速续写") == true }
-        handle.undo()
-        try MilkdownTestSupport.wait("续写撤销未完成") { workspace.task(for: source)?.document == linked }
+        try TipTapTaskTestSupport.wait("续写未提交") { workspace.task(for: source)?.document.plainText.hasSuffix("快速续写") == true }
+        try TipTapTaskTestSupport.command(editor, "undo")
+        try TipTapTaskTestSupport.wait("续写撤销未完成") { workspace.task(for: source)?.document == linked }
         XCTAssertEqual(workspace.task(for: source)?.sourceNoteID, note.id)
-        handle.undo()
-        try MilkdownTestSupport.wait("关联撤销未完成") { workspace.task(for: source)?.sourceNoteID == nil }
-        XCTAssertEqual(workspace.task(for: source)?.document, original)
+        try TipTapTaskTestSupport.command(editor, "undo")
+        try TipTapTaskTestSupport.wait("关联撤销未完成") { workspace.task(for: source)?.sourceNoteID == nil }
+        XCTAssertEqual(workspace.task(for: source)?.document.blocks, original.blocks)
         XCTAssertNil(workspace.task(for: source)?.sourceNoteID)
-        handle.redo()
-        try MilkdownTestSupport.wait("关联重做未完成") { workspace.task(for: source)?.sourceNoteID == note.id }
+        try TipTapTaskTestSupport.command(editor, "redo")
+        try TipTapTaskTestSupport.wait("关联重做未完成") { workspace.task(for: source)?.sourceNoteID == note.id }
         XCTAssertEqual(workspace.task(for: source)?.document, linked)
         XCTAssertEqual(workspace.task(for: source)?.sourceNoteID, note.id)
         RunLoop.current.run(until: Date().addingTimeInterval(0.05))
@@ -62,13 +60,11 @@ final class TaskRelationInteractionTests: XCTestCase {
         workspace.setSourceNote(source, originalNote)
         workspace.select(source)
         let note = Note(id: UUID(), title: "目标笔记", document: .empty, folder: "资料", updatedAt: Date())
-        let handle = DocumentEditorHandle()
+        let handle = TipTapCompactHandle()
         var frames: [TaskRelationPickerAnchor: CGRect] = [:]
         var dismissed = false
         let host = NSHostingView(rootView: VStack(spacing: 0) {
-            DocumentEditor(documentID: source, document: .empty,
-                onDocumentChange: { _ = workspace.setDocument(source, $0) },
-                onEscape: { .keepInspector }, onEditingChanged: { _ in }, handle: handle)
+            TaskRelationTestEditor(workspace: workspace, id: source, handle: handle)
                 .frame(width: 320, height: 100)
             TaskRelationPicker(sourceTaskID: source, tasks: workspace.allTasks, notes: [note], sourceNoteID: originalNote,
                 onSelect: { target in
@@ -85,7 +81,7 @@ final class TaskRelationInteractionTests: XCTestCase {
         window.orderFront(nil)
         defer { window.close() }
         RunLoop.current.run(until: Date().addingTimeInterval(0.2))
-        _ = try MilkdownTestSupport.editor(in: host, id: source)
+        _ = try TipTapTaskTestSupport.editor(in: host, id: source)
         let targetID = TaskRelationTarget.task(try XCTUnwrap(workspace.task(for: target))).id
         let row = try XCTUnwrap(frames[.target(targetID)])
         XCTAssertNotNil(frames[.target(TaskRelationTarget.note(note).id)])
@@ -119,17 +115,16 @@ final class TaskRelationInteractionTests: XCTestCase {
         let source = try XCTUnwrap(workspace.createTask(title: "来源", in: .inbox).taskID)
         workspace.select(source)
         let note = Note(id: UUID(), title: "笔记", document: .empty, folder: "", updatedAt: Date())
-        let handle = DocumentEditorHandle()
+        let handle = TipTapCompactHandle()
         let before = workspace.task(for: source)
         XCTAssertFalse(TaskRelationSelection.apply(.note(note), sourceTaskID: source, workspace: workspace, notes: [note], handle: handle))
         XCTAssertEqual(workspace.task(for: source), before)
-        let editor = NativeTextView(frame: .zero, textContainer: nil)
-        editor.documentIdentity = source
-        let coordinator = DocumentEditorCoordinator(documentID: source, document: .empty,
-            onDocumentChange: { _ = workspace.setDocument(source, $0) }, onEscape: { .keepInspector }, onEditingChanged: { _ in })
-        editor.delegate = coordinator
-        handle.textView = editor
+        let host = NSHostingView(rootView: TaskRelationTestEditor(workspace: workspace, id: source, handle: handle))
+        let window = InspectorPanelTestSupport.ownerWindow(for: host, width: 360, height: 180)
+        defer { window.close() }
+        _ = try TipTapTaskTestSupport.editor(in: host, id: source)
         XCTAssertTrue(TaskRelationSelection.apply(.note(note), sourceTaskID: source, workspace: workspace, notes: [note], handle: handle))
+        try TipTapTaskTestSupport.wait("笔记关联未写入") { workspace.task(for: source)?.sourceNoteID == note.id }
         XCTAssertEqual(workspace.task(for: source)?.sourceNoteID, note.id)
         XCTAssertTrue(try XCTUnwrap(workspace.task(for: source)?.document).blocks.flatMap(\.runs)
             .contains { $0.marks.contains(.link(NativeResourceLink.note(note.id).url.absoluteString)) })

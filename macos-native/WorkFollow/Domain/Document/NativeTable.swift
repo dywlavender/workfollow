@@ -5,13 +5,18 @@ import Foundation
 struct NativeTable: Equatable, Codable, Identifiable {
     var id: UUID
     var rows: [[String]]
+    var alignments: [String]?
+    var formattedRows: [[[DocumentRun]]]?
 
     static let defaultRowCount = 3
     static let defaultColumnCount = 3
 
-    init(id: UUID = UUID(), rows: [[String]] = []) {
+    init(id: UUID = UUID(), rows: [[String]] = [], alignments: [String]? = nil,
+         formattedRows: [[[DocumentRun]]]? = nil) {
         self.id = id
         self.rows = Self.normalized(rows)
+        self.alignments = alignments
+        self.formattedRows = formattedRows
     }
 
     static func empty(rows: Int = defaultRowCount, columns: Int = defaultColumnCount) -> NativeTable {
@@ -45,32 +50,46 @@ struct NativeTable: Equatable, Codable, Identifiable {
     mutating func setText(_ text: String, row: Int, column: Int) {
         guard rows.indices.contains(row), rows[row].indices.contains(column) else { return }
         rows[row][column] = text
+        if formattedRows?.indices.contains(row) == true, formattedRows?[row].indices.contains(column) == true {
+            formattedRows?[row][column] = [DocumentRun(text: text)]
+        }
     }
 
     mutating func addRow() {
-        rows.append(Array(repeating: "", count: max(1, columnCount)))
+        let columns = max(1, columnCount)
+        rows.append(Array(repeating: "", count: columns))
+        formattedRows?.append(Array(repeating: [], count: columns))
     }
 
     mutating func removeLastRow() {
         guard rows.count > 1 else { return }
         rows.removeLast()
+        formattedRows = formattedRows.map { Array($0.prefix(rows.count)) }
     }
 
     mutating func addColumn() {
         rows = rows.map { $0 + [""] }
+        alignments?.append("left")
+        formattedRows = formattedRows?.map { $0 + [[]] }
     }
 
     mutating func removeLastColumn() {
         guard columnCount > 1 else { return }
         rows = rows.map { Array($0.dropLast()) }
+        formattedRows = formattedRows?.map { Array($0.prefix(columnCount)) }
+        if let alignments, alignments.count > columnCount {
+            self.alignments = Array(alignments.prefix(columnCount))
+        }
     }
 
-    private enum CodingKeys: String, CodingKey { case id, rows }
+    private enum CodingKeys: String, CodingKey { case id, rows, alignments, formattedRows }
 
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         id = try values.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
         rows = Self.normalized(try values.decodeIfPresent([[String]].self, forKey: .rows) ?? [])
+        alignments = try values.decodeIfPresent([String].self, forKey: .alignments)
+        formattedRows = try values.decodeIfPresent([[[DocumentRun]]].self, forKey: .formattedRows)
     }
 }
 

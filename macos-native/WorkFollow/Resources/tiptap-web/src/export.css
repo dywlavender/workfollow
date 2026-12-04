@@ -1,0 +1,151 @@
+.note-export-page, .note-export-page body {
+  height: auto;
+  min-height: 100%;
+  background: #fff;
+  overflow: visible;
+}
+
+.note-export-page { color-scheme: light; }
+.note-export-page body { display: block; }
+.note-export-page .note-export {
+  max-width: 820px;
+  min-height: 0;
+  padding: 44px clamp(20px, 6vw, 56px) 64px;
+  margin: 0 auto;
+  color: var(--ink);
+  white-space: normal;
+}
+.note-export p { white-space: pre-wrap; }
+.note-export :is(p,h1,h2,h3,h4,h5,h6)[data-align="center"] { text-align: center; }
+.note-export :is(p,h1,h2,h3,h4,h5,h6)[data-align="right"] { text-align: right; }
+.note-export :is(p,h1,h2,h3,h4,h5,h6)[data-indent]:not(li > *) { margin-inline-start: calc(var(--indent, 0) * 24px); }
+.note-export figure[data-type="noteImage"] img {
+  border: 1px solid color-mix(in srgb, var(--ink) 8%, transparent);
+  box-shadow: 0 1px 4px rgba(15, 23, 42, .05);
+}
+.note-export [data-note-columns] {
+  display: grid; grid-template-columns: var(--note-columns-template, repeat(2, minmax(0, 1fr)));
+  gap: 18px; margin: 15px 0 17px;
+}
+.note-export [data-note-column] { min-width: 0; }
+.note-export .export-callout-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: .91em;
+  color: var(--export-callout-accent);
+  margin-bottom: 6px;
+}
+.note-export blockquote[data-callout] {
+  --export-callout-accent: #1755a6;
+  --export-callout-surface: #f2f7ff;
+  color: var(--ink);
+  padding: 11px 14px;
+  border-radius: 4px;
+  background: var(--export-callout-surface);
+}
+.note-export blockquote[data-callout]::before { background: var(--export-callout-accent); }
+.note-export blockquote[data-callout="tip"] { --export-callout-accent: #177044; --export-callout-surface: #effaf3; }
+.note-export blockquote[data-callout="important"] { --export-callout-accent: #6843a5; --export-callout-surface: #f7f3ff; }
+.note-export blockquote[data-callout="warning"] { --export-callout-accent: #805700; --export-callout-surface: #fffaec; }
+.note-export blockquote[data-callout="caution"] { --export-callout-accent: #ac2531; --export-callout-surface: #fdf2f3; }
+.note-export details {
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  margin: 12px 0 16px;
+  padding: 8px 12px;
+}
+.note-export summary { font-weight: 620; cursor: pointer; }
+.note-export [data-toggle-body] { margin: 8px 0 0 12px; }
+.note-export [data-toggle-body] > :last-child { margin-bottom: 0; }
+.note-export .export-code, .note-export .carousel-slide {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+  margin: 12px 0 16px;
+}
+.note-export .export-code-label {
+  background: var(--soft);
+  border-bottom: 1px solid var(--border);
+  color: var(--muted);
+  font-size: .8em;
+  padding: 6px 12px;
+}
+.note-export .export-code pre, .note-export .carousel-slide pre {
+  overflow: auto;
+  margin: 0;
+  padding: 10px 12px;
+  font-size: .85em;
+  line-height: 1.55;
+}
+.note-export .export-code[data-wrap="true"] pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.note-export .export-code[data-line-numbers="true"] code { counter-reset: export-line; }
+.note-export .export-code[data-line-numbers="true"] .line::before {
+  counter-increment: export-line;
+  content: counter(export-line);
+  display: inline-block;
+  padding-right: 1em;
+  min-width: 2em;
+  text-align: right;
+  color: var(--muted);
+}
+.note-export .export-code .md-plain-code .line { display: block; }
+.note-export .carousel-slide { padding: 14px; }
+.note-export .carousel-slide > :first-child { margin-top: 0; }
+.note-export .carousel-slide > :last-child { margin-bottom: 0; }
+.note-export .export-table { overflow: auto; margin: 12px 0 16px; border: 1px solid var(--border); border-radius: 7px; }
+.note-export .export-table table { min-width: max(100%, 280px); }
+.note-export .export-table thead tr > * { border-bottom: 1px solid var(--border); }
+.note-export .export-table thead tr,
+.note-export .export-table tbody tr + tr { border-top: 1px solid var(--border); }
+.note-export .export-table thead tr:first-child { border-top: 0; }
+.note-export .export-table thead + tbody tr:first-child { border-top: 1px solid var(--border); }
+.note-export .export-diagram, .note-export figure[data-type="noteImage"] { margin: 13px 0 17px; text-align: center; }
+.note-export figure[data-align="left"] { text-align: left; }
+.note-export figure[data-align="right"] { text-align: right; }
+.note-export figure[data-align="full"] img { width: 100%; }
+.note-export img { height: auto; max-height: none; cursor: auto; }
+.note-export .export-diagram img { border-radius: 0; }
+.note-export figcaption { color: var(--muted); font-size: .85em; margin-top: 4px; }
+.note-export .export-attachment {
+  display: flex;
+  width: fit-content;
+  max-width: 100%;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  margin: 8px 0 12px;
+  padding: 8px 11px;
+}
+.note-export .export-attachment svg { flex-shrink: 0; }
+.note-export .export-bookmark { display: block; }
+.note-export .export-bookmark small { display: block; color: var(--muted); margin-top: 2px; }
+.note-export .export-image-reference { color: var(--muted); }
+.note-export input[type="checkbox"] { opacity: 1; print-color-adjust: exact; -webkit-print-color-adjust: exact; }
+
+@media print {
+  .note-export-page, .note-export-page body { margin: 0; min-height: 0; }
+  .note-export-page .note-export {
+    max-width: none;
+    padding: 0;
+    font-size: 10.5pt;
+    print-color-adjust: exact;
+    -webkit-print-color-adjust: exact;
+  }
+  .note-export :is(h1, h2, h3, h4, h5, h6, summary) { break-after: avoid; page-break-after: avoid; }
+  .note-export p { orphans: 2; widows: 2; }
+  .note-export :is(.export-code, .carousel-slide, .export-diagram, figure[data-type="noteImage"], blockquote[data-callout], .export-attachment, tr) {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+  .note-export .export-table { overflow: visible; border: 0; }
+  .note-export .export-table table { min-width: 0; }
+  .note-export .export-table col,
+  .note-export .export-table :is(td, th) { width: auto !important; min-width: 0 !important; }
+  .note-export table thead { display: table-header-group; }
+  .note-export :is(.export-code, .carousel-slide) { overflow: visible; }
+  .note-export :is(.export-code, .carousel-slide) pre { white-space: pre-wrap; overflow-wrap: anywhere; overflow: visible; }
+  .note-export img { max-height: 205mm; object-fit: contain; }
+  .note-export input[type="checkbox"] { opacity: 1; }
+}

@@ -22,6 +22,19 @@ enum NativeResourceLink: Equatable {
         case let .meeting(id): return URL(string: "workfollow://meeting/\(id.uuidString)")!
         }
     }
+
+    static func noteSectionURL(noteID: UUID, headingID: UUID) -> URL {
+        Self.note(noteID).url.appending(queryItems: [URLQueryItem(name: "block", value: headingID.uuidString)])
+    }
+
+    @MainActor
+    static func copyURL(_ url: URL, to pasteboard: NSPasteboard = .general) -> Bool {
+        let item = NSPasteboardItem()
+        item.setString(url.absoluteString, forType: .string)
+        item.setString(url.absoluteString, forType: .URL)
+        pasteboard.clearContents()
+        return pasteboard.writeObjects([item])
+    }
 }
 
 @MainActor
@@ -71,12 +84,7 @@ enum NativeResourceLinkRouter {
 enum TaskLinkClipboard {
     static func copy(_ task: Task, to pasteboard: NSPasteboard = .general) -> Bool {
         guard task.deletedAt == nil, task.skippedAt == nil, !task.isConverted else { return false }
-        let url = NativeResourceLink.task(task.id).url
-        let item = NSPasteboardItem()
-        item.setString(url.absoluteString, forType: .string)
-        item.setString(url.absoluteString, forType: .URL)
-        pasteboard.clearContents()
-        return pasteboard.writeObjects([item])
+        return NativeResourceLink.copyURL(NativeResourceLink.task(task.id).url, to: pasteboard)
     }
 }
 
@@ -86,11 +94,14 @@ final class NativeResourceLinkReceiver {
     private var pending: [URL] = []
     private var route: ((URL) -> Bool)?
     private var activate: (() -> Void)?
+    private var usesFloatingWindow: (URL) -> Bool = { _ in false }
     private var pendingActivation = false
 
-    func configure(route: @escaping (URL) -> Bool, activate: (() -> Void)? = nil) {
+    func configure(route: @escaping (URL) -> Bool, activate: (() -> Void)? = nil,
+                   usesFloatingWindow: @escaping (URL) -> Bool = { _ in false }) {
         self.route = route
         self.activate = activate
+        self.usesFloatingWindow = usesFloatingWindow
         if pendingActivation, let activate {
             pendingActivation = false
             activate()
@@ -103,7 +114,7 @@ final class NativeResourceLinkReceiver {
     func receive(_ urls: [URL]) {
         guard let route else { pending += urls; return }
         for url in urls where route(url) {
-            guard TaskWidgetLink.destination(for: url) != .quickAdd else { continue }
+            guard TaskWidgetLink.destination(for: url) != .quickAdd, !usesFloatingWindow(url) else { continue }
             if let activate { activate() } else { pendingActivation = true }
         }
     }

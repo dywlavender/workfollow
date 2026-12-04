@@ -52,6 +52,25 @@ class AIBackendBundleTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "arm64"):
                 bundle.validate_layout(app)
 
+    def test_embed_omits_python_build_metadata_from_cached_bundle(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            cache, app = root / "cache", root / "WorkFollow.app"
+            python = cache / "runtime/arm64/python"
+            (python / "bin").mkdir(parents=True)
+            (python / "bin/python3").write_text("test runtime")
+            (cache / "runtime.json").write_text(json.dumps({"protocol": 1}))
+            bundle.embed(app, cache)
+
+            # Simulate an incremental product with only the pkg-config link left.
+            embedded = app / "Contents/Resources/AIBackend/runtime/arm64/python"
+            metadata = embedded / "lib/pkgconfig"
+            metadata.mkdir(parents=True)
+            (metadata / "python3.pc").symlink_to("python-3.12.pc")
+            bundle.embed(app, cache)
+            self.assertFalse(metadata.exists())
+            self.assertTrue((embedded / "bin/python3").is_file())
+
     def test_older_bundled_pi_packages_remain_valid_for_backup(self):
         with tempfile.TemporaryDirectory() as folder:
             app = Path(folder) / "WorkFollow.app"

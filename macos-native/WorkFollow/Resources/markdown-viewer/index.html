@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src data: https: blob: file:; base-uri 'none'; form-action 'none'">
+  <title>Markdown 预览</title>
+  <link rel="stylesheet" href="viewer.css">
+  <script defer src="viewer.js"></script>
+</head>
+<body>
+  <div id="viewer-shell" class="viewer-shell">
+    <div id="viewer-scroll" class="viewer-scroll" tabindex="-1">
+      <div class="viewer-stage">
+        <article id="viewer-content" class="markdown-body" aria-label="Markdown 预览正文"></article>
+      </div>
+    </div>
+
+    <aside id="viewer-toc" class="viewer-toc" aria-label="文档目录" hidden>
+      <div class="viewer-toc-header">
+        <span class="viewer-toc-title">目录</span>
+        <button id="viewer-toc-close" class="viewer-icon-btn" type="button" title="收起目录" aria-label="收起目录">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+            <path d="M4 4l8 8M12 4l-8 8"/>
+          </svg>
+        </button>
+      </div>
+      <nav id="viewer-toc-list" class="viewer-toc-list"></nav>
+    </aside>
+
+    <button id="viewer-toc-toggle" class="viewer-toc-fab" type="button" title="显示目录" aria-label="显示目录" hidden>
+      <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+        <path d="M2.5 4h11M2.5 8h8M2.5 12h10"/>
+      </svg>
+      <span>目录</span>
+    </button>
+  </div>
+
+  <div id="viewer-lightbox" class="viewer-lightbox" role="dialog" aria-modal="true" aria-label="媒体预览" hidden>
+    <div class="viewer-lightbox-bar">
+      <span id="viewer-lightbox-title" class="viewer-lightbox-title">预览</span>
+      <div class="viewer-lightbox-actions">
+        <button id="lightbox-zoom-out" class="viewer-lb-btn" type="button" title="缩小" aria-label="缩小">−</button>
+        <span id="lightbox-zoom-label" class="viewer-lb-zoom">100%</span>
+        <button id="lightbox-zoom-in" class="viewer-lb-btn" type="button" title="放大" aria-label="放大">+</button>
+        <button id="lightbox-zoom-reset" class="viewer-lb-btn" type="button" title="重置缩放" aria-label="重置缩放">重置</button>
+        <button id="lightbox-close" class="viewer-lb-btn viewer-lb-close" type="button" title="关闭 (Esc)" aria-label="关闭">✕</button>
+      </div>
+    </div>
+    <div id="viewer-lightbox-viewport" class="viewer-lightbox-viewport">
+      <div id="viewer-lightbox-canvas" class="viewer-lightbox-canvas"></div>
+    </div>
+  </div>
+
+  <div id="viewer-toast" class="viewer-toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>

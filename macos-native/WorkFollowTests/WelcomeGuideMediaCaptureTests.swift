@@ -378,25 +378,37 @@ final class WelcomeGuideMediaCaptureTests: XCTestCase {
                 $0.document = NativeDocument(plainText: "把想法和任务放在一起：\n· 读到有启发的一段，先记下来\n· 需要行动的部分，直接转成任务")
             }
         } after: { fixture, recorder in
-            let editor = try MilkdownTestSupport.editor(in: try XCTUnwrap(fixture.window.contentView))
-            try MilkdownTestSupport.command(editor, "focus")
-            let range = (editor.document.plainText as NSString).range(of: "需要行动的部分，直接转成任务")
-            XCTAssertNotEqual(range.location, NSNotFound)
-            try MilkdownTestSupport.select(editor, range)
+            let editor = fixture.environment.tipTapNoteEditor
+            try TipTapTaskTestSupport.wait("笔记编辑器未打开") { editor.presentedNoteID != nil }
+            editor.focusEditor()
+            try TipTapTaskTestSupport.run(editor, """
+                const e = document.querySelector('.note-body').editor;
+                const match = '需要行动的部分，直接转成任务';
+                e.state.doc.descendants((node, pos) => {
+                  const offset = node.isText ? node.text.indexOf(match) : -1;
+                  if (offset >= 0) e.commands.setTextSelection({from:pos+offset,to:pos+offset+match.length});
+                });
+                return true;
+                """)
             recorder.wait(0.5)
-            let geometry = try XCTUnwrap(MilkdownTestSupport.script(editor, "(() => { const b=Array.from(document.querySelectorAll('#wf-selection button')).find(b=>b.textContent==='创建任务'); const r=b.getBoundingClientRect(); return {x:r.x,y:r.y,width:r.width,height:r.height}; })()") as? [String: CGFloat])
+            let geometry = try XCTUnwrap(TipTapTaskTestSupport.script(editor, """
+                (() => {
+                  const {x,y,width,height} = document.querySelector('.create-tasks').getBoundingClientRect();
+                  return {x,y,width,height};
+                })()
+                """) as? [String: CGFloat])
             let actionRect = NSRect(x: geometry["x"]!, y: geometry["y"]!, width: geometry["width"]!, height: geometry["height"]!)
-            let nativeRect = NSRect(x: actionRect.minX, y: editor.webView.isFlipped ? actionRect.minY : editor.webView.bounds.height - actionRect.maxY,
+            let nativeRect = NSRect(x: actionRect.minX, y: editor.isFlipped ? actionRect.minY : editor.bounds.height - actionRect.maxY,
                 width: actionRect.width, height: actionRect.height)
-            let actionPoint = fixture.point(screenFrame: fixture.window.convertToScreen(editor.webView.convert(nativeRect, to: nil)))
+            let actionPoint = fixture.point(screenFrame: fixture.window.convertToScreen(editor.convert(nativeRect, to: nil)))
             recorder.moveCursor(to: actionPoint, over: 0.6)
             recorder.wait(0.4); recorder.click(at: actionPoint)
-            try MilkdownTestSupport.script(editor, "Array.from(document.querySelectorAll('#wf-selection button')).find(b=>b.textContent==='创建任务').click()")
+            try TipTapTaskTestSupport.script(editor, "document.querySelector('.create-tasks').click()")
             recorder.wait(1.2)
 
             let notes = fixture.environment.notesWorkspace
             let note = try XCTUnwrap(notes.notes.first { $0.title == "读书笔记" })
-            XCTAssertFalse(note.linkedTaskIDs.isEmpty)
+            XCTAssertTrue(fixture.environment.taskWorkspace.allTasks.contains { $0.sourceNoteID == note.id })
             recorder.moveCursor(to: CGPoint(x: 760, y: 380), over: 0.7)
         }
     }
@@ -537,9 +549,9 @@ final class WelcomeGuideMediaCaptureTests: XCTestCase {
 
         let noteID = try XCTUnwrap(fixture.environment.newFloatingNote())
         defer { FloatingNoteWindowController.shared.close(noteID: noteID) }
-        let window = try XCTUnwrap(NSApp.windows.first {
-            $0.title == "笔记浮窗" && $0.isVisible
-        })
+        let windows = FloatingEditorWindowController.shared
+        try TipTapTaskTestSupport.wait("笔记浮窗未打开") { windows.panel(for: .note(noteID))?.isVisible == true }
+        let window = try XCTUnwrap(windows.panel(for: .note(noteID)))
         floating = window
         let mainFrame = fixture.window.frame
         window.setFrameOrigin(NSPoint(x: mainFrame.minX + 680, y: mainFrame.minY + 140))

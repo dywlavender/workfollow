@@ -10,12 +10,16 @@ struct NoteAITaskDraftEditorHost: View {
     let request: AITaskRequest
     let destination: String
     @ObservedObject var tasks: TaskWorkspaceModel
+    let editorHandle: TipTapCompactHandle
     let onClose: () -> Void
 
     var body: some View {
-        if let index = session.drafts.firstIndex(where: { $0.id == draftID }) {
-            NoteAITaskDraftEditor(draft: $session.drafts[index], request: request,
-                                  destination: destination, tasks: tasks, onClose: onClose)
+        if let draft = session.drafts.first(where: { $0.id == draftID }) {
+            let binding = Binding(get: { session.drafts.first(where: { $0.id == draftID }) ?? draft }, set: { updated in
+                if let index = session.drafts.firstIndex(where: { $0.id == draftID }) { session.drafts[index] = updated }
+            })
+            NoteAITaskDraftEditor(draft: binding, request: request,
+                                  destination: destination, tasks: tasks, editorHandle: editorHandle, onClose: onClose)
         } else {
             Color.clear.onAppear(perform: onClose)
         }
@@ -27,9 +31,10 @@ private struct NoteAITaskDraftEditor: View {
     let request: AITaskRequest
     let destination: String
     @ObservedObject var tasks: TaskWorkspaceModel
+    let editorHandle: TipTapCompactHandle
     let onClose: () -> Void
 
-    @StateObject private var editorHandle = DocumentEditorHandle()
+    @EnvironmentObject private var environment: AppEnvironment
     @State private var titleEditing = false
     @State private var showSchedulePopover = false
     @State private var editingDeadline = false
@@ -86,10 +91,6 @@ private struct NoteAITaskDraftEditor: View {
         VStack(alignment: .leading, spacing: 0) {
             header
             Divider()
-            DocumentFormattingToolbarRow(handle: editorHandle,
-                                         leadingPadding: TaskInspectorMetrics.documentLeadingPadding,
-                                         trailingPadding: TaskInspectorMetrics.horizontalPadding)
-            Divider()
             GeometryReader { viewport in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 0) {
@@ -99,21 +100,17 @@ private struct NoteAITaskDraftEditor: View {
                                              onSubmit: { editorHandle.focusFirstLine() },
                                              onArrowRightAtEnd: { editorHandle.focusFirstLineStart() })
                             .id(draft.id)
-                            .task(id: draft.id) { editorHandle.onLeftEdge = { titleEditing = true } }
                             .accessibilityLabel("候选任务标题")
                             .workflowActionAnchor("note.ai.draftEditor.title")
                             .padding(.horizontal, TaskInspectorMetrics.horizontalPadding)
                             .padding(.top, TaskInspectorMetrics.titleTopPadding)
-                        documentEditor
+                        documentEditor(minimumHeight: max(110, viewport.size.height - 80))
                             .padding(.top, TaskInspectorMetrics.titleDocumentGap)
                     }
                     .padding(.bottom, WFSpace.xl)
                     .frame(minWidth: viewport.size.width,
                            minHeight: viewport.size.height,
                            alignment: .topLeading)
-                    .background {
-                        EditorWhitespaceHitTarget(handle: editorHandle, documentID: draft.id)
-                    }
                     .compactScrollbars()
                 }
             }
@@ -263,24 +260,13 @@ private struct NoteAITaskDraftEditor: View {
         .background(PopupEscapeRouter(depth: 2) { showPriorityMenu = false })
     }
 
-    private var documentEditor: some View {
-        ZStack(alignment: .topLeading) {
-            DocumentEditor(documentID: draft.id,
-                           document: draft.document,
-                           onDocumentChange: { draft.document = $0 },
-                           onEscape: {
-                               onClose()
-                               return .dismissPopover
-                           },
-                           onEditingChanged: { _ in },
-                           contentSized: true,
-                           handle: editorHandle,
-                           decorationVisibleMinX: max(0, DocumentEditorGeometry.decorationLane
-                               - TaskInspectorMetrics.documentLeadingPadding))
-            if DocumentEditorPlaceholder.isVisible(for: draft.document, handle: editorHandle) {
-                DocumentEditorPlaceholder(title: "添加描述…")
-            }
-        }
+    private func documentEditor(minimumHeight: CGFloat) -> some View {
+        TipTapCompactEditorView(documentID: draft.id, document: draft.document,
+            options: .init(label: "候选任务正文", placeholder: "添加描述…", contentSized: true, toolbar: true),
+            directory: environment.workspaceDirectory, minimumHeight: minimumHeight, handle: editorHandle,
+            onDocumentChange: { draft.document = $0 }, onEscape: onClose,
+            onLeftEdge: { titleEditing = true }, onOpenLink: environment.openResourceLink,
+            onIssue: { environment.feedback.show(FeedbackEvent(kind: .error, message: $0)) })
         .frame(maxWidth: .infinity, alignment: .topLeading)
         .workflowActionAnchor("note.ai.draftEditor.body")
         .padding(.leading, TaskInspectorMetrics.documentLeadingPadding)

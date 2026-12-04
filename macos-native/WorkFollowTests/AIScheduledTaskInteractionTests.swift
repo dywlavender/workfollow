@@ -11,7 +11,8 @@ final class AIScheduledTaskInteractionTests: XCTestCase {
             if condition() { return }
             try await _Concurrency.Task.sleep(for: .milliseconds(15))
         }
-        XCTFail("Scheduled task controls did not settle: \(label)")
+        throw NSError(domain: "AIScheduledTaskInteractionTests", code: 1,
+                      userInfo: [NSLocalizedDescriptionKey: "Scheduled task controls did not settle: \(label)"])
     }
     private func fixture() throws -> AppEnvironment {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("ai-schedule-ui-" + UUID().uuidString)
@@ -53,6 +54,9 @@ final class AIScheduledTaskInteractionTests: XCTestCase {
             try await wait(id) {
                 guard let view = anchors[id], let owner = view.window else { return false }
                 return owner.isVisible && !owner.ignoresMouseEvents && owner.alphaValue >= 0.99 && !view.bounds.isEmpty
+            }
+            if let owner = anchors[id]?.window {
+                InspectorPanelTestSupport.settle(owner, duration: 0.20)
             }
             let view = try XCTUnwrap(anchors[id]), owner = try XCTUnwrap(view.window)
             try InspectorPanelTestSupport.click(view.bounds, in: view, window: owner)
@@ -97,6 +101,9 @@ final class AIScheduledTaskInteractionTests: XCTestCase {
         anchors.removeValue(forKey: "ai.schedule.delete.\(job.id)")
         try await click("ai.schedule.menu.\(job.id)")
         try await click("ai.schedule.delete.\(job.id)")
+        try await wait("delete confirmation ready") {
+            anchors["dialog.button.删除"]?.window?.isKeyWindow == true
+        }
         try await click("dialog.button.删除")
         try await wait("schedule deleted") { environment.aiScheduledJobs.jobs.isEmpty }
         XCTAssertEqual(environment.aiChat.records.count, 1, "删除计划应保留历史结果")
@@ -120,6 +127,9 @@ final class AIScheduledTaskInteractionTests: XCTestCase {
         try await wait("narrow history controls") {
             guard let view = anchors["ai.chat.schedules"], let owner = view.window else { return false }
             return owner.isVisible && !owner.ignoresMouseEvents && owner.alphaValue >= 0.99 && !view.bounds.isEmpty
+        }
+        if let owner = anchors["ai.chat.schedules"]?.window {
+            InspectorPanelTestSupport.settle(owner, duration: 0.20)
         }
         let view = try XCTUnwrap(anchors["ai.chat.schedules"]), owner = try XCTUnwrap(view.window)
         try InspectorPanelTestSupport.click(view.bounds, in: view, window: owner)

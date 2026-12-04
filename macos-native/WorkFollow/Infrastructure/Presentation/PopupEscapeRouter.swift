@@ -38,6 +38,7 @@ final class PopupInteractionRegistry {
     private var entries: [UUID: Entry] = [:]
     private struct ContextEntry {
         weak var view: NSView?
+        let contains: (CGPoint) -> Bool
         let show: (CGPoint) -> Void
     }
     private var contextEntries: [UUID: ContextEntry] = [:]
@@ -53,9 +54,10 @@ final class PopupInteractionRegistry {
         return id
     }
 
-    func registerContext(view: NSView, show: @escaping (CGPoint) -> Void) -> UUID {
+    func registerContext(view: NSView, contains: @escaping (CGPoint) -> Bool = { _ in true },
+                         show: @escaping (CGPoint) -> Void) -> UUID {
         let id = UUID()
-        contextEntries[id] = ContextEntry(view: view, show: show)
+        contextEntries[id] = ContextEntry(view: view, contains: contains, show: show)
         startObservingIfNeeded()
         return id
     }
@@ -132,8 +134,8 @@ final class PopupInteractionRegistry {
             // An unclipped AppKit view can report an ancestor-sized visibleRect.
             // Visibility alone is not a hit region: a sidebar row must not claim
             // right-clicks in the task list or elsewhere in the same window.
-            return view.bounds.intersection(view.visibleRect)
-                .contains(view.convert(event.locationInWindow, from: nil))
+            let point = view.convert(event.locationInWindow, from: nil)
+            return view.bounds.intersection(view.visibleRect).contains(point) && entry.contains(point)
         }
         // Nested rows win over their containing group; only one menu opens.
         let target = targets.min {

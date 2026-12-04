@@ -438,7 +438,7 @@ final class TaskListMoreMenuTests: XCTestCase {
         let window = InspectorPanelTestSupport.ownerWindow(for: host, width: 600, height: 700)
         defer { window.close() }
         try InspectorPanelTestSupport.waitUntil("\(layout.title)详情的正文编辑器应就位") {
-            self.find(MilkdownWebView.self, in: host)?.isDocumentReady == true
+            self.find(TipTapCompactWebView.self, in: host)?.isDocumentReady == true
         }
         XCTAssertNotNil(find(NativeTaskOutline.OutlineView.self, in: host),
                         "\(layout.title)形态下列表必须留在详情后面")

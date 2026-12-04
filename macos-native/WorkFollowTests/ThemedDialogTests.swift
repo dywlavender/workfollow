@@ -36,13 +36,18 @@ final class ThemedDialogTests: XCTestCase {
     func testPromptReturnsTextTypedIntoThemedField() throws {
         _ = NSApplication.shared
         var typed: String?
-        let timer = Timer(timeInterval: 0.4, repeats: false) { _ in
+        let deadline = Date().addingTimeInterval(3)
+        let timer = Timer(timeInterval: 0.05, repeats: true) { timer in
             MainActor.assumeIsolated {
                 guard let window = NSApp.modalWindow,
                       let editor = window.firstResponder as? NSTextView else {
-                    NSApp.stopModal(withCode: NSApplication.ModalResponse(rawValue: 1))
+                    if Date() >= deadline {
+                        timer.invalidate()
+                        NSApp.stopModal(withCode: .cancel)
+                    }
                     return
                 }
+                timer.invalidate()
                 editor.selectAll(nil)
                 editor.insertText("设计评审", replacementRange: editor.selectedRange())
                 typed = editor.string

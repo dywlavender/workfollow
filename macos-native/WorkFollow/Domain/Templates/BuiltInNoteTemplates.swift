@@ -1,117 +1,115 @@
 import Foundation
 
-/// 笔记内置模板只在内存里组装，不写进 modules/templates.json；与任务内置模板
-/// 用不同的固定 UUID 段，并以 kind = "note" 精确过滤，避免互相串味。
 enum BuiltInNoteTemplates {
+    private typealias Node = TipTapNoteNode
+
     static let all: [TaskTemplate] = [
-        meetingNotes,
-        weeklyReport,
-        dailyLog,
-        readingNotes,
-        projectRetrospective
+        meetingNotes, weeklyReport, dailyLog, readingNotes, projectRetrospective, technicalDesign,
     ]
 
     private static let createdAt = Date(timeIntervalSince1970: 1_704_067_200)
 
     private static var meetingNotes: TaskTemplate {
-        TaskTemplate(
-            id: UUID(uuidString: "30000000-0000-4000-8000-000000000001")!,
-            name: "会议纪要",
-            title: "会议纪要",
-            document: document([
-                (.heading(2), "会议信息"),
-                (.paragraph, "主题："),
-                (.paragraph, "时间 / 地点："),
-                (.paragraph, "参会人员："),
-                (.heading(2), "议题与讨论要点"),
-                (.bullet, "记录讨论中的关键信息"),
-                (.heading(2), "结论与待办"),
-                (.checklist(false), "写清负责人和截止日期；行内日期可直接设提醒")
-            ]),
-            createdAt: createdAt,
-            kind: "note")
+        template("000001", "会议纪要", blocks: [
+            callout("note", "会议信息", "背景、时间与参会人"),
+            heading("议程"),
+            checklist("确认议题与目标", "记录讨论中的关键问题"),
+            heading("结论"),
+            paragraph("写下已确定的结论和待确认的问题。"),
+            heading("行动项"),
+            table([["待办", "负责人", "截止时间"], ["", "", ""]]),
+        ])
     }
 
-    /// 周报：本周完成 / 下周计划用清单块，周五整理时直接勾选；数据与风险留段落。
     private static var weeklyReport: TaskTemplate {
-        TaskTemplate(
-            id: UUID(uuidString: "30000000-0000-4000-8000-000000000004")!,
-            name: "周报",
-            title: "周报",
-            document: document([
-                (.heading(2), "本周完成"),
-                (.checklist(false), "挑关键产出，别写成流水账"),
-                (.heading(2), "下周计划"),
-                (.checklist(false), "写上日期可以直接设提醒"),
-                (.heading(2), "数据与进展"),
-                (.paragraph, "关键指标 / 里程碑："),
-                (.heading(2), "风险与需要的支持"),
-                (.paragraph, "卡在哪里、需要谁拍板：")
-            ]),
-            createdAt: createdAt,
-            kind: "note")
+        template("000004", "周报", blocks: [
+            heading("本周进展"),
+            checklist("记录关键产出", "核对里程碑"),
+            heading("关键指标"),
+            table([["指标", "本周", "变化"], ["", "", ""]]),
+            callout("tip", "下周计划", "列出优先事项、风险和需要的支持。"),
+        ])
     }
 
     private static var dailyLog: TaskTemplate {
-        TaskTemplate(
-            id: UUID(uuidString: "30000000-0000-4000-8000-000000000002")!,
-            name: "每日记录",
-            title: "每日记录",
-            document: document([
-                (.heading(2), "今日完成"),
-                (.checklist(false), "列出今天完成的事"),
-                (.heading(2), "值得记录的事"),
-                (.paragraph, "今天发生了哪些美好或值得关注的事？"),
-                (.heading(2), "问题与感想"),
-                (.paragraph, "遇到了哪些问题？有什么感想或总结？")
-            ]),
-            createdAt: createdAt,
-            kind: "note")
+        template("000002", "每日记录", blocks: [
+            heading("今日完成"), checklist("列出今天完成的事"),
+            heading("值得记录的事"), paragraph("今天发生了哪些美好或值得关注的事？"),
+            heading("问题与感想"), paragraph("遇到了哪些问题？有什么感想或总结？"),
+        ])
     }
 
     private static var projectRetrospective: TaskTemplate {
-        TaskTemplate(
-            id: UUID(uuidString: "30000000-0000-4000-8000-000000000003")!,
-            name: "项目复盘",
-            title: "项目复盘",
-            document: document([
-                (.heading(2), "项目概况"),
-                (.paragraph, "目标与范围："),
-                (.heading(2), "做得好的地方"),
-                (.bullet, "值得延续的做法"),
-                (.heading(2), "可以改进的地方"),
-                (.bullet, "下次要避开的坑"),
-                (.heading(2), "后续行动"),
-                (.checklist(false), "沉淀成可执行的改进项")
-            ]),
-            createdAt: createdAt,
-            kind: "note")
+        template("000003", "项目复盘", blocks: [
+            callout("note", "项目概况", "目标、范围与最终结果"),
+            heading("指标回顾"),
+            table([["目标", "实际", "差异"], ["", "", ""]]),
+            heading("经验与改进"),
+            paragraph("记录值得延续的做法和需要改进的地方。"),
+            heading("后续行动"),
+            checklist("确定改进项、负责人和复盘时间"),
+        ])
     }
 
-    /// 读书笔记：一篇一本书，标题即书名；行动清单块收尾。
     private static var readingNotes: TaskTemplate {
-        TaskTemplate(
-            id: UUID(uuidString: "30000000-0000-4000-8000-000000000005")!,
-            name: "读书笔记",
-            title: "书名（作者）",
-            document: document([
-                (.heading(2), "基本信息"),
-                (.paragraph, "书名 / 作者 / 出版年："),
-                (.paragraph, "评分：⭐⭐⭐⭐☆"),
-                (.heading(2), "摘录"),
-                (.bullet, "值得记住的原句（标注页码）"),
-                (.heading(2), "我的想法"),
-                (.paragraph, "不同意什么？联想到什么？"),
-                (.heading(2), "行动"),
-                (.checklist(false), "读完后想做的一件事")
-            ]),
-            createdAt: createdAt,
-            kind: "note")
+        template("000005", "读书笔记", title: "书名（作者）", blocks: [
+            callout("note", "资料信息", "书名、作者、出处与阅读日期"),
+            heading("核心摘录"),
+            Node(type: "blockquote", content: [paragraph("选一段原文并注明页码或链接。")]),
+            heading("我的思考"),
+            paragraph(""),
+            heading("行动"),
+            checklist("记录读完后想做的一件事"),
+        ])
     }
 
-    private static func document(_ entries: [(DocumentBlockKind, String)]) -> NativeDocument {
-        NativeDocument(blocks: entries.map { kind, text in
-            DocumentBlock(kind: kind, runs: [DocumentRun(text: text)])
+    private static var technicalDesign: TaskTemplate {
+        template("000006", "技术方案设计", blocks: [
+            callout("important", "方案概览", "目标、约束与成功标准"),
+            heading("架构"),
+            Node(type: "codeBlock", attrs: ["language": .string("mermaid")],
+                 content: [.text("flowchart LR\n  Input[输入] --> Service[处理]\n  Service --> Output[输出]")]),
+            heading("备选方案"),
+            Node(type: "toggle", attrs: ["label": .string("展开方案对比")], content: [
+                table([["方案", "优势", "代价"], ["方案 A", "", ""], ["方案 B", "", ""]]),
+            ]),
+            heading("实现片段"),
+            Node(type: "codeBlock", attrs: ["language": .string("swift"), "filename": .string("Design.swift")],
+                 content: [.text("struct Design {\n    let goal: String\n}")]),
+        ])
+    }
+
+    private static func template(_ suffix: String, _ name: String, title: String? = nil,
+                                 blocks: [Node]) -> TaskTemplate {
+        let title = title ?? name
+        let root = Node(type: "doc", content: [Node(type: "noteTitle", content: [.text(title)])] + blocks)
+        return TaskTemplate(id: UUID(uuidString: "30000000-0000-4000-8000-000000" + suffix)!,
+                            name: name, title: title, document: root.nativeBody(), createdAt: createdAt, kind: "note")
+    }
+
+    private static func paragraph(_ text: String) -> Node {
+        Node(type: "paragraph", content: text.isEmpty ? nil : [.text(text)])
+    }
+
+    private static func heading(_ text: String) -> Node {
+        Node(type: "heading", attrs: ["level": .number(2)], content: [.text(text)])
+    }
+
+    private static func callout(_ kind: String, _ title: String, _ text: String) -> Node {
+        Node(type: "callout", attrs: ["kind": .string(kind), "title": .string(title)], content: [paragraph(text)])
+    }
+
+    private static func checklist(_ items: String...) -> Node {
+        Node(type: "taskList", content: items.map { text in
+            Node(type: "taskItem", attrs: ["checked": .bool(false)], content: [paragraph(text)])
+        })
+    }
+
+    private static func table(_ rows: [[String]]) -> Node {
+        Node(type: "table", content: rows.enumerated().map { index, row in
+            Node(type: "tableRow", content: row.map { text in
+                Node(type: index == 0 ? "tableHeader" : "tableCell", content: [paragraph(text)])
+            })
         })
     }
 }

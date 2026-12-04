@@ -202,16 +202,9 @@ final class NoteAIConversationTests: XCTestCase {
         XCTAssertTrue(model.canSend)
     }
     func testSelectionAskOnlySendsSelectedTextAndNeverProjectsRewriteCard() async throws {
-        let window = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 400, height: 300),
-                              styleMask: [.titled], backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
-        let editor = NativeTextView(frame: window.contentLayoutRect, textContainer: nil)
-        window.contentView = editor
-        window.orderFront(nil)
-        defer { window.contentView = nil; window.close() }
-        editor.string = "开头。原来的文字。结尾。"
-        editor.setSelectedRange((editor.string as NSString).range(of: "原来的文字"))
-        let target = try XCTUnwrap(AISelectionTarget(editor: editor))
+        let (editor, window) = try await TipTapTaskTestSupport.open(NativeDocument(plainText: "开头。原来的文字。结尾。"))
+        defer { window.close() }
+        let target = try await TipTapTaskTestSupport.selectionTarget(editor, text: "原来的文字")
 
         let model = NoteAIConversationModel()
         var captured: AIConversationSource?
@@ -231,10 +224,11 @@ final class NoteAIConversationTests: XCTestCase {
         XCTAssertTrue(model.isSelectionResult(reply))
 
         // 回写靠快照：选区早就挪走了，仍能写回原来那一段。
-        editor.setSelectedRange(NSRange(location: 0, length: 0))
+        try TipTapTaskTestSupport.select(editor, NSRange(location: 0, length: 0))
         let adopted = await target.applyAsync("润色后的文字", inserting: false)
         XCTAssertTrue(adopted)
-        XCTAssertEqual(editor.string, "开头。润色后的文字。结尾。")
+        try await editor.flush()
+        XCTAssertEqual(editor.document.plainText, "开头。润色后的文字。结尾。")
         model.consumeSelectionTarget(for: reply)
         XCTAssertNil(model.selectionTarget(for: reply), "回写成功后消费该条快照")
     }

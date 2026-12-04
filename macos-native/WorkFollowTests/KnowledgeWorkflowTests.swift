@@ -96,19 +96,17 @@ final class KnowledgeWorkflowTests: XCTestCase {
         XCTAssertTrue(session.preview.isEmpty)
     }
 
-    func testSourceNavigationClearsNoteFiltersAndReturnsToAnswer() throws {
+    func testSourceNavigationClearsNoteFolderFilterAndReturnsToAnswer() throws {
         let environment = try environment()
         let id = environment.notesWorkspace.create(folder: "工作")
         environment.notesWorkspace.edit(id) { $0.title = "海鸥方案" }
         environment.notesWorkspace.folderFilter = "其他"
-        environment.notesWorkspace.favoritesOnly = true
         let source = KnowledgePassage(id: "S1", kind: .note, resourceID: id, title: "海鸥方案", content: "原文", date: Date(), location: "工作")
         environment.commandPalettePresented = true
         XCTAssertTrue(environment.openKnowledgeSource(source))
         XCTAssertEqual(environment.navigation.destination, .notes)
         XCTAssertEqual(environment.notesWorkspace.selectedID, id)
         XCTAssertNil(environment.notesWorkspace.folderFilter)
-        XCTAssertFalse(environment.notesWorkspace.favoritesOnly)
         XCTAssertFalse(environment.commandPalettePresented)
         environment.feedback.openDestination()
         XCTAssertTrue(environment.commandPalettePresented)

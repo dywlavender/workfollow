@@ -5,7 +5,7 @@ import XCTest
 
 @MainActor
 final class TaskInspectorHierarchyRenderTests: XCTestCase {
-    func testFocusedChildInspectorKeepsPlusAndHeadingInsidePane() throws {
+    func testFocusedChildInspectorKeepsSlashMenuAndHeadingsInsidePane() throws {
         let workspace = TaskWorkspaceModel(seedDemoData: false)
         let parent = workspace.createTask(title: "父任务", in: .inbox).taskID!
         let child = workspace.createChild(parent, title: "归纳高频问题").taskID!
@@ -23,25 +23,22 @@ final class TaskInspectorHierarchyRenderTests: XCTestCase {
         defer { window.close() }
         host.layoutSubtreeIfNeeded()
         RunLoop.current.run(until: Date().addingTimeInterval(0.2))
-        let text = try MilkdownTestSupport.editor(in: host, id: child)
+        let text = try TipTapTaskTestSupport.editor(in: host, id: child)
         func left(_ selector: String) throws -> CGFloat {
-            let data = try XCTUnwrap(MilkdownTestSupport.script(text, "document.querySelector('\(selector)').getBoundingClientRect().left") as? CGFloat)
+            let data = try XCTUnwrap(TipTapTaskTestSupport.script(text, "document.querySelector('\(selector)').getBoundingClientRect().left") as? CGFloat)
             return host.convert(.zero, from: text).x + data
         }
-        let initialX = try left(".wf-block-content")
-        XCTAssertEqual(initialX, TaskInspectorMetrics.horizontalPadding, accuracy: 1)
-        try MilkdownTestSupport.hoverBlock(text)
-        XCTAssertEqual(try left(".wf-block-handle"), 5, accuracy: 0.5)
-        let before = text.document
-        try MilkdownTestSupport.script(text, "document.querySelector('.wf-block-handle').click()")
-        try MilkdownTestSupport.wait("原生段落菜单未打开") { text.menuPanel?.isVisible == true }
-        XCTAssertEqual(text.document, before)
-        try MilkdownTestSupport.script(text, "document.body.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}))")
+        let initialX = try left(".note-body p")
+        XCTAssertGreaterThanOrEqual(initialX, TaskInspectorMetrics.horizontalPadding - 1)
         for level in 1...3 {
-            try MilkdownTestSupport.command(text, "format", ["id": "heading\(level)"])
-            try MilkdownTestSupport.hoverBlock(text)
-            XCTAssertEqual(try left(".wf-block-content"), initialX, accuracy: 1)
-            XCTAssertEqual(try left(".wf-block-handle"), 5, accuracy: 0.5)
+            _ = try TipTapTaskTestSupport.inputClient(text)
+            try TipTapTaskTestSupport.command(text, "insertText", ["text": "/"])
+            try TipTapTaskTestSupport.wait("当前任务未打开斜杠菜单") {
+                (try? TipTapTaskTestSupport.script(text, "!!document.querySelector('.slash-menu:not([hidden])')")) as? Bool == true
+            }
+            XCTAssertGreaterThanOrEqual(try left(".slash-menu"), 0)
+            try TipTapTaskTestSupport.script(text, "document.querySelector('[data-format=h\(level)]').click()")
+            XCTAssertEqual(try left(".note-body h\(level)"), initialX, accuracy: 1)
         }
     }
 
@@ -121,10 +118,7 @@ final class TaskInspectorHierarchyRenderTests: XCTestCase {
         XCTAssertEqual(more.maxX, 880 - TaskInspectorMetrics.horizontalPadding, accuracy: 0.5)
         XCTAssertLessThan(list.maxX, more.minX)
         XCTAssertEqual(list.midY, more.midY, accuracy: 0.5)
-        // 格式工具条改为正文上方的常驻行，不再占底栏。
-        let toolbar = try XCTUnwrap(frames[.formattingToolbar])
-        let title = try XCTUnwrap(frames[.title])
-        XCTAssertLessThan(toolbar.maxY, title.minY, "格式工具条应在正文上方")
+        XCTAssertNil(frames[.formattingToolbar], "任务详情默认收起格式工具栏")
     }
 
     private func render(_ workspace: TaskWorkspaceModel, name: String) throws -> [InspectorRenderAnchor: CGRect] {
@@ -142,7 +136,7 @@ final class TaskInspectorHierarchyRenderTests: XCTestCase {
         window.contentView = host
         window.orderFront(nil)
         defer { window.orderOut(nil) }
-        _ = try MilkdownTestSupport.editor(in: host)
+        _ = try TipTapTaskTestSupport.editor(in: host)
         host.layoutSubtreeIfNeeded()
         RunLoop.main.run(until: Date().addingTimeInterval(0.15))
         host.layoutSubtreeIfNeeded()

@@ -28,7 +28,7 @@
 		A00000000000000000000003 = {
 			isa = PBXFileSystemSynchronizedRootGroup;
 			exceptions = (C10000000000000000000001);
-			explicitFolders = ("Resources/milkdown-web");
+			explicitFolders = ("Resources/tiptap-web", "Resources/markdown-viewer");
 			path = WorkFollow;
 			sourceTree = "<group>";
 		};
@@ -79,15 +79,15 @@
 			buildActionMask = 2147483647;
 			files = ();
 			inputPaths = ();
-			name = "Bundle Milkdown editor";
+			name = "Bundle offline editors";
 			outputPaths = ();
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "/usr/bin/python3 \"${SRCROOT}/scripts/package-milkdown.py\" --app \"${TARGET_BUILD_DIR}/${WRAPPER_NAME}\"\n";
+			shellScript = "/usr/bin/python3 \"${SRCROOT}/scripts/package-editor.py\" --app \"${TARGET_BUILD_DIR}/${WRAPPER_NAME}\"\n";
 		};
 		C10000000000000000000001 = {
 			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
-			membershipExceptions = ("Resources/milkdown-web", "Resources/MilkdownRuntime.zip");
+			membershipExceptions = ("Resources/tiptap-web", "Resources/markdown-viewer");
 			target = A00000000000000000000006;
 		};
 		C00000000000000000000001 = { isa = PBXFileReference; lastKnownFileType = text; name = "Meeting Minutes Skill"; path = "../.pi/skills/meeting-minutes/SKILL.md"; sourceTree = "<group>"; };

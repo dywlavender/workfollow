@@ -63,6 +63,15 @@ def test_preview_projects_partial_json_without_exposing_json_or_citations():
     assert events[-1]["event"] == {"kind": "text", "text": "周五验收"}
 
 
+def test_conversation_stream_displays_partial_note_body_without_the_result_wrapper():
+    events = []
+    stream = TextStream("conversation.send", "note", events.append)
+    stream({"kind": "text", "text": '```workfollow-note\n{"content":"周五验收', "force": True})
+    assert events[-1]["event"] == {"kind": "text", "text": "周五验收"}
+    stream({"kind": "text", "text": '```workfollow-note\n{"content":"周五验收\\n**小林**负责。"}\n```', "force": True})
+    assert events[-1]["event"] == {"kind": "text", "text": "周五验收\n**小林**负责。"}
+
+
 def test_active_stream_and_agent_compaction_are_not_cut_off_by_original_wait_timeout(tmp_path):
     async def run():
         script = tmp_path / "pi-stream"

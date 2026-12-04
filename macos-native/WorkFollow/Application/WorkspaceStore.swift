@@ -8,6 +8,7 @@ final class WorkspaceStore {
             readRevision += 1
             taskOffsets = nil
             childOffsets = nil
+            sourceNoteOffsets = nil
         }
     }
     private(set) var readRevision = 0
@@ -15,6 +16,7 @@ final class WorkspaceStore {
     private(set) var fullDiffBuildCount = 0
     private var taskOffsets: [UUID: Int]?
     private var childOffsets: [UUID: [Int]]?
+    private var sourceNoteOffsets: [UUID: [Int]]?
     private(set) var lists: [String] = []
     /// 侧栏清单元数据（Round B1）：与 lists 一一对应、顺序一致，sortOrder 即数组下标。
     /// 只覆盖 store 注册过的清单；随 commit/undo/transaction 与 lists 同步进退。
@@ -26,6 +28,7 @@ final class WorkspaceStore {
     var smartHiddenListNames: Set<String> { Set(listMetas.filter(\.hidesFromSmartLists).map(\.name)) }
     var mutedListNames: Set<String> { Set(listMetas.filter(\.remindersMuted).map(\.name)) }
     var onListSettingsChange: (() -> Void)?
+    var onOrganizationMetadataChange: (() -> Void)?
     /// 清单文件夹（滴答层级第一级）。**独立于 lists**：允许空文件夹，
     /// 随 commit/undo/transaction 与清单同进同退。
     private(set) var listFolders: [TaskListFolder] = []
@@ -47,6 +50,7 @@ final class WorkspaceStore {
     private struct TextRebase {
         var title: String
         var document: NativeDocument
+        var titleHeading: DocumentBlock?
         var updatedAt: Date
         var rebasesText = false
         var rebasesSourceNote = false
@@ -55,6 +59,7 @@ final class WorkspaceStore {
         init(_ task: Task) {
             title = task.title
             document = task.document
+            titleHeading = task.note?.titleHeading
             updatedAt = task.updatedAt
         }
 
@@ -65,6 +70,11 @@ final class WorkspaceStore {
                 value.document = document
                 value.series?.template.title = title
                 value.series?.template.document = document
+                if value.isNoteTask, let titleHeading {
+                    var metadata = value.note ?? TaskNoteMetadata()
+                    metadata.titleHeading = titleHeading
+                    value.note = metadata
+                }
             }
             value.updatedAt = updatedAt
             if rebasesSourceNote { value.sourceNoteID = sourceNoteID }
@@ -100,12 +110,15 @@ final class WorkspaceStore {
         readIndexBuildCount += 1
         var byID: [UUID: Int] = [:]
         var byParent: [UUID: [Int]] = [:]
+        var bySourceNote: [UUID: [Int]] = [:]
         for (offset, task) in tasks.enumerated() {
             if byID[task.id] == nil { byID[task.id] = offset }
             if let parent = task.parentID { byParent[parent, default: []].append(offset) }
+            if let noteID = task.sourceNoteID { bySourceNote[noteID, default: []].append(offset) }
         }
         taskOffsets = byID
         childOffsets = byParent
+        sourceNoteOffsets = bySourceNote
     }
 
     func task(_ id: UUID) -> Task? {
@@ -118,6 +131,11 @@ final class WorkspaceStore {
         return (childOffsets?[id] ?? []).map { tasks[$0] }
             .filter { $0.skippedAt == nil && (includingDeleted || $0.deletedAt == nil) }
             .sorted { $0.childOrder < $1.childOrder }
+    }
+
+    func tasks(fromNote id: UUID) -> [Task] {
+        prepareReadIndex()
+        return (sourceNoteOffsets?[id] ?? []).map { tasks[$0] }.filter { $0.deletedAt == nil }
     }
 
     func listMeta(for name: String) -> TaskListMeta? {
@@ -196,15 +214,14 @@ final class WorkspaceStore {
             rebaseTextHistory(changed)
         }
         let previousTasks = tasks
-        let previousMetas = self.listMetas
-        let previousTags = self.tags
+        let previousOrganization = organizationMetadata
         tasks = snapshot
         if let lists { self.lists = lists }
         if let listFolders { self.listFolders = listFolders }
         if let listSections { self.listSections = listSections }
         self.tags = nextTags
         reconcileListMetas(committed: listMetas, listsCommitted: lists != nil)
-        publishOrganizationChanges(from: previousTasks, metas: previousMetas, tags: previousTags)
+        publishOrganizationChanges(from: previousTasks, organization: previousOrganization)
         if transactionDepth == 0 {
             publishTaskChanges(from: previousTasks)
         }
@@ -214,7 +231,7 @@ final class WorkspaceStore {
     /// Publish one exact entry; outer transactions retain their aggregate diff.
     @discardableResult
     func commitText(_ id: UUID, title: String? = nil, document: NativeDocument? = nil,
-                    updatedAt: Date) -> Bool {
+                    titleHeading: DocumentBlock? = nil, updatedAt: Date) -> Bool {
         prepareReadIndex()
         guard let index = taskOffsets?[id] else { return false }
         let before = tasks[index]
@@ -222,16 +239,24 @@ final class WorkspaceStore {
         var after = before
         if let title { after.title = title; after.series?.template.title = title }
         if let document { after.document = document; after.series?.template.document = document }
-        guard before.title != after.title || before.document != after.document else { return false }
+        if let titleHeading {
+            var metadata = after.note ?? TaskNoteMetadata()
+            metadata.titleHeading = titleHeading
+            after.note = metadata
+        }
+        guard before.title != after.title || before.document != after.document
+            || before.note?.titleHeading != after.note?.titleHeading else { return false }
         after.updatedAt = updatedAt
         let previousTasks = transactionDepth == 0 && onTasksChanged != nil ? tasks : nil
         let byID = taskOffsets
         let byParent = childOffsets
+        let bySourceNote = sourceNoteOffsets
         tasks[index] = after
         // Assignment still advances readRevision so value projections refresh;
         // only the structurally unchanged lookup indexes are retained.
         taskOffsets = byID
         childOffsets = byParent
+        sourceNoteOffsets = bySourceNote
         rebaseTextHistory([id: after])
         if transactionDepth == 0 {
             let changes = onTaskChanges.map { _ in TaskChangeSet(updatedFrom: before, to: after) }
@@ -247,6 +272,7 @@ final class WorkspaceStore {
                 var rebase = undoTextRebases[index][id] ?? TextRebase(latest)
                 rebase.title = latest.title
                 rebase.document = latest.document
+                rebase.titleHeading = latest.note?.titleHeading
                 rebase.updatedAt = latest.updatedAt
                 rebase.rebasesText = true
                 undoTextRebases[index][id] = rebase
@@ -257,6 +283,7 @@ final class WorkspaceStore {
                 var rebase = redoFrames[index].textRebases[id] ?? TextRebase(latest)
                 rebase.title = latest.title
                 rebase.document = latest.document
+                rebase.titleHeading = latest.note?.titleHeading
                 rebase.updatedAt = latest.updatedAt
                 rebase.rebasesText = true
                 redoFrames[index].textRebases[id] = rebase
@@ -297,8 +324,7 @@ final class WorkspaceStore {
         undoIDs.removeLast()
         let textRebases = undoTextRebases.removeLast()
         let before = tasks
-        let beforeMetas = listMetas
-        let beforeTags = tags
+        let beforeOrganization = organizationMetadata
         let compensation = undoCompensations.popLast() ?? nil
         let redoCompensation = undoRedoCompensations.popLast() ?? nil
         // Commands with an external side effect need a matching redo callback;
@@ -318,7 +344,7 @@ final class WorkspaceStore {
         listSections = undoListSections.removeLast()
         tags = undoTags.removeLast()
         compensation?()
-        publishOrganizationChanges(from: before, metas: beforeMetas, tags: beforeTags)
+        publishOrganizationChanges(from: before, organization: beforeOrganization)
         if transactionDepth == 0 {
             publishTaskChanges(from: before)
         }
@@ -326,8 +352,7 @@ final class WorkspaceStore {
     func redo() {
         guard let next = redoFrames.popLast() else { return }
         let before = tasks
-        let beforeMetas = listMetas
-        let beforeTags = tags
+        let beforeOrganization = organizationMetadata
         undoSnapshots.append(tasks); undoIDs.append(UUID())
         undoTextRebases.append(next.textRebases)
         undoLists.append(lists)
@@ -344,7 +369,7 @@ final class WorkspaceStore {
         listFolders = next.listFolders
         listSections = next.listSections
         tags = next.tags
-        publishOrganizationChanges(from: before, metas: beforeMetas, tags: beforeTags)
+        publishOrganizationChanges(from: before, organization: beforeOrganization)
         if transactionDepth == 0 { publishTaskChanges(from: before) }
     }
 
@@ -409,8 +434,20 @@ final class WorkspaceStore {
         if let changes, !changes.entries.isEmpty || changes.order != nil { onTaskChanges?(changes) }
     }
 
-    private func publishOrganizationChanges(from previous: [Task], metas previousMetas: [TaskListMeta],
-                                            tags previousTags: [TaskTag]) {
+    private struct OrganizationMetadata: Equatable {
+        let lists: [String]
+        let metas: [TaskListMeta]
+        let folders: [TaskListFolder]
+        let sections: [TaskListSection]
+        let tags: [TaskTag]
+    }
+
+    private var organizationMetadata: OrganizationMetadata {
+        OrganizationMetadata(lists: lists, metas: listMetas, folders: listFolders, sections: listSections, tags: tags)
+    }
+
+    private func publishOrganizationChanges(from previous: [Task], organization previousOrganization: OrganizationMetadata) {
+        let previousMetas = previousOrganization.metas
         let previousArchived = Set(previousMetas.filter {
             $0.isArchived && $0.name != TaskList.inbox.name
         }.map(\.name))
@@ -419,11 +456,17 @@ final class WorkspaceStore {
             || Set(previousMetas.filter(\.hidesFromSmartLists).map(\.name)) != smartHiddenListNames {
             onListSettingsChange?()
         }
-        func listNames(_ tasks: [Task], _ metas: [TaskListMeta]) -> [UUID: String] {
+        func listNames(_ tasks: [Task], _ metadata: OrganizationMetadata) -> (references: [UUID: String], catalog: Set<String>) {
             var names: [UUID: String] = [:]
-            for task in tasks { if let id = task.listID { names[id] = task.list.name } }
-            for meta in metas { if let id = meta.referenceID { names[id] = meta.name } }
-            return names
+            var catalog = Set(metadata.lists)
+            for task in tasks {
+                if let id = task.listID { names[id] = task.list.name }
+                if !task.isNoteTask, task.deletedAt == nil { catalog.insert(task.list.name) }
+            }
+            for meta in metadata.metas { if let id = meta.referenceID { names[id] = meta.name } }
+            catalog.remove(TaskList.inbox.name)
+            catalog.remove(TaskList.notes.name)
+            return (names, catalog)
         }
         func tagNames(_ tasks: [Task], _ tags: [TaskTag]) -> [UUID: String] {
             var names: [UUID: String] = [:]
@@ -431,15 +474,21 @@ final class WorkspaceStore {
             for tag in tags { names[tag.id] = tag.name }
             return names
         }
+        let currentOrganization = organizationMetadata
+        let beforeLists = listNames(previous, previousOrganization)
+        let afterLists = listNames(tasks, currentOrganization)
         let pairs: [(TaskOrganizationRename.Kind, [UUID: String], [UUID: String])] = [
-            (.list, listNames(previous, previousMetas), listNames(tasks, listMetas)),
-            (.tag, tagNames(previous, previousTags), tagNames(tasks, tags))
+            (.list, beforeLists.references, afterLists.references),
+            (.tag, tagNames(previous, previousOrganization.tags), tagNames(tasks, tags))
         ]
         for (kind, before, after) in pairs {
             for (id, old) in before {
                 guard let new = after[id], old != new else { continue }
                 onOrganizationRename?(TaskOrganizationRename(kind: kind, id: id, oldName: old, newName: new))
             }
+        }
+        if previousOrganization != currentOrganization || beforeLists.catalog != afterLists.catalog {
+            onOrganizationMetadataChange?()
         }
     }
 

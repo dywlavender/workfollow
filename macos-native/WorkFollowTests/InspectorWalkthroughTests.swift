@@ -74,19 +74,28 @@ final class InspectorWalkthroughTests: XCTestCase {
         InspectorPanelTestSupport.settle(window)
         try capture(window, "04-after-deadline")
 
-        let body = try MilkdownTestSupport.editor(in: host, id: id)
-        try MilkdownTestSupport.hoverBlock(body)
-        try MilkdownTestSupport.script(body, "document.querySelector('.wf-block-handle').click()")
+        let body = try TipTapTaskTestSupport.editor(in: host, id: id)
+        _ = try TipTapTaskTestSupport.inputClient(body)
+        try TipTapTaskTestSupport.command(body, "focusEnd")
+        try TipTapTaskTestSupport.command(body, "insertText", ["text": " /"])
         try capture(window, "05-block-menu")
-        try MilkdownTestSupport.script(body, "document.body.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}))")
-        try MilkdownTestSupport.command(body, "focusEnd")
-        try MilkdownTestSupport.command(body, "insertText", ["text": "\n#"])
+        try TipTapTaskTestSupport.run(body, """
+            document.querySelector('.note-body').dispatchEvent(new KeyboardEvent('keydown', {
+              key: 'Escape', bubbles: true, cancelable: true
+            }))
+            """)
+        try TipTapTaskTestSupport.command(body, "undo")
+        try TipTapTaskTestSupport.command(body, "focusEnd")
+        try TipTapTaskTestSupport.command(body, "insertText", ["text": " #"])
+        try TipTapTaskTestSupport.wait("未显示任务标签补全") {
+            (try? TipTapTaskTestSupport.script(body, "!!document.querySelector('.wiki-suggestions:not([hidden])')")) as? Bool == true
+        }
         try capture(window, "06-tag-completion")
-        try MilkdownTestSupport.script(body, "document.body.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}))")
-        try MilkdownTestSupport.script(body, "document.querySelector('a').dispatchEvent(new PointerEvent('pointerover',{bubbles:true}))")
+        try TipTapTaskTestSupport.script(body, "document.body.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}))")
+        try TipTapTaskTestSupport.script(body, "document.querySelector('a').dispatchEvent(new PointerEvent('pointerover',{bubbles:true}))")
         InspectorPanelTestSupport.settle(window, duration: 0.25)
         try capture(window, "07-link-hover")
-        try MilkdownTestSupport.script(body, "document.body.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}))")
+        try TipTapTaskTestSupport.script(body, "document.body.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}))")
 
         try InspectorPanelTestSupport.clickButton(containing: "任务类型", in: window)
         if let menu = InspectorPanelTestSupport.visibleWindows(below: window).first(where: { $0.title == "任务类型" }) {

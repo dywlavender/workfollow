@@ -54,8 +54,8 @@ final class TaskRelationProjectionTests: XCTestCase {
         XCTAssertEqual(taskTarget.reference.title, "任务：无标题任务")
         XCTAssertEqual(noteTarget.title, "未命名笔记")
         XCTAssertEqual(noteTarget.subtitle, "笔记 · ")
-        XCTAssertEqual(noteTarget.reference.title, TaskDocumentProfile.reference(to: note).title)
-        XCTAssertEqual(noteTarget.reference.target, TaskDocumentProfile.reference(to: note).target)
+        XCTAssertEqual(noteTarget.reference.title, TaskRelationTarget.note(note).reference.title)
+        XCTAssertEqual(noteTarget.reference.target, TaskRelationTarget.note(note).reference.target)
 
         XCTAssertEqual(TaskRelationProjection.targets(sourceTaskID: UUID(), tasks: [task], notes: [],
                                                        query: "无标题任务"), [.task(task)])
@@ -74,8 +74,8 @@ final class TaskRelationProjectionTests: XCTestCase {
         XCTAssertNotEqual(taskTarget.id, noteTarget.id)
         XCTAssertEqual(taskTarget.reference.title, "任务：同步")
         XCTAssertEqual(taskTarget.reference.target, NativeResourceLink.task(sharedID).url.absoluteString)
-        XCTAssertEqual(noteTarget.reference.title, TaskDocumentProfile.reference(to: note).title)
-        XCTAssertEqual(noteTarget.reference.target, TaskDocumentProfile.reference(to: note).target)
+        XCTAssertEqual(noteTarget.reference.title, TaskRelationTarget.note(note).reference.title)
+        XCTAssertEqual(noteTarget.reference.target, TaskRelationTarget.note(note).reference.target)
         XCTAssertEqual(noteTarget.reference.target, NativeResourceLink.note(sharedID).url.absoluteString)
         XCTAssertEqual(taskTarget.symbol, "checkmark.circle")
         XCTAssertEqual(noteTarget.symbol, "doc.text")

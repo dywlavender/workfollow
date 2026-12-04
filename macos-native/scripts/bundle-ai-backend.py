@@ -42,19 +42,30 @@ def download(url, destination):
         partial.unlink(missing_ok=True)
 
 
+def python_standard_library_ready(python):
+    return all((python / path).is_file() for path in (
+        "bin/python3", "lib/python3.12/os.py", "lib/python3.12/encodings/__init__.py",
+    ))
+
+
+def python_runtime_ready(python):
+    return (python_standard_library_ready(python) and
+            (python / "lib/python3.12/site-packages/langchain_core/utils/json.py").is_file())
+
+
 def prepare_python(cache, arch):
     target = cache / "runtime" / arch / "python"
     marker = target / ".workfollow-ready"
     requirements = (REPO / "backend/requirements-ai-runtime.txt").read_text()
     expected = json.dumps({"python": PYTHON_VERSION, "requirements": requirements}, sort_keys=True)
     previous = marker.read_text() if marker.exists() else ""
-    if previous == expected:
+    if previous == expected and python_runtime_ready(target):
         return
     try:
         python_version = json.loads(previous).get("python")
     except ValueError:
         python_version = previous
-    python_ready = python_version == PYTHON_VERSION and (target / "bin/python3").exists()
+    python_ready = python_version == PYTHON_VERSION and python_standard_library_ready(target)
     cpu = "aarch64"
     name = f"cpython-{PYTHON_VERSION}+{PYTHON_RELEASE}-{cpu}-apple-darwin-install_only_stripped.tar.gz"
     archive = cache / "downloads" / name
@@ -184,7 +195,7 @@ def embed(app, cache=CACHE, if_ready=False):
     manifest_path = root / "runtime.json"
     previous = json.loads(manifest_path.read_text()) if manifest_path.exists() else {}
     runtime_ready = (previous.get("runtimeFingerprint") == fingerprint
-                     and all((root / "runtime" / arch / "python/bin/python3").is_file() for arch in ARCHES))
+                     and all(python_runtime_ready(root / "runtime" / arch / "python") for arch in ARCHES))
     if runtime_ready:
         print("AI 运行环境未变化，跳过 97M 运行时拷贝。", flush=True)
     else:
@@ -200,6 +211,10 @@ def embed(app, cache=CACHE, if_ready=False):
             for path in (python / "bin").iterdir():
                 if path.name not in ("python", "python3", "python3.12"):
                     path.unlink()
+    # pkg-config is only needed to build against Python. Its links can lose
+    # their target files in incremental Xcode products and fail bundle signing.
+    for arch in ARCHES:
+        shutil.rmtree(root / "runtime" / arch / "python/lib/pkgconfig", ignore_errors=True)
     manifest = json.loads((cache / "runtime.json").read_text())
     manifest["architectures"] = list(ARCHES)
     manifest["node"] = "external"

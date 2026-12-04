@@ -1,15 +1,34 @@
 import Foundation
 
 enum AIConversationPreset: String, Codable {
-    case extract, organize, polish, translate
+    case extract, organize, polish, translate, shorten, expand, checklist
     var question: String {
         switch self {
         case .extract: "请从当前内容中提取明确的待办，先给出候选。"
         case .organize: "请把当前内容整理成清晰的要点。"
         case .polish: "请润色当前内容，保留原意和事实。"
         case .translate: "请把当前内容翻译成英文；如果原文已经是英文，就翻译成中文。"
+        case .shorten: "请精简选中文字，保留关键事实。"
+        case .expand: "请扩写选中文字，让表达更完整。"
+        case .checklist: "请把选中文字改写为 Markdown 待办清单。"
         }
     }
+}
+
+struct TipTapAIEditorVersion: Codable, Equatable {
+    let noteID: UUID
+    let token: String
+    let revision: Int
+
+    init?(packet: [String: Any]) {
+        guard let id = packet["noteID"] as? String, let noteID = UUID(uuidString: id),
+              let token = packet["token"] as? String, let revision = packet["revision"] as? Int else { return nil }
+        self.noteID = noteID
+        self.token = token
+        self.revision = revision
+    }
+
+    var packet: [String: Any] { ["noteID": noteID.uuidString, "token": token, "revision": revision] }
 }
 
 struct AIConversationSource: Codable, Equatable {
@@ -17,9 +36,12 @@ struct AIConversationSource: Codable, Equatable {
     var kind: String
     var title: String
     var content: String
+    var context: String? = nil
+    var editorVersion: TipTapAIEditorVersion? = nil
     var parameters: [String: Any] {
         var values: [String: Any] = ["kind": kind, "title": title, "content": content]
         if let id { values["id"] = id.uuidString }
+        if let context, !context.isEmpty { values["context"] = context }
         return values
     }
 }
@@ -75,11 +97,13 @@ enum AIConversationOutput {
                   object["tasks"] is [[String: Any]] else { throw SummaryPiError.failed("待办结果格式无效，请重试。") }
             return Result(text: "", artifacts: [.init(kind: .tasks, content: json)])
         }
-        // 选区的润色 / 总结 / 翻译都要能在右侧 AI 栏回写。模型偶尔不按
-        // workfollow-note 结果块的格式返回，这时把整段正文当作可采纳文稿；
-        // 漏掉 translate 会让 latestWritingResult 为空，"替换 / 插入" 不出现，
-        // 翻译结果就写不回选区（润色和总结不会，行为不一致）。
-        if preset == .organize || preset == .polish || preset == .translate {
+        if preset == .checklist && !raw.split(separator: "\n").contains(where: {
+            $0.trimmingCharacters(in: .whitespaces).hasPrefix("- [ ] ")
+        }) {
+            return Result(text: raw, artifacts: [])
+        }
+        // Other shortcuts produce writing that can be adopted even without a result fence.
+        if preset != nil {
             return Result(text: "", artifacts: [.init(kind: .writing, content: raw)])
         }
         return Result(text: raw, artifacts: [])

@@ -35,7 +35,8 @@ struct WorkFollowApp: App {
         lifecycle.environment = environment
         lifecycle.resourceLinks.configure(route: { [weak environment] url in
             environment?.openResourceLink(url) ?? false
-        }, activate: { NativeMainWindowPresenter.activate() })
+        }, activate: { NativeMainWindowPresenter.activate() },
+           usesFloatingWindow: { [weak environment] url in environment?.isFloatingNoteLink(url) == true })
     }
 
     var body: some Scene {
@@ -90,6 +91,8 @@ struct WorkFollowApp: App {
                             openWindow(id: "main")
                         }
                         NSApp.activate(ignoringOtherApps: true)
+                    }, usesFloatingWindow: { [weak environment] url in
+                        environment?.isFloatingNoteLink(url) == true
                     })
                 }
         }
@@ -113,9 +116,6 @@ final class NativeLifecycleDelegate: NSObject, NSApplicationDelegate {
         if NativeAppTestRunner.runIfRequested() { return }
         environment?.startAIScheduler()
         _Concurrency.Task { await AIBackendBridge.shared.prewarm() }
-        #if DEBUG
-        ScrollProbeDebug.schedule()
-        #endif
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -134,16 +134,21 @@ final class NativeLifecycleDelegate: NSObject, NSApplicationDelegate {
         guard let environment else { return .terminateNow }
         // End editing first so title fields and marked text reach the model.
         for window in sender.windows { window.makeFirstResponder(nil) }
-        // 悬浮笔记和便签一样要先关窗（原生编辑器借 dismantle/flush 提交
-        // 组合输入），再走统一 flush 落盘。
-        FloatingEditorWindowController.shared.closeAll()
+        // 任务编辑器在关窗时提交组合输入。笔记浮窗留到保存成功后由系统关闭。
+        StickyNoteWindowController.shared.closeAll()
         environment.stopAIScheduler()
-        environment.flush { error in
+        environment.flush(closingApplication: true) { error in
             if let error {
-                WorkfollowDialog.notice("预览数据尚未保存", message: error.localizedDescription,
-                                        button: "返回应用")
+                let forceQuit = WorkfollowDialog.runModal(
+                    title: "预览数据尚未保存",
+                    message: error.localizedDescription,
+                    actions: [.primary("返回应用"), .destructive("仍然退出")]
+                ) == 1
+                if !forceQuit { environment.startAIScheduler() }
+                sender.reply(toApplicationShouldTerminate: forceQuit)
+                return
             }
-            sender.reply(toApplicationShouldTerminate: error == nil)
+            sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
     }

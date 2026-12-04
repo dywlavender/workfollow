@@ -60,8 +60,11 @@ struct NoteAIContext {
     let content: String
     let referenceDate: Date
     let existingTitles: [String]
+    var editorVersion: TipTapAIEditorVersion? = nil
 
-    var source: AIConversationSource { .init(id: noteID, kind: "note", title: title, content: content) }
+    var source: AIConversationSource {
+        .init(id: noteID, kind: "note", title: title, content: content, editorVersion: editorVersion)
+    }
 
     var isEmpty: Bool {
         title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -202,18 +205,16 @@ final class NoteAIConversationModel: ObservableObject {
         conversation.send(source: context.source, using: generate)
     }
 
-    /// 选中级 AI 走右侧 AI 栏：source 只带选中文字，不带整篇笔记。
-    /// 刻意不给 `id`：`project(_:)` 只应把「整篇笔记」的文稿投影成
-    /// 可另存/替换正文的结果卡，选区结果不该出现「替换正文」按钮。
-    /// 快照在提问落进会话后按这条用户消息绑定，供该条结果的动作使用。
-    func askSelection(_ preset: AIConversationPreset, target: AISelectionTarget,
-                      using generate: @escaping AIConversationModel.Generate) {
-        conversation.ask(preset,
-                         source: .init(kind: "selection", title: "选中文字", content: target.text),
-                         using: generate)
-        if let question = conversation.record.messages.last(where: { $0.role == .user }) {
-            selectionTargets[question.id] = target
-        }
+    /// Each selection result retains the source range from its own request.
+    @discardableResult
+    func askSelection(_ preset: AIConversationPreset, target: AISelectionTarget, includeDraft: Bool = true,
+                      using generate: @escaping AIConversationModel.Generate) -> UUID? {
+        let first = conversation.record.messages.count
+        conversation.ask(preset, source: target.source, includeDraft: includeDraft, using: generate)
+        let messages = conversation.record.messages
+        guard messages.count == first + 2 else { return nil }
+        selectionTargets[messages[first].id] = target
+        return messages[first + 1].id
     }
     /// 某条回复对应的选区快照：取它前面最近的一条用户提问所绑定的快照。
     func selectionTarget(for message: AIConversationMessage) -> AISelectionTarget? {
@@ -229,7 +230,6 @@ final class NoteAIConversationModel: ObservableObject {
     }
     func clearSelectionTargets() { selectionTargets = [:] }
     func noteLastWrite(target: AISelectionTarget, kind: String) {
-        target.noteApplied()
         lastWrite = LastWrite(target: target, kind: kind)
     }
     /// 不执行撤销，只是收起「撤销本次写入」提示。
@@ -249,7 +249,12 @@ final class NoteAIConversationModel: ObservableObject {
         return conversation.record.messages[..<index].last(where: { $0.role == .user })?.source?.kind == "selection"
     }
     func retry(messageID: UUID, using generate: @escaping AIConversationModel.Generate, guidance: String? = nil) {
+        let target = conversation.record.messages.first(where: { $0.id == messageID }).flatMap(selectionTarget)
+        let previous = conversation.record.messages.last(where: { $0.role == .user })?.id
         conversation.retry(messageID, using: generate, guidance: guidance)
+        if let target, let question = conversation.record.messages.last(where: { $0.role == .user }), question.id != previous {
+            selectionTargets[question.id] = target
+        }
     }
     func editAndResend(_ messageID: UUID, text: String, using generate: @escaping AIConversationModel.Generate) {
         conversation.editAndResend(messageID, text: text, using: generate)
@@ -303,7 +308,8 @@ final class NoteAIConversationModel: ObservableObject {
         for (index, message) in record.messages.enumerated() where message.role == .assistant && message.state == .complete {
             guard let question = record.messages[..<index].last(where: { $0.role == .user }),
                   let source = question.source, source.kind == "note", let id = source.id else { continue }
-            let context = NoteAIContext(noteID: id, title: source.title, content: source.content, referenceDate: Date(), existingTitles: [])
+            let context = NoteAIContext(noteID: id, title: source.title, content: source.content,
+                                        referenceDate: Date(), existingTitles: [], editorVersion: source.editorVersion)
             for artifact in message.artifacts ?? [] where !exchanges.contains(where: { $0.id == artifact.id }) {
                 exchanges.append(NoteAIExchange(artifact: artifact, message: message, question: question, context: context,
                     onAdoption: { [weak conversation] value in conversation?.recordAdoption(artifactID: artifact.id, result: value) }))

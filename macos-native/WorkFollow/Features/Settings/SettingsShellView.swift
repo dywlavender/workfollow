@@ -358,7 +358,8 @@ private struct SettingsGeneralView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("settings.editor.reminderInk")
-                    .popover(isPresented: $showReminderInkPicker, arrowEdge: .bottom) {
+                    .background(AnchoredPropertyPanel(isPresented: $showReminderInkPicker,
+                                                      width: PopupMetrics.editorReminderColorWidth, title: "提醒日期高亮色") {
                         DocumentColorPickerCard(
                             title: "提醒日期高亮色",
                             defaultTitle: "恢复默认金黄",
@@ -368,8 +369,7 @@ private struct SettingsGeneralView: View {
                                 reminderInk = EditorPreferences.reminderInk
                             })
                             .padding(10)
-                            .frame(width: 268)
-                    }
+                    })
                 }
                 HStack(spacing: 4) {
                     Text("笔记里设置了提醒的日期会显示成：")

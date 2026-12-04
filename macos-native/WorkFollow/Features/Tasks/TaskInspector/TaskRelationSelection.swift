@@ -4,8 +4,9 @@ import Foundation
 enum TaskRelationSelection {
     /// This is a document reference, not a parent command or a new relation graph.
     static func apply(_ target: TaskRelationTarget, sourceTaskID: UUID,
-                      workspace: TaskWorkspaceModel, notes: [Note], handle: DocumentEditorHandle) -> Bool {
-        guard workspace.selectedTaskID == sourceTaskID,
+                      workspace: TaskWorkspaceModel, notes: [Note], handle: TipTapCompactHandle,
+                      requiresSelection: Bool = true) -> Bool {
+        guard !requiresSelection || workspace.selectedTaskID == sourceTaskID,
               let source = workspace.task(for: sourceTaskID), source.deletedAt == nil,
               !source.isConverted, source.skippedAt == nil,
               handle.documentIdentity == sourceTaskID,

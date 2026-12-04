@@ -1,5 +1,10 @@
 import Foundation
 
+struct EditorReference {
+    let title: String
+    let target: String
+}
+
 enum TaskRelationTarget: Identifiable, Equatable {
     case task(Task)
     case note(Note)
@@ -31,7 +36,7 @@ enum TaskRelationTarget: Identifiable, Equatable {
             EditorReference(title: "任务：" + title,
                             target: NativeResourceLink.task(task.id).url.absoluteString)
         case let .note(note):
-            TaskDocumentProfile.reference(to: note)
+            EditorReference(title: "📄 " + title, target: NativeResourceLink.note(note.id).url.absoluteString)
         }
     }
 

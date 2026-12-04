@@ -60,6 +60,9 @@ enum PopupMetrics {
     /// 收到 176，保留约 24pt 右侧余量，且仍容得下「开始专注」行尾箭头。
     static let taskActionsWidth = priorityMenuWidth
     static let noteInfoWidth: CGFloat = 220
+    static let noteReadingSettingsWidth: CGFloat = 302
+    static let editorReminderColorWidth: CGFloat = 268
+    static let editorFormattingColorWidth: CGFloat = 284
     /// 标签选择器。实测真实结构（输入行 + 列表行 + 底部两个按钮）自然宽 127pt，
     /// 原 264 空出 137pt。底部按钮是 `maxWidth: .infinity` 的并排布局，
     /// 收得太窄按钮文字会挤，184 给每个按钮约 74pt。

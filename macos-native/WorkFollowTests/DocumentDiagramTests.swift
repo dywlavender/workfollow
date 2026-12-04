@@ -28,11 +28,6 @@ final class DocumentDiagramTests: XCTestCase {
         ])])
         let decoded = try JSONDecoder().decode(NativeDocument.self, from: JSONEncoder().encode(original))
         XCTAssertEqual(decoded, original)
-        let rendered = DocumentTextCodec.render(decoded)
-        XCTAssertTrue((rendered.attribute(.attachment, at: 0, effectiveRange: nil) as? NSTextAttachment)?.attachmentCell is DocumentDiagramCell)
-        let fromTextKit = DocumentTextCodec.decode(rendered, preserving: decoded)
-        XCTAssertEqual(fromTextKit, original)
-        XCTAssertEqual(fromTextKit.blocks[0].runs[0].diagram?.xml, Self.drawingXML)
     }
 
     func testOlderDocumentWithoutDiagramFieldStillDecodes() throws {
@@ -57,72 +52,7 @@ final class DocumentDiagramTests: XCTestCase {
         try repository.save(NativeWorkspaceSnapshot(tasks: workspace.allTasks, notes: []))
         let reloaded = try XCTUnwrap(repository.loadDeferred()?.tasks.first { $0.id == id })
         XCTAssertFalse(reloaded.document.isLoaded)
-        XCTAssertEqual(try reloaded.document.materialized(), document)
-    }
-
-    func testInsertAndEditHaveCompleteUndoRedoIncludingPreview() throws {
-        let original = NativeDocument(plainText: "说明")
-        let editor = NativeTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 500), textContainer: nil)
-        editor.textStorage?.setAttributedString(DocumentTextCodec.render(original))
-        var latest = original
-        let coordinator = DocumentEditorCoordinator(documentID: editor.documentIdentity, document: original,
-            onDocumentChange: { latest = $0 }, onEscape: { .keepInspector }, onEditingChanged: { _ in })
-        editor.delegate = coordinator
-        defer { withExtendedLifetime(coordinator) {} }
-        let first = try diagram()
-        XCTAssertTrue(editor.saveDiagram(first, replacing: NSRange(location: 2, length: 0), existingID: nil))
-        XCTAssertEqual(latest.blocks.count, 3)
-        XCTAssertEqual(latest.blocks[1].runs[0].diagram, first)
-        XCTAssertEqual(latest.blocks[0].plainText, "说明")
-        editor.undo(nil)
-        XCTAssertEqual(latest.plainText, "说明")
-        editor.redo(nil)
-        XCTAssertEqual(latest.blocks[1].runs[0].diagram, first)
-        var edited = first
-        edited.title = "更新流程"; edited.xml = Self.drawingXML.replacingOccurrences(of: "需求评审", with: "验收")
-        XCTAssertTrue(editor.saveDiagram(edited, replacing: NSRange(location: 0, length: 0), existingID: first.id))
-        XCTAssertEqual(latest.blocks[1].runs[0].diagram, edited)
-        editor.undo(nil)
-        XCTAssertEqual(latest.blocks[1].runs[0].diagram, first)
-        editor.redo(nil)
-        XCTAssertEqual(latest.blocks[1].runs[0].diagram, edited)
-    }
-
-    func testPreviewFitsNarrowInspector() throws {
-        let cell = DocumentDiagramCell(diagram: try diagram())
-        let container = NSTextContainer(containerSize: NSSize(width: 288, height: 1000))
-        let frame = cell.cellFrame(for: container, proposedLineFragment: NSRect(x: 20, y: 0, width: 268, height: 20),
-                                   glyphPosition: .zero, characterIndex: 0)
-        XCTAssertLessThanOrEqual(frame.width, 268)
-        XCTAssertGreaterThan(frame.height, 90)
-    }
-
-    func testRepeatedSaveOfNewDrawingUpdatesSameAttachmentAndKeepsSurroundingText() async throws {
-        let original = NativeDocument(plainText: "前文\n\n后文")
-        var latest = original
-        let host = NSHostingView(rootView: DocumentEditor(documentID: UUID(), document: original,
-            onDocumentChange: { latest = $0 }, onEscape: { .keepInspector }, onEditingChanged: { _ in }))
-        let window = InspectorPanelTestSupport.ownerWindow(for: host)
-        defer { window.close() }
-        let editor = try await MilkdownTestSupport.editorAsync(in: host)
-        var drawing = try diagram()
-        try MilkdownTestSupport.select(editor, NSRange(location: 3, length: 0))
-        let inserted = await editor.saveDiagram(drawing, updating: false)
-        XCTAssertTrue(inserted)
-        try await waitUntil(seconds: 5) { latest.blocks.flatMap(\.runs).contains { $0.diagram != nil } }
-        let insertedText = latest.plainText
-        for label in ["第二次保存", "第三次保存"] {
-            drawing.xml = Self.drawingXML.replacingOccurrences(of: "需求评审", with: label)
-            let updated = await editor.saveDiagram(drawing, updating: true)
-            XCTAssertTrue(updated)
-            try await waitUntil(seconds: 5) { latest.blocks.flatMap(\.runs).compactMap(\.diagram) == [drawing] }
-            XCTAssertEqual(latest.plainText, insertedText)
-        }
-        try MilkdownTestSupport.command(editor, "undo")
-        XCTAssertTrue(try XCTUnwrap(latest.blocks.flatMap(\.runs).compactMap(\.diagram).first).xml.contains("第二次保存"))
-        XCTAssertEqual(latest.blocks.flatMap(\.runs).compactMap(\.diagram).count, 1)
-        try MilkdownTestSupport.command(editor, "redo")
-        XCTAssertEqual(latest.blocks.flatMap(\.runs).compactMap(\.diagram), [drawing])
+        XCTAssertEqual(try reloaded.document.materialized(), try TipTapTaskTestSupport.compactBody(document))
     }
 
     func testActualDrawioRepeatedSaveAndFinalSaveKeepOneDiagramInTaskInspector() async throws {
@@ -137,8 +67,8 @@ final class DocumentDiagramTests: XCTestCase {
         let host = InspectorPanelTestSupport.inspectorHost(workspace: workspace, environment: environment)
         let parent = InspectorPanelTestSupport.ownerWindow(for: host)
         defer { parent.close(); try? FileManager.default.removeItem(at: directory) }
-        let editor = try await MilkdownTestSupport.editorAsync(in: host)
-        editor.editDiagram()
+        let editor = try await taskInspectorEditor(in: host, id: taskID)
+        editor.presentDiagram()
         let controller = try XCTUnwrap(editor.diagramEditor)
         defer { controller.close() }
         try await waitUntil(seconds: 25) { controller.isReady || controller.lastError != nil }
@@ -170,65 +100,6 @@ final class DocumentDiagramTests: XCTestCase {
         XCTAssertEqual(drawings.count, 1)
         XCTAssertEqual(drawings.first?.id, savedID)
         XCTAssertTrue(drawings.first?.xml.contains("第三次保存") == true)
-    }
-
-    func testNextSaveConsolidatesEarlierDuplicateIDsAndUndoRestoresTheirVersions() throws {
-        let first = try diagram()
-        var second = first
-        second.xml = Self.drawingXML.replacingOccurrences(of: "需求评审", with: "第二版")
-        var third = second
-        third.xml = Self.drawingXML.replacingOccurrences(of: "需求评审", with: "第三版")
-        let independent = try diagram(title: "独立复制的图")
-        func block(_ drawing: NativeDiagram) -> DocumentBlock {
-            DocumentBlock(kind: .paragraph, runs: [DocumentRun(text: "\u{FFFC}", diagram: drawing)])
-        }
-        let original = NativeDocument(blocks: [
-            DocumentBlock(kind: .paragraph, runs: [DocumentRun(text: "前文")]), block(first),
-            DocumentBlock(kind: .paragraph, runs: [DocumentRun(text: "保留中间文字")]),
-            block(second), block(third), block(independent),
-            DocumentBlock(kind: .paragraph, runs: [DocumentRun(text: "后文")])
-        ])
-        let editor = NativeTextView(frame: .zero, textContainer: nil)
-        editor.textStorage?.setAttributedString(DocumentTextCodec.render(original))
-        var latest = original
-        let coordinator = DocumentEditorCoordinator(documentID: editor.documentIdentity, document: original,
-            onDocumentChange: { latest = $0 }, onEscape: { .keepInspector }, onEditingChanged: { _ in })
-        editor.delegate = coordinator
-        defer { withExtendedLifetime(coordinator) {} }
-        XCTAssertTrue(editor.saveDiagram(third, replacing: .init(location: 0, length: 0), existingID: third.id))
-        XCTAssertEqual(latest.blocks.flatMap(\.runs).compactMap(\.diagram), [third, independent])
-        XCTAssertEqual(latest.plainText, "前文\n\u{FFFC}\n保留中间文字\n\u{FFFC}\n后文")
-        editor.undo(nil)
-        XCTAssertEqual(latest.blocks.flatMap(\.runs).compactMap(\.diagram), [first, second, third, independent])
-        XCTAssertEqual(latest.plainText, original.plainText)
-        editor.redo(nil)
-        XCTAssertEqual(latest.blocks.flatMap(\.runs).compactMap(\.diagram), [third, independent])
-    }
-
-    func testCopyPasteKeepsEditableSourceAndCreatesIndependentDrawing() throws {
-        let original = try diagram()
-        let source = NativeTextView(frame: .zero, textContainer: nil)
-        source.textStorage?.setAttributedString(DocumentTextCodec.render(NativeDocument(blocks: [
-            DocumentBlock(kind: .paragraph, runs: [DocumentRun(text: "\u{FFFC}", diagram: original)])
-        ])))
-        source.setSelectedRange(NSRange(location: 0, length: 1))
-        let pasteboard = NSPasteboard.withUniqueName()
-        defer { pasteboard.releaseGlobally() }
-        XCTAssertTrue(source.copyDiagramContent(to: pasteboard))
-        XCTAssertEqual(pasteboard.string(forType: .string), "[流程图：交付流程]")
-        let destination = NativeTextView(frame: .zero, textContainer: nil)
-        XCTAssertTrue(destination.pasteDiagramContent(from: pasteboard))
-        let copied = try XCTUnwrap(destination.diagram(at: 0))
-        XCTAssertNotEqual(copied.id, original.id)
-        XCTAssertEqual(copied.xml, original.xml)
-        XCTAssertEqual(copied.previewPNG, original.previewPNG)
-    }
-
-    func testDrawioCommandsAvailableInTaskNoteAndGenericEditor() {
-        for profile in [DocumentProfile(), DocumentProfile(taskSlash: true), DocumentProfile(noteSlash: true)] {
-            XCTAssertEqual(profile.slashCommands.filter { $0.id == "shared.drawio" }.count, 1)
-            XCTAssertTrue(profile.slashCommands.first { $0.id == "shared.drawio" }?.keywords.contains("drawio") == true)
-        }
     }
 
     func testOfflineResourcesLoadAndNativeSaveProducesEditableSourceAndPNG() async throws {
@@ -302,10 +173,13 @@ final class DocumentDiagramTests: XCTestCase {
         let host = InspectorPanelTestSupport.inspectorHost(workspace: workspace, width: 390, height: 700, environment: environment)
         let parent = InspectorPanelTestSupport.ownerWindow(for: host, width: 390, height: 700)
         defer { parent.close(); try? FileManager.default.removeItem(at: directory) }
-        let editor = try await MilkdownTestSupport.editorAsync(in: host)
-        try MilkdownTestSupport.command(editor, "insertText", ["text": "/"])
-        XCTAssertTrue(editor.menuPanel?.isVisible == true)
-        try MilkdownTestSupport.chooseMenu(editor, title: "流程图")
+        let editor = try await taskInspectorEditor(in: host, id: taskID)
+        _ = try TipTapTaskTestSupport.inputClient(editor)
+        try TipTapTaskTestSupport.command(editor, "insertText", ["text": "/"])
+        try await waitUntil(seconds: 3) {
+            (try? TipTapTaskTestSupport.script(editor, "!!document.querySelector('.slash-menu:not([hidden])')")) as? Bool == true
+        }
+        try TipTapTaskTestSupport.script(editor, "document.querySelector('[data-format=\"task.diagram\"]').click()")
         try await waitUntil(seconds: 5) { editor.diagramEditor != nil }
         let controller = try XCTUnwrap(editor.diagramEditor)
         defer { controller.close(); editor.diagramEditor?.close() }
@@ -323,16 +197,21 @@ final class DocumentDiagramTests: XCTestCase {
         XCTAssertFalse(editor.document.plainText.contains("/"))
         XCTAssertEqual(saved.xml.contains("需求评审"), true)
         InspectorPanelTestSupport.settle(parent)
-        let right = try XCTUnwrap(MilkdownTestSupport.script(editor, "document.querySelector('.wf-embed img').getBoundingClientRect().right") as? CGFloat)
+        let right = try XCTUnwrap(TipTapTaskTestSupport.script(editor, "document.querySelector('.legacy-asset img').getBoundingClientRect().right") as? CGFloat)
         XCTAssertLessThanOrEqual(right, editor.bounds.width)
-        try MilkdownTestSupport.script(editor, "document.querySelector('.wf-embed img').dispatchEvent(new MouseEvent('dblclick',{bubbles:true}))")
+        try TipTapTaskTestSupport.script(editor, "document.querySelector('.legacy-asset img').dispatchEvent(new MouseEvent('dblclick',{bubbles:true}))")
         try await waitUntil(seconds: 5) { editor.diagramEditor != nil }
         let reopened = try XCTUnwrap(editor.diagramEditor)
         reopened.close()
-        try MilkdownTestSupport.command(editor, "undo")
-        XCTAssertFalse(workspace.task(for: taskID)?.document.blocks.flatMap(\.runs).contains { $0.diagram != nil } == true)
-        try MilkdownTestSupport.command(editor, "redo")
-        XCTAssertEqual(workspace.task(for: taskID)?.document.blocks.flatMap(\.runs).compactMap(\.diagram).first, saved)
+        try TipTapTaskTestSupport.command(editor, "undo")
+        try await waitUntil(seconds: 3) { workspace.task(for: taskID)?.document.blocks.flatMap(\.runs).compactMap(\.diagram).isEmpty == true }
+        try TipTapTaskTestSupport.command(editor, "redo")
+        try await waitUntil(seconds: 3) { workspace.task(for: taskID)?.document.blocks.flatMap(\.runs).compactMap(\.diagram).first == saved }
+    }
+
+    private func taskInspectorEditor(in host: NSView, id: UUID) async throws -> TipTapCompactWebView {
+        try await waitUntil(seconds: 8) { TipTapTaskTestSupport.editors(in: host).contains { $0.presentedID == id } }
+        return try XCTUnwrap(TipTapTaskTestSupport.editors(in: host).first { $0.presentedID == id })
     }
 
     private func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }

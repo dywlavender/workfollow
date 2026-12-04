@@ -24,14 +24,17 @@ extension AppEnvironment {
         case .note: link = .note(source.resourceID)
         case .meeting: link = .meeting(source.resourceID)
         }
-        guard NativeResourceLinkRouter.open(link, tasks: taskWorkspace, notes: notesWorkspace,
+        let floating = source.kind == .note &&
+            revealFloatingNote(source.resourceID, query: source.revealQuery ?? "", blockID: source.blockID)
+        guard floating || NativeResourceLinkRouter.open(link, tasks: taskWorkspace, notes: notesWorkspace,
             navigation: navigation, meetings: meetingStore) else {
             feedback.show(FeedbackEvent(kind: .error, message: "这份来源已不可用，请重新提问。")); return false
         }
         switch source.kind {
         case .meeting: meetingStore.revealTranscript(meetingID: source.resourceID, lineID: source.lineID)
         case .task: taskWorkspace.requestSearchReveal(taskID: source.resourceID, query: source.revealQuery ?? "", blockID: source.blockID)
-        case .note: notesWorkspace.requestSearchReveal(noteID: source.resourceID, query: source.revealQuery ?? "", blockID: source.blockID)
+        case .note:
+            if !floating { notesWorkspace.requestSearchReveal(noteID: source.resourceID, query: source.revealQuery ?? "", blockID: source.blockID) }
         }
         commandPalettePresented = false
         feedback.show(FeedbackEvent(kind: .navigation, message: "已打开「\(source.title)」",

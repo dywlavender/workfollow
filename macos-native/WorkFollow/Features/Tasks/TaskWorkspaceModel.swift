@@ -80,6 +80,7 @@ final class TaskWorkspaceModel: ObservableObject {
     let taskChanges = PassthroughSubject<TaskChangeSet, Never>()
     let listArchiveChanges = PassthroughSubject<Set<String>, Never>()
     let listSettingsChanges = PassthroughSubject<Void, Never>()
+    let organizationMetadataChanges = PassthroughSubject<Void, Never>()
     /// Editors finish their outgoing input before selection publishes a new host.
     let selectionWillChange = PassthroughSubject<UUID?, Never>()
     /// Invalidates date-derived projections and labels without treating time
@@ -178,6 +179,7 @@ final class TaskWorkspaceModel: ObservableObject {
         }
         store.onListArchiveChange = { [weak self] names in self?.listArchiveChanges.send(names) }
         store.onListSettingsChange = { [weak self] in self?.listSettingsChanges.send(()) }
+        store.onOrganizationMetadataChange = { [weak self] in self?.organizationMetadataChanges.send(()) }
         store.onOrganizationRename = { [weak self] change in
             guard let self else { return }
             if change.kind == .list, self.activeList == change.oldName { self.activeList = change.newName }
@@ -1450,9 +1452,10 @@ final class TaskWorkspaceModel: ObservableObject {
         return result.taskID
     }
 
-    private func withMaterializedTask(_ id: UUID, _ mutation: (UUID) -> TaskActionResult) -> TaskActionResult {
-        if let task = task(for: id), isListArchived(task.list.name) { return .failure(.invalidList) }
-        guard store.task(id) == nil, let occurrence = selectedOccurrence,
+    private func withMaterializedTask(_ id: UUID, outgoing: TaskOccurrence? = nil,
+                                      _ mutation: (UUID) -> TaskActionResult) -> TaskActionResult {
+        if let task = task(for: id) ?? outgoing?.task, isListArchived(task.list.name) { return .failure(.invalidList) }
+        guard store.task(id) == nil, let occurrence = outgoing ?? selectedOccurrence,
               occurrence.task.id == id else { return mutation(id) }
         var result: TaskActionResult = .failure(.missingTask)
         store.transaction {
@@ -1515,17 +1518,24 @@ final class TaskWorkspaceModel: ObservableObject {
     /// `sourceNoteID`（关联任务区按 union 显示，无需再写 `linkedTaskIDs`）。
     /// 整批一个事务，一次撤销全部消失。
     @discardableResult
-    func createTasksFromSelection(_ text: String, noteID: UUID) -> [UUID] {
+    func createTasksFromSelection(_ text: String, noteID: UUID, blockID: UUID? = nil,
+                                  feedback: FeedbackCenter? = nil, viewTask: ((UUID) -> Void)? = nil,
+                                  afterUndo: (() -> Void)? = nil) -> [UUID] {
         let titles = text.split(whereSeparator: \.isNewline)
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
         guard !titles.isEmpty else { return [] }
-        let ids = actions.createSelectionTasks(titles: titles, noteID: noteID)
+        let ids = actions.createSelectionTasks(titles: titles, noteID: noteID, blockID: blockID)
         guard !ids.isEmpty else { return [] }
         revision += 1
-        report(FeedbackEvent(kind: .undoable,
-            message: ids.count == 1 ? "已添加到「\(TaskList.inbox.name)」" : "已创建 \(ids.count) 项待办",
-            actionTitle: "撤销", action: undoStep()))
+        let first = ids[0]
+        let undo = undoStep()
+        let event = FeedbackEvent(kind: .undoable, message: "已创建 \(ids.count) 条待办",
+            actionTitle: "撤销", action: { undo(); afterUndo?() },
+            destinationTitle: viewTask == nil ? nil : "查看",
+            destinationAction: viewTask.map { open in { open(first) } })
+        if let feedback { feedback.show(event) }
+        else { report(event) }
         return ids
     }
 
@@ -1761,6 +1771,20 @@ final class TaskWorkspaceModel: ObservableObject {
         return result
     }
 
+    func requestDelete(_ id: UUID) {
+        guard let editor = TipTapCompactEditorRegistry.shared.editingTask(id) else { _ = delete(id); return }
+        _Concurrency.Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await editor.pauseForHandoff()
+                if delete(id).taskID == nil { editor.resumeAfterHandoff() }
+            } catch {
+                editor.resumeAfterHandoff()
+                report(FeedbackEvent(kind: .error, message: error.localizedDescription))
+            }
+        }
+    }
+
     @discardableResult
     func setSchedule(_ id: UUID, _ schedule: TaskSchedule) -> TaskActionResult {
         let before = self.task(for: id)
@@ -1777,11 +1801,11 @@ final class TaskWorkspaceModel: ObservableObject {
 
     /// Preserve membership/order for a single text edit, but still publish fresh
     /// task values. Composite mutations keep the ordinary invalidation path.
-    private func editText(_ id: UUID, mutation: (UUID) -> TaskActionResult) -> TaskActionResult {
+    private func editText(_ id: UUID, outgoing: TaskOccurrence? = nil, mutation: (UUID) -> TaskActionResult) -> TaskActionResult {
         let before = store.task(id)
         let previousReadRevision = store.readRevision
         let previousStamp = projectionStamp
-        let result = withMaterializedTask(id, mutation)
+        let result = withMaterializedTask(id, outgoing: outgoing, mutation)
         if store.readRevision != previousReadRevision {
             didMutate(result)
             if let before, let after = store.task(id) {
@@ -1826,6 +1850,10 @@ final class TaskWorkspaceModel: ObservableObject {
         editText(id) { actions.setDocument($0, document) }
     }
 
+    func commitTaskEditorDocument(_ id: UUID, _ document: NativeDocument, occurrence: TaskOccurrence?) {
+        _ = editText(id, outgoing: occurrence) { actions.setDocument($0, document) }
+    }
+
     /// 检查项行内铃铛读的元数据。行号与文档块顺序一致。
     func checklistItemMeta(_ id: UUID, line: Int) -> ChecklistItemMeta? {
         guard let task = task(for: id),
@@ -1838,16 +1866,21 @@ final class TaskWorkspaceModel: ObservableObject {
     @discardableResult
     func setChecklistItemReminder(_ id: UUID, line: Int, at date: Date?) -> TaskActionResult {
         guard let task = task(for: id),
-              var document = try? task.document.materialized(),
+              let document = try? task.document.materialized(),
               document.blocks.indices.contains(line) else { return .failure(.missingTask) }
-        var meta = document.blocks[line].checklist ?? ChecklistItemMeta()
-        guard meta.reminderAt != date else { return .success(id) }
+        return setChecklistItemReminder(id, blockID: document.blocks[line].id, at: date, editorDocument: document)
+    }
+
+    @discardableResult
+    func setChecklistItemReminder(_ id: UUID, blockID: UUID, at date: Date?, editorDocument: NativeDocument) -> TaskActionResult {
+        var rows = editorDocument.blocks
+        guard let index = rows.firstIndex(where: { $0.id == blockID }),
+              case .checklist = rows[index].kind else { return .failure(.missingTask) }
+        var meta = rows[index].checklist ?? ChecklistItemMeta()
         meta.reminderAt = date
         if date != nil { meta.allDay = false }
-        document.blocks[line].checklist = meta
-        let result = withMaterializedTask(id) { actions.setDocument($0, document) }
-        didMutate(result)
-        return result
+        rows[index].checklist = meta.isEmpty ? nil : meta
+        return setDocument(id, editorDocument.updatingChecklistRows(rows))
     }
 
     /// 行内日期提醒（悬浮面板写入）：提醒写入块元数据的同时，同步到关联的
@@ -1953,6 +1986,8 @@ final class TaskWorkspaceModel: ObservableObject {
     /// The Notes page projects these rows; task projections filter them out.
     var noteTasks: [Task] { allTasks.filter(\.isNoteTask) }
 
+    func tasks(fromNote id: UUID) -> [Task] { store.tasks(fromNote: id) }
+
     @discardableResult
     func createNote(title: String = "", document: NativeDocument = .empty,
                     folder: String = "未归档", folderID: String? = nil) -> UUID? {
@@ -1968,6 +2003,10 @@ final class TaskWorkspaceModel: ObservableObject {
         let result = actions.editNote(id, allowDeleted: allowDeleted, mutation: mutation)
         didMutate(result)
         return result
+    }
+
+    func updateNoteText(_ id: UUID, title: String, titleHeading: DocumentBlock, document: NativeDocument?) {
+        didMutate(actions.updateNoteText(id, title: title, titleHeading: titleHeading, document: document))
     }
 
     @discardableResult

@@ -338,7 +338,6 @@ private final class WorkfollowDialogController: NSObject, NSWindowDelegate {
         installMonitor()
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
-        if field != nil { window.makeFirstResponder(host) }
         window.invalidateShadow()
     }
 

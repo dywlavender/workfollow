@@ -9,7 +9,20 @@ enum DocumentColorPalette {
     struct Swatch: Identifiable, Equatable {
         let id: Int
         let hex: String
+
+        var name: String {
+            let row = id / 10, column = id % 10
+            if column < 2 { return DocumentColorPalette.neutralNames[column][row] }
+            return DocumentColorPalette.shadeNames[row] + DocumentColorPalette.hueNames[column - 2]
+        }
     }
+
+    private static let neutralNames = [
+        ["白色", "雾白", "银灰", "浅灰", "中灰", "烟灰"],
+        ["黑色", "石灰", "深灰", "炭灰", "墨灰", "近黑"]
+    ]
+    private static let shadeNames = ["", "极浅", "浅", "柔", "浓", "深"]
+    private static let hueNames = ["蓝色", "青色", "绿色", "红色", "橙色", "黄色", "紫色", "粉色"]
 
     static let rows: [[String]] = [
         ["#ffffff", "#000000", "#0b7bff", "#00b8c4", "#00a95c", "#ff3b30", "#ff8a00", "#f5b800", "#7e4dd1", "#f04e86"],

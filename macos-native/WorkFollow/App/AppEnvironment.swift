@@ -26,6 +26,81 @@ final class AppEnvironment: ObservableObject {
     let navigation = AppNavigation()
     let taskWorkspace: TaskWorkspaceModel
     let notesWorkspace: NotesWorkspaceModel
+    private lazy var tipTapNoteLinks = TipTapNoteLinks(tasks: taskWorkspace, notes: notesWorkspace,
+                                                      directory: workspaceDirectory)
+    lazy var noteHistoryStore = NoteHistoryStore(directory: workspaceDirectory, calendar: taskWorkspace.calendar)
+    @Published var noteHistoryRequest: NoteHistoryRequest?
+    @Published var notesImmersive = false
+    private var cachedTipTapNoteEditor: TipTapNoteWebView?
+    var floatingTipTapEditors: [UUID: TipTapNoteWebView] = [:]
+    lazy var tipTapNoteCommandRouter = TipTapNoteCommandRouter(navigation: navigation) { [weak self] in
+        self?.activeTipTapNoteEditor
+    }
+
+    var tipTapNoteEditor: TipTapNoteWebView {
+        if let cachedTipTapNoteEditor { return cachedTipTapNoteEditor }
+        let editor = makeTipTapNoteEditor(commandState: TipTapNoteCommandState())
+        cachedTipTapNoteEditor = editor
+        return editor
+    }
+
+    func makeTipTapNoteEditor(commandState: TipTapNoteCommandState, surface: TipTapNoteSurface = .main) -> TipTapNoteWebView {
+        let editor = TipTapNoteWebView(notes: notesWorkspace, directory: workspaceDirectory,
+                                      commandState: commandState, links: tipTapNoteLinks, surface: surface)
+        editor.openLink = { [weak self, weak editor] url in
+            guard let self else { return false }
+            if NativeResourceLink(url: url) != nil, let id = editor?.presentedNoteID,
+               let note = notesWorkspace.note(id), note.deletedAt == nil {
+                notesWorkspace.visitHistory.select(id)
+            }
+            return openResourceLink(url)
+        }
+        editor.onCommandContextChanged = { [weak self] in self?.tipTapNoteCommandRouter.refresh() }
+        editor.onLeaveNote = { [weak self] id in self?.scheduleNoteSnapshot(id) }
+        editor.makeTagPicker = { [weak self] id, close in self?.makeNoteTagPicker(for: id, close: close) }
+        editor.onFilterTag = { [weak self] tag, id in self?.filterNotes(by: tag, from: id, floating: surface == .floating) }
+        editor.onCreateTasks = { [weak self, weak editor] text, noteID, blockID in
+            guard let self, let note = notesWorkspace.note(noteID), note.deletedAt == nil else { return nil }
+            let ids = taskWorkspace.createTasksFromSelection(text, noteID: noteID, blockID: blockID,
+                feedback: surface == .floating ? editor?.noteFeedback : feedback,
+                viewTask: { [weak self] id in
+                    self?.openTask(id)
+                    if surface == .floating { NativeMainWindowPresenter.activate() }
+                },
+                afterUndo: { [weak editor] in editor?.dismissTaskLinkOffer(for: noteID) })
+            guard ids.count == 1, let id = ids.first, let task = taskWorkspace.task(for: id) else { return nil }
+            return ["href": NativeResourceLink.task(id).url.absoluteString, "title": task.title, "kind": "task"]
+        }
+        return editor
+    }
+    let workspaceDirectory: URL
+    var visibleTipTapNoteEditor: TipTapNoteWebView? {
+        guard navigation.destination.isNotes, let editor = cachedTipTapNoteEditor,
+              editor.presentedNoteID != nil, editor.window?.isVisible == true,
+              !editor.isHiddenOrHasHiddenAncestor else { return nil }
+        return editor
+    }
+    var activeTipTapNoteEditor: TipTapNoteWebView? {
+        guard let window = NSApp.keyWindow else { return nil }
+        if let panel = window as? FloatingEditorPanel, case .note(let id) = panel.editorID,
+           let editor = floatingTipTapEditors[id], editor.window === panel, editor.presentedNoteID == id {
+            return editor
+        }
+        guard let editor = visibleTipTapNoteEditor, editor.window === window else { return nil }
+        return editor
+    }
+
+    func prepareMainNoteHandoff(_ id: UUID) async throws {
+        guard let editor = cachedTipTapNoteEditor else { return }
+        try await editor.relinquishEditing(of: id)
+        try await flushWorkspaceChanges()
+    }
+
+    func resumeMainNoteEditing(_ id: UUID) { cachedTipTapNoteEditor?.resumeEditing(of: id) }
+
+    private var tipTapNoteEditors: [TipTapNoteWebView] {
+        Array(floatingTipTapEditors.values) + [cachedTipTapNoteEditor].compactMap { $0 }
+    }
     let reminders: NativeReminderService
     /// 应用内自更新（本地目录通道）：设置页配置通道，启动时静默检查一次。
     let selfUpdate: SelfUpdateModel
@@ -74,11 +149,6 @@ final class AppEnvironment: ObservableObject {
     @Published var notesFolderPaneHidden: Bool {
         didSet { layoutPreferences?.set(notesFolderPaneHidden, forKey: Self.notesFolderPaneHiddenDefaultsKey) }
     }
-    /// AI 打开且窗口宽不够五栏时，笔记页自动收起文件夹列；不落盘。
-    @Published var notesFolderPaneAutoHidden = false
-    /// 笔记页把窗口向右加宽给 AI 时冻结的壳层宽度：导航列仍按扩展前的宽度判断，
-    /// 避免窗口变宽后突然出现原本没有的文件夹列。不落盘。
-    @Published var notesAIFrozenWindowWidth: CGFloat?
     private let repository: NativePreviewRepository
     var knowledgeIndex: LocalKnowledgeIndex { repository.knowledgeIndex }
     private let persistence: PersistenceCoordinator
@@ -146,6 +216,7 @@ final class AppEnvironment: ObservableObject {
     init(clock: @escaping () -> Date = NativeAcceptanceConfiguration.makeClock(), calendar: Calendar = .current,
          directory: URL = NativePreviewRepository.directory,
          layoutPreferences: UserDefaults? = nil) {
+        workspaceDirectory = directory
         repository = NativePreviewRepository(directory: directory)
         persistence = PersistenceCoordinator(repository: repository)
         reminders = NativeReminderService(clock: clock, calendar: calendar, directory: directory.appendingPathComponent("modules"))
@@ -180,11 +251,20 @@ final class AppEnvironment: ObservableObject {
         var snapshot: NativeWorkspaceSnapshot?
         var failure: Error?
         do { snapshot = try repository.loadDeferred() } catch { failure = error }
+        var comparisonImportIssue: Error?
+        if failure == nil {
+            do {
+                if try repository.importMarkdownComparisonNotes() { snapshot = try repository.loadDeferred() }
+            } catch { comparisonImportIssue = error }
+        }
         hadStoredWorkspace = snapshot != nil
         let feedback = FeedbackCenter(
             completionSoundEnabled: preferences.object(forKey: "completionSoundEnabled") as? Bool ?? true,
             playSound: { Self.playFeedbackSound($0) })
         self.feedback = feedback
+        if let comparisonImportIssue {
+            feedback.show(FeedbackEvent(kind: .error, message: "旧 Markdown 笔记导入失败：\(comparisonImportIssue.localizedDescription)"))
+        }
         // Notes are tasks now. Import legacy note rows once; afterwards the
         // metadata flag tells us to ignore the retained notes table.
         let legacyNotes: [Note] = snapshot?.notesMergedIntoTasks == true
@@ -339,12 +419,12 @@ final class AppEnvironment: ObservableObject {
             }
             .store(in: &subscriptions)
         // B2 笔记↔任务联动：笔记详情展示/勾选/打开 sourceNoteID 关联的任务。
-        notesWorkspace.taskProvider = { [weak taskWorkspace] in taskWorkspace?.allTasks ?? [] }
         notesWorkspace.openTask = { [weak self] id in self?.openTask(id) }
         applyAcceptanceDestination()
-        taskWorkspace.$revision.dropFirst().sink { [weak self] _ in
-            self?.savePreview()
-        }.store(in: &subscriptions)
+        taskWorkspace.organizationMetadataChanges
+            .merge(with: notesWorkspace.folderMetadataChanges)
+            .sink { [weak self] in self?.flushMetadata() }
+            .store(in: &subscriptions)
         // Reminders consume domain changes, not every UI revision. Body edits,
         // selection and filter changes must not scan/rebuild notification state.
         // Coalesce title typing before computing signatures; read the latest
@@ -372,6 +452,7 @@ final class AppEnvironment: ObservableObject {
         taskWorkspace.taskChanges.sink { [weak self] changes in
             guard let self, !self.loadFailed, !self.storageReplacementPending, !self.storageNeedsReload else { return }
             if changes.affectsReminders || changes.entries.contains(where: { !$0.changedFields.isDisjoint(with: [.priority, .parentID]) }) { self.calendarNeedsSync = true }
+            self.observeNoteHistory(changes)
             self.persistence.schedule(changes: changes)
             let briefingFields: Set<TaskChangeSet.Field> = [
                 .title, .kind, .list, .schedule, .priority, .status, .recurrence, .recurrenceRule,
@@ -387,7 +468,6 @@ final class AppEnvironment: ObservableObject {
         notesWorkspace.$selectedID.compactMap { $0 }.sink { [weak self] id in
             self?.searchSession.recordNote(id)
         }.store(in: &subscriptions)
-        notesWorkspace.$revision.dropFirst().sink { [weak self] _ in self?.savePreview() }.store(in: &subscriptions)
         // 倒计时记录也要重排提醒。上面那条只跟着任务走——倒计时改了不触发任务
         // revision，光靠那条订阅，新建一条带提醒的纪念日要等到下次动任务才排上。
         //
@@ -649,8 +729,6 @@ final class AppEnvironment: ObservableObject {
         if let pick { taskWorkspace.select(pick.id) }
     }
 
-    private func savePreview() { flushMetadata() }
-
     private func flushMetadata() {
         guard !loadFailed, !storageReplacementPending, !storageNeedsReload else { return }
         let metadata = NativeWorkspaceSnapshot(tasks: [], notes: [],
@@ -708,10 +786,39 @@ final class AppEnvironment: ObservableObject {
         }
     }
 
-    func flush(completion: @escaping (Error?) -> Void) {
+    func flush(closingApplication: Bool = false, completion: @escaping (Error?) -> Void) {
         _Concurrency.Task { @MainActor in
-            await MilkdownEditorRegistry.shared.flushAll()
-            flushStores(completion: completion)
+            var captureError: Error?
+            do { try await TipTapCompactEditorRegistry.shared.flushAll() }
+            catch { captureError = error }
+            var closingEditors: [(TipTapNoteWebView, UUID)] = []
+            for editor in tipTapNoteEditors {
+                do {
+                    if closingApplication, editor.permitsEditing, let id = editor.presentedNoteID {
+                        try await editor.relinquishEditing(of: id)
+                        closingEditors.append((editor, id))
+                        await saveAutomaticNoteSnapshot(id)
+                    } else {
+                        try await editor.captureLatest()
+                    }
+                } catch TipTapNoteWebView.Failure.notOpen where closingApplication {
+                    // The web editor no longer holds a live session for this note,
+                    // so there are no unsaved web edits to capture before quitting.
+                    continue
+                } catch {
+                    if captureError == nil { captureError = error }
+                }
+            }
+            if closingApplication, captureError == nil {
+                FloatingNoteWindowController.shared.discardUntouchedNotes(in: self)
+            }
+            flushStores { storageError in
+                let error = captureError ?? storageError
+                if error != nil {
+                    for (editor, id) in closingEditors { editor.resumeEditing(of: id) }
+                }
+                completion(error)
+            }
         }
     }
 
@@ -743,16 +850,29 @@ final class AppEnvironment: ObservableObject {
         stopAIScheduler()
         flushMetadata()
         storageReplacementPending = true
-        flush(completion: completion)
+        flush { error in
+            if error == nil { for editor in self.tipTapNoteEditors { editor.suspendWrites(true) } }
+            completion(error)
+        }
     }
 
     func flushAssistantTaskChanges(_ completion: @escaping (Error?) -> Void) {
         persistence.flush(completion: completion)
     }
 
+    func flushWorkspaceChanges() async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            persistence.flush { error in
+                if let error { continuation.resume(throwing: error) }
+                else { continuation.resume() }
+            }
+        }
+    }
+
     func finishStorageReplacement(succeeded: Bool) {
         storageReplacementPending = false
         storageNeedsReload = succeeded
+        if !succeeded { for editor in tipTapNoteEditors { editor.suspendWrites(false) } }
         if succeeded {
             storageError = nil
         } else if let snapshot = makePreviewSnapshot() {

@@ -26,18 +26,14 @@ final class TaskInspectorSelectionTests: XCTestCase {
             if let value = view as? NSOutlineView { return value }
             return view.subviews.lazy.compactMap { outline($0) }.first
         }
-        func editor(_ view: NSView) -> MilkdownWebView? {
-            if let value = view as? MilkdownWebView { return value }
-            return view.subviews.lazy.compactMap { editor($0) }.first
-        }
         let list = try XCTUnwrap(outline(host))
         XCTAssertEqual(try XCTUnwrap(list.enclosingScrollView).frame.width, 390, accuracy: 1)
-        var editorHost: MilkdownWebView?
+        var editorHost: TipTapCompactWebView?
         for id in [first, second, first, second] {
             workspace.select(id)
             InspectorPanelTestSupport.settle(window)
             XCTAssertEqual(workspace.selectedTaskID, id)
-            let current = try MilkdownTestSupport.editor(in: host, id: id)
+            let current = try TipTapTaskTestSupport.editor(in: host, id: id)
             XCTAssertEqual(current.documentIdentity, id)
             XCTAssertEqual(current.document.plainText, seed.task(for: id)?.document.plainText)
             if let editorHost { XCTAssertTrue(current === editorHost) }
@@ -62,16 +58,12 @@ final class TaskInspectorSelectionTests: XCTestCase {
         let window = InspectorPanelTestSupport.ownerWindow(for: host, width: 500)
         defer { window.close() }
         InspectorPanelTestSupport.settle(window)
-        func editor(_ view: NSView) -> MilkdownWebView? {
-            if let value = view as? MilkdownWebView { return value }
-            return view.subviews.lazy.compactMap { editor($0) }.first
-        }
-        let editorView = try MilkdownTestSupport.editor(in: host, id: id)
+        let editorView = try TipTapTaskTestSupport.editor(in: host, id: id)
 
         workspace.requestSearchReveal(taskID: id, query: "预算复核")
         InspectorPanelTestSupport.settle(window, duration: 0.5)
 
-        XCTAssertEqual(try MilkdownTestSupport.selection(editorView).text, "预算复核")
+        XCTAssertEqual(try TipTapTaskTestSupport.script(editorView, "getSelection().toString()") as? String, "预算复核")
         XCTAssertNil(workspace.searchRevealRequest, "定位成功后一次性请求应被消费")
     }
 
@@ -89,15 +81,11 @@ final class TaskInspectorSelectionTests: XCTestCase {
         let host = InspectorPanelTestSupport.inspectorHost(workspace: workspace, width: 500)
         let window = InspectorPanelTestSupport.ownerWindow(for: host, width: 500)
         defer { window.close() }
-        func editor(_ view: NSView) -> MilkdownWebView? {
-            if let value = view as? MilkdownWebView { return value }
-            return view.subviews.lazy.compactMap { editor($0) }.first
-        }
-        let initialEditor = try MilkdownTestSupport.editor(in: host, id: first)
+        let initialEditor = try TipTapTaskTestSupport.editor(in: host, id: first)
         for id in ids + ids.reversed() {
             workspace.select(id)
             InspectorPanelTestSupport.settle(window)
-            let current = try MilkdownTestSupport.editor(in: host, id: id)
+            let current = try TipTapTaskTestSupport.editor(in: host, id: id)
             XCTAssertTrue(current === initialEditor)
             XCTAssertEqual(current.documentIdentity, id)
             XCTAssertEqual(current.document.plainText, workspace.task(for: id)?.document.plainText)

@@ -169,7 +169,7 @@ struct NoteFolderEditSheet: View {
         colorHex.flatMap { NSColor(documentHex: $0) }.map { Color(nsColor: $0) }
     }
 
-    private let colorColumns = Array(repeating: GridItem(.fixed(20), spacing: 4), count: 10)
+    private let colorColumns = Array(repeating: GridItem(.fixed(22), spacing: 6), count: 10)
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -193,28 +193,29 @@ struct NoteFolderEditSheet: View {
 
             VStack(alignment: .leading, spacing: 6) {
                 sectionHeader("名称颜色", resetTitle: "默认颜色", isDefault: colorHex == nil) { colorHex = nil }
-                LazyVGrid(columns: colorColumns, spacing: 4) {
+                LazyVGrid(columns: colorColumns, spacing: 6) {
                     ForEach(DocumentColorPalette.swatches) { swatch in
                         Button { colorHex = swatch.hex } label: {
-                            RoundedRectangle(cornerRadius: 4)
+                            RoundedRectangle(cornerRadius: 5)
                                 .fill(Color(nsColor: NSColor(documentHex: swatch.hex) ?? .clear))
-                                .frame(width: 20, height: 20)
+                                .frame(width: 22, height: 22)
                                 .overlay {
-                                    RoundedRectangle(cornerRadius: 4)
+                                    RoundedRectangle(cornerRadius: 5)
                                         .stroke(WFColors.border.opacity(swatch.hex == "#ffffff" ? 1 : 0.25),
                                                 lineWidth: 0.5)
                                 }
                                 .overlay {
                                     if colorHex == swatch.hex {
-                                        RoundedRectangle(cornerRadius: 6)
-                                            .stroke(WFColors.accent, lineWidth: 1.5)
-                                            .padding(-3)
+                                        RoundedRectangle(cornerRadius: 7)
+                                            .stroke(WFColors.accent.opacity(0.8), lineWidth: 1.3)
+                                            .padding(-2)
                                     }
                                 }
                         }
                         .buttonStyle(.plain)
-                        .hoverTip(swatch.hex)
-                        .accessibilityLabel(swatch.hex)
+                        .hoverTip(swatch.name)
+                        .accessibilityLabel(swatch.name)
+                        .accessibilityAddTraits(colorHex == swatch.hex ? .isSelected : [])
                     }
                 }
             }
@@ -228,7 +229,7 @@ struct NoteFolderEditSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 280)
+        .frame(width: 326)
         .background(WFColors.content)
         .accessibilityIdentifier("note.folderEditSheet")
     }

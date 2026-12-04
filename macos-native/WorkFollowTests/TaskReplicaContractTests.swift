@@ -34,7 +34,8 @@ final class TaskReplicaContractTests: XCTestCase {
         XCTAssertEqual(model.task(for: listID)?.schedule, model.task(for: globalID)?.schedule)
         let range = QuickAddParser.parse("明天9:00-10:00开会", now: date(13, 12), calendar: calendar, knownLists: [])
         XCTAssertEqual(range.dueAt, date(14, 9))
-        XCTAssertTrue(range.title.contains("10:00"))
+        XCTAssertEqual(range.dueEndAt, date(14, 10))
+        XCTAssertEqual(range.title, "开会")
     }
 
     func testManualCaptureFieldsSurviveTitleReparseAndBatchHasOneHistoryStep() throws {

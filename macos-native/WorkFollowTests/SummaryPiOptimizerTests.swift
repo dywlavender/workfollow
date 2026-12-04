@@ -64,11 +64,17 @@ final class SummaryPiOptimizerTests: XCTestCase {
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
         var optimizer = SummaryPiOptimizer(); optimizer.executable = script.path
         let work = _Concurrency.Task { try await optimizer.optimize(text: "任务事实", options: .weeklyReview) }
-        let deadline = Date().addingTimeInterval(3)
-        while !FileManager.default.fileExists(atPath: folder.appendingPathComponent("started").path) && Date() < deadline {
+        defer { work.cancel() }
+        let ready = folder.appendingPathComponent("started")
+        let deadline = ContinuousClock.now + .seconds(10)
+        // A cold local backend startup is separate from the cancellation latency.
+        while !FileManager.default.fileExists(atPath: ready.path) && ContinuousClock.now < deadline {
             try await _Concurrency.Task.sleep(for: .milliseconds(20))
         }
-        XCTAssertTrue(FileManager.default.fileExists(atPath: folder.appendingPathComponent("started").path))
+        guard FileManager.default.fileExists(atPath: ready.path) else {
+            XCTFail("The local fixture did not start")
+            return
+        }
         let cancelledAt = Date()
         work.cancel()
         do { _ = try await work.value; XCTFail("取消后不应交付草稿") }

@@ -25,12 +25,13 @@ final class TaskWorkspaceModelTests: XCTestCase {
             let noteID = model.createTask(title: "提醒笔记", in: .inbox).taskID!
             model.setKind(noteID, .note)
             let reminder = self.calendar.date(from: DateComponents(year: 2026, month: 11, day: 8, hour: 9))!
+            var row = DocumentBlock(kind: .paragraph, runs: [DocumentRun(text: "11月8日 交房租")])
+            row.checklist = ChecklistItemMeta(reminderAt: reminder, allDay: false)
             _ = model.commitEditorReference(noteID, document: NativeDocument(blocks: [
                 DocumentBlock(kind: .checklist(false), runs: [DocumentRun(text: "普通清单项")]),
-                DocumentBlock(kind: .paragraph, runs: [DocumentRun(text: "11月8日 交房租")]),
+                row,
             ]), sourceNoteID: nil)
-            // 先落一条纯文档提醒（无关联任务），投影会排程它。
-            _ = model.setChecklistItemReminder(noteID, line: 1, at: reminder)
+            // 旧笔记中的纯文档提醒还没有关联任务，应由正文投影排程。
             XCTAssertEqual(model.task(for: noteID)?.document.checklistSummary?.reminders.count, 1)
 
             _ = model.setInlineDateReminder(noteID, line: 1, at: reminder)
