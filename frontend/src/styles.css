@@ -680,12 +680,12 @@ textarea { resize: vertical; }
 .notes-create-menu button { width: 100%; min-height: 34px; display: flex; align-items: center; gap: 8px; padding: 0 8px; border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--color-text-secondary); font-size: var(--font-size-caption); text-align: left; white-space: nowrap; }
 .notes-create-menu button:hover, .notes-create-menu button:focus-visible { background: var(--color-bg-hover); color: var(--color-accent); outline: none; }
 .notes-create-menu button svg { flex: 0 0 auto; color: currentColor; }
-.folder-tree { display: grid; gap: 2px; align-content: start; flex: 1 1 auto; min-height: 0; overflow: auto; }
+.folder-tree { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; align-content: start; flex: 1 1 auto; min-height: 0; overflow: auto; }
 .folder-tree > button, .folder-row > button { min-width: 0; width: 100%; min-height: 36px; display: flex; align-items: center; gap: 8px; padding: 6px 8px; border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--note-navigation-fg); text-align: left; }
 .folder-tree > button:hover, .folder-row > button:hover, .folder-tree > button:focus-visible, .folder-row > button:focus-visible { background: var(--color-bg-hover); color: var(--color-text-primary); outline: none; }
 .folder-tree button.active { background: var(--color-accent-soft); color: var(--color-accent); }
 .folder-tree strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.folder-row { position: relative; padding-left: calc(var(--depth) * 14px); }
+.folder-row { position: relative; min-width: 0; padding-left: calc(var(--depth) * 14px); }
 .folder-actions { position: absolute; top: 3px; right: 2px; display: flex; opacity: 0; background: var(--color-bg-sidebar); border-radius: var(--radius-xs); }
 .folder-row:hover .folder-actions, .folder-row:focus-within .folder-actions { opacity: 1; }
 .folder-actions button { width: 25px; height: 29px; display: grid; place-items: center; padding: 0; border: 0; background: transparent; color: var(--color-text-tertiary); }
@@ -707,6 +707,37 @@ textarea { resize: vertical; }
 .note-delete { position: absolute; top: 7px; right: 5px; width: 25px; height: 25px; display: grid; place-items: center; padding: 0; border: 0; border-radius: var(--radius-xs); background: transparent; color: var(--color-text-tertiary); opacity: 0; }
 .note-list-items article:hover .note-delete, .note-list-items article:focus-within .note-delete { opacity: 1; }
 .note-delete:hover, .note-delete:focus-visible { background: var(--color-danger-soft); color: var(--color-danger); outline: none; }
+
+/* 合并侧栏（方案A）：搜索框、可展开文件夹树、内嵌笔记。 */
+.notes-sidebar-search { display: flex; align-items: center; gap: 7px; margin: 2px 2px 4px; padding: 7px 9px; border: 1px solid var(--color-border-subtle); border-radius: var(--radius-md); background: var(--color-bg-input); color: var(--color-text-tertiary); }
+.notes-sidebar-search:focus-within { border-color: var(--color-accent); box-shadow: var(--focus-ring); }
+.notes-sidebar-search input { flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; color: var(--color-text-primary); font-size: var(--font-size-label); }
+.notes-sidebar-search input::placeholder { color: var(--color-text-tertiary); }
+.notes-sidebar-search button { flex: 0 0 auto; width: 22px; height: 22px; display: grid; place-items: center; border: 0; border-radius: var(--radius-xs); background: transparent; color: var(--color-text-tertiary); }
+.notes-sidebar-search button:hover, .notes-sidebar-search button:focus-visible { color: var(--color-accent); outline: none; }
+.folder-chevron { flex: 0 0 14px; width: 14px; height: 14px; display: inline-grid; place-items: center; color: var(--color-text-tertiary); transition: transform var(--duration-fast) var(--motion-ease); }
+.folder-chevron.open { transform: rotate(90deg); }
+.folder-tree-notes { gap: 1px; }
+.folder-tree-notes .folder-row { display: flex; align-items: center; }
+.folder-tree-notes .folder-row > button.folder-tree-toggle { flex: 0 0 24px; width: 24px; justify-content: center; gap: 0; padding: 6px 3px; }
+.folder-tree-notes .folder-row > button.folder-select { flex: 1 1 auto; width: auto; min-width: 0; gap: 7px; padding: 6px 8px 6px 2px; }
+.folder-tree-notes .folder-select > svg { flex: 0 0 auto; }
+.folder-tree-notes .folder-select > strong { flex: 1; }
+.folder-note { position: relative; display: flex; align-items: center; min-width: 0; padding-left: calc(var(--depth) * 14px + 16px); border-radius: var(--radius-sm); }
+.folder-note > button:first-child { flex: 1; min-width: 0; display: flex; align-items: center; gap: 7px; min-height: 30px; padding: 4px 8px; border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--color-text-secondary); text-align: left; }
+.folder-note > button:first-child:hover, .folder-note > button:first-child:focus-visible { background: var(--color-bg-hover); color: var(--color-text-primary); outline: none; }
+.folder-note.active > button:first-child { background: var(--color-accent-soft); color: var(--color-accent); }
+.folder-note > button:first-child svg { flex: 0 0 auto; color: currentColor; }
+.folder-note-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--font-size-label); }
+.folder-note small { flex: 0 0 auto; color: var(--color-text-tertiary); font-size: var(--font-size-micro); font-variant-numeric: tabular-nums; }
+.folder-note.active small { color: var(--color-accent); }
+.folder-note:hover small, .folder-note:focus-within small { visibility: hidden; }
+.folder-note-delete { position: absolute; top: 50%; right: 6px; transform: translateY(-50%); width: 24px; height: 24px; display: grid; place-items: center; border: 0; border-radius: var(--radius-xs); background: transparent; color: var(--color-text-tertiary); opacity: 0; }
+.folder-note:hover .folder-note-delete, .folder-note:focus-within .folder-note-delete { opacity: 1; }
+.folder-note-delete:hover, .folder-note-delete:focus-visible { background: var(--color-danger-soft); color: var(--color-danger); outline: none; }
+.folder-note-empty { margin: 0; padding: 3px 8px 3px calc(var(--depth) * 14px + 40px); color: var(--color-text-tertiary); font-size: var(--font-size-micro); }
+.notes-sidebar-flat { flex: 0 0 auto; max-height: none; overflow: visible; }
+.notes-sidebar-flat .notes-empty-guide { min-height: 0; }
 .notes-empty { padding: 30px 8px; color: var(--color-text-tertiary); font-size: var(--font-size-label); text-align: center; }
 .notes-workspace .note-list-items > .notes-empty {
   min-height: 100%;

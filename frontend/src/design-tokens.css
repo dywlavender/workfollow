@@ -431,6 +431,33 @@
   --task-brand-shadow: var(--workspace-brand-shadow);
   --task-detail-shadow: var(--workspace-detail-shadow);
 
+  /* Component: native-inspired notes workspace tokens. */
+  --note-native-paper: #fdfcf9;
+  --note-native-sidebar-bg: #fafaf8;
+  --note-native-search-bg: #f1f2f5;
+  --note-native-code-bg: #f6f7fa;
+  --note-native-code-border: #e6e8ee;
+  --note-native-task-pill-bg: #e8eefc;
+  --note-native-task-pill-fg: #3864bd;
+  --note-native-star-active: #e09a2b;
+  --note-native-outline-bg: rgb(255 255 255 / .94);
+  --note-native-outline-shadow: 0 12px 32px rgb(15 23 42 / .11), 0 2px 8px rgb(15 23 42 / .05);
+  --note-native-reading-width: 760px;
+  --note-native-reading-width-wide: 1040px;
+  --note-native-title-size: 30px;
+  --note-native-body-size: 15px;
+  --note-native-body-size-compact: 14px;
+  --note-native-body-size-comfortable: 16.5px;
+  --note-native-body-line-height: 1.74;
+  --note-native-body-line-height-compact: 1.66;
+  --note-native-body-line-height-comfortable: 1.82;
+  --font-family-serif: "Songti SC", "Noto Serif SC", Georgia, serif;
+  --note-folder-blue: #3b6fd8;
+  --note-folder-amber: #d97b29;
+  --note-folder-purple: #8454c4;
+  --note-folder-teal: #1d8a86;
+  --note-folder-green: #2d8a5b;
+  --note-folder-pink: #c24b85;
 }
 
 html[data-atmosphere="on"] {
@@ -445,6 +472,9 @@ html[data-atmosphere="on"] {
   --workspace-glass-input: color-mix(in srgb, var(--color-bg-input) 80%, transparent);
   --workspace-glass-dialog: color-mix(in srgb, var(--color-bg-detail) 84%, transparent);
   --workspace-glass-menu: color-mix(in srgb, var(--color-bg-detail) 76%, transparent);
+  --note-native-paper: transparent;
+  --note-native-sidebar-bg: transparent;
+  --note-native-code-bg: color-mix(in srgb, var(--color-bg-subtle) 74%, transparent);
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -483,4 +513,20 @@ html[data-atmosphere="on"] {
   --review-revision-bg: #482b20;
   --review-revision-fg: #f1a276;
   --review-comment-bg: #3f321c;
+  --note-native-paper: #1b1d22;
+  --note-native-sidebar-bg: #17191e;
+  --note-native-search-bg: #242730;
+  --note-native-code-bg: #222630;
+  --note-native-code-border: #343844;
+  --note-native-task-pill-bg: #243554;
+  --note-native-task-pill-fg: #9ab9ff;
+  --note-native-star-active: #f2bd66;
+  --note-native-outline-bg: rgb(36 40 49 / .94);
+  --note-native-outline-shadow: 0 16px 40px rgb(0 0 0 / .42), 0 3px 10px rgb(0 0 0 / .24);
+  --note-folder-blue: #7aa7ff;
+  --note-folder-amber: #f0a85b;
+  --note-folder-purple: #be97f7;
+  --note-folder-teal: #69c9c5;
+  --note-folder-green: #75cf9f;
+  --note-folder-pink: #ee92be;
 }

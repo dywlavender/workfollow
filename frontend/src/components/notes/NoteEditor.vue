@@ -4,18 +4,26 @@ import Collaboration, { isChangeOrigin } from '@tiptap/extension-collaboration'
 import type { Editor as CoreEditor } from '@tiptap/core'
 import {
   IconBook,
-  IconCopy,
   IconBookmark,
+  IconChevronDown,
+  IconChevronLeft,
+  IconChevronRight,
+  IconCopy,
+  IconDots,
   IconDownload,
   IconFile,
+  IconFolder,
+  IconInbox,
+  IconListCheck,
   IconMaximize,
   IconMinimize,
   IconNotebook,
   IconPlus,
   IconShare,
-  IconDots,
   IconStar,
+  IconStarFilled,
   IconTrash,
+  IconTypography,
 } from '@tabler/icons-vue'
 import * as Y from 'yjs'
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
@@ -1223,6 +1231,158 @@ function formatSize(size: number): string {
   return `${(size / 1024 / 1024).toFixed(1)} MB`
 }
 
+const folderMenuOpen = ref(false)
+const folderMenuHost = ref<HTMLElement | null>(null)
+useClickOutside(folderMenuHost, folderMenuOpen, () => { folderMenuOpen.value = false })
+
+const flatFolderOptions = computed(() => {
+  const result: Array<{ folder: Folder; depth: number }> = []
+  const visit = (parentId: string | null, depth: number) => {
+    props.folders.filter((item) => item.parentId === parentId).forEach((folder) => {
+      result.push({ folder, depth })
+      visit(folder.id, depth + 1)
+    })
+  }
+  visit(null, 0)
+  return result
+})
+
+const folderBreadcrumbLabel = computed(() => {
+  if (!folderId.value) return '未归档'
+  const path: string[] = []
+  let currentId: string | null = folderId.value
+  const visited = new Set<string>()
+  while (currentId && !visited.has(currentId)) {
+    visited.add(currentId)
+    const found = props.folders.find((item) => item.id === currentId)
+    if (!found) break
+    path.unshift(found.name)
+    currentId = found.parentId
+  }
+  return path.length ? path.join(' › ') : '未归档'
+})
+
+function selectMoveFolder(targetId: string | null) {
+  folderId.value = targetId
+  folderMenuOpen.value = false
+  moveFolder()
+}
+
+function goHistory(delta: -1 | 1) {
+  window.history.go(delta)
+}
+
+const knowledgeActionLabel = computed(() => {
+  if (props.knowledgeState === 'published') return '申请更新团队版本'
+  if (props.knowledgeState === 'update-draft') return '提交更新申请'
+  if (props.knowledgeState === 'update-needs-revision') return '重新提交更新申请'
+  if (props.knowledgeState === 'update-pending') return '更新审核中'
+  return '发布到团队知识库'
+})
+
+const livePlainText = computed(() => {
+  const currentEditor = editor.value
+  if (currentEditor && editorContent.value) return currentEditor.getText({ blockSeparator: '\n' })
+  return props.note?.plainText ?? ''
+})
+
+const noteMetaStats = computed(() => {
+  const raw = livePlainText.value.replace(/\s+/g, '')
+  const count = raw.length
+  const minutes = Math.max(1, Math.ceil(count / 350))
+  const saved = formatLastSavedAt(lastSavedAt.value)
+  return `${saved} · ${count} 字数 · 约 ${minutes} 分钟`
+})
+
+const linkedTaskStats = computed(() => {
+  void editorContent.value
+  const briefs = [...taskBriefCache.values()].filter((item) => item.accessible && !item.deleted)
+  const total = briefs.length
+  const done = briefs.filter((item) => item.status === 'DONE').length
+  return { total, done }
+})
+
+interface OutlineHeading {
+  id: string
+  text: string
+  level: number
+  index: number
+}
+
+const outlineHeadings = ref<OutlineHeading[]>([])
+const activeOutlineIndex = ref(0)
+const scrollAreaRef = ref<HTMLElement | null>(null)
+
+function refreshOutline() {
+  const currentEditor = editor.value
+  if (!currentEditor) {
+    outlineHeadings.value = []
+    return
+  }
+  const items: OutlineHeading[] = []
+  let headingIndex = 0
+  currentEditor.state.doc.descendants((node) => {
+    if (node.type.name === 'heading') {
+      const text = node.textContent.trim()
+      if (text) {
+        const level = Math.max(0, Math.min(2, Number(node.attrs.level ?? 1) - 1))
+        items.push({ id: `h-${headingIndex}`, text, level, index: headingIndex })
+      }
+      headingIndex += 1
+    }
+  })
+  outlineHeadings.value = items
+  if (activeOutlineIndex.value >= items.length) activeOutlineIndex.value = 0
+}
+
+function scrollToOutlineHeading(item: OutlineHeading) {
+  const dom = editor.value?.view.dom
+  if (!dom) return
+  const headings = dom.querySelectorAll<HTMLElement>('h1, h2, h3, h4, h5, h6')
+  const target = headings[item.index]
+  if (!target) return
+  activeOutlineIndex.value = item.index
+  target.scrollIntoView({ behavior: 'smooth', block: 'start' })
+}
+
+type ReadingWidth = 'standard' | 'wide' | 'full'
+type ReadingSize = 'compact' | 'standard' | 'comfortable'
+type ReadingFont = 'system' | 'serif' | 'mono'
+
+const READING_PREFS_KEY = 'workfollow-note-reading-prefs-v1'
+
+function loadReadingPrefs() {
+  try {
+    const raw = localStorage.getItem(READING_PREFS_KEY)
+    if (raw) return JSON.parse(raw) as Partial<{ width: ReadingWidth; size: ReadingSize; font: ReadingFont; showToolbar: boolean; showOutline: boolean }>
+  } catch {
+    // Ignore malformed localStorage state.
+  }
+  return {}
+}
+
+const initialPrefs = loadReadingPrefs()
+const readingWidth = ref<ReadingWidth>(initialPrefs.width ?? 'standard')
+const readingSize = ref<ReadingSize>(initialPrefs.size ?? 'standard')
+const readingFont = ref<ReadingFont>(initialPrefs.font ?? 'system')
+const showFormatToolbar = ref<boolean>(initialPrefs.showToolbar ?? true)
+const showMiniOutline = ref<boolean>(initialPrefs.showOutline ?? true)
+const readingSettingsOpen = ref(false)
+const readingSettingsHost = ref<HTMLElement | null>(null)
+useClickOutside(readingSettingsHost, readingSettingsOpen, () => { readingSettingsOpen.value = false })
+
+watch([readingWidth, readingSize, readingFont, showFormatToolbar, showMiniOutline], ([width, size, font, showToolbar, showOutline]) => {
+  try {
+    localStorage.setItem(READING_PREFS_KEY, JSON.stringify({ width, size, font, showToolbar, showOutline }))
+  } catch {
+    // Ignore quota errors.
+  }
+})
+
+watch([editor, editorContent], () => {
+  void nextTick(refreshOutline)
+}, { immediate: true })
+
 onMounted(() => {
   window.addEventListener('keydown', handleImmersiveKeydown)
   window.setTimeout(() => { void focusSourceBlock() }, 900)
@@ -1248,8 +1408,11 @@ watch(immersiveOpen, (open) => {
 <template>
   <section class="notes-column editor-column">
     <div
-      class="note-editor-surface"
+      class="note-editor-surface is-native-editor"
       :class="{ 'note-editor-immersive': immersiveOpen, 'is-closing': immersiveClosing }"
+      :data-reading-width="readingWidth"
+      :data-reading-size="readingSize"
+      :data-reading-font="readingFont"
       :role="immersiveOpen ? 'dialog' : undefined"
       :aria-modal="immersiveOpen ? 'true' : undefined"
       :aria-label="immersiveOpen ? '沉浸式笔记编辑器' : undefined"
@@ -1258,85 +1421,256 @@ watch(immersiveOpen, (open) => {
     >
     <div v-if="!note" class="editor-empty"><span><IconNotebook :size="28" /></span><strong>选择或创建一篇笔记</strong><p>正文、图片和附件会自动保存到本地。</p></div>
     <template v-else>
-      <header class="editor-header">
-        <div class="note-editor-title-row">
-          <input v-model="title" class="note-title-input" aria-label="笔记标题" maxlength="500" :disabled="!collaborationContentReady" @input="onTitleInput" @blur="commitCollaborativeTitle" />
-          <div class="note-editor-actions">
+      <header class="note-native-topbar">
+        <div class="note-native-topbar-left">
+          <div class="note-native-history-nav">
+            <button type="button" class="note-native-icon-btn" aria-label="上一篇" title="返回上一页" @click="goHistory(-1)"><IconChevronLeft :size="15" /></button>
+            <button type="button" class="note-native-icon-btn" aria-label="下一篇" title="前进下一页" @click="goHistory(1)"><IconChevronRight :size="15" /></button>
+          </div>
+          <div ref="folderMenuHost" class="note-native-breadcrumb-host" @click.stop>
             <button
-              ref="immersiveTrigger"
               type="button"
-              class="secondary-button note-immersive-toggle"
-              :aria-label="immersiveOpen ? '退出沉浸式编辑' : '进入沉浸式编辑'"
-              :aria-pressed="immersiveOpen"
-              :title="immersiveOpen ? '退出沉浸式编辑（Esc）' : '进入沉浸式编辑'"
-              @click="immersiveOpen ? closeImmersive() : toggleImmersive()"
+              class="note-native-breadcrumb-btn"
+              aria-haspopup="menu"
+              :aria-expanded="folderMenuOpen"
+              title="点击切换所属文件夹"
+              @click="folderMenuOpen = !folderMenuOpen"
             >
-              <IconMinimize v-if="immersiveOpen" :size="15" />
-              <IconMaximize v-else :size="15" />
-              <span>{{ immersiveOpen ? '退出沉浸式' : '沉浸式编辑' }}</span>
+              <span class="note-native-breadcrumb-text">{{ folderBreadcrumbLabel }}</span>
+              <IconChevronDown :size="12" />
             </button>
-            <div ref="moreHost" class="note-more-host">
-              <button type="button" class="mini-action" aria-label="更多笔记操作" @click="moreOpen = !moreOpen"><IconDots :size="18" /></button>
-              <section v-if="moreOpen" class="note-more-menu">
-                <button v-if="collaboration" type="button" @click="emit('share'); moreOpen = false"><IconShare :size="15" />分享</button>
-                <button type="button" @click="emit('favorite', !note?.isFavorite); moreOpen = false"><IconStar :size="15" />{{ note?.isFavorite ? '取消收藏' : '收藏' }}</button>
-                <button type="button" @click="emit('duplicate', note); moreOpen = false"><IconCopy :size="15" />复制笔记</button>
-                <button type="button" @click="requestSaveAsTemplate(); moreOpen = false"><IconBookmark :size="15" />保存为模板</button>
-                <button type="button" @click="emit('export', note); moreOpen = false"><IconDownload :size="15" />导出 Markdown</button>
-                <button v-if="collaboration" type="button" :disabled="knowledgeState === 'update-pending'" @click="emit('publish'); moreOpen = false"><IconBook :size="15" />{{ knowledgeState === 'published' ? '申请更新团队版本' : knowledgeState === 'update-draft' ? '提交更新申请' : knowledgeState === 'update-needs-revision' ? '重新提交更新申请' : knowledgeState === 'update-pending' ? '更新审核中' : '发布到团队知识库' }}</button>
-                <span />
-                <button class="danger-text" type="button" @click="emit('remove'); moreOpen = false">删除</button>
-              </section>
+            <div v-if="folderMenuOpen" class="note-native-popover-menu" role="menu" aria-label="移动到文件夹">
+              <div class="note-native-popover-title">移动到文件夹</div>
+              <button type="button" role="menuitem" class="note-native-popover-item" :class="{ selected: folderId === null }" @click="selectMoveFolder(null)">
+                <IconInbox :size="14" /><span>未归档</span>
+              </button>
+              <span v-if="flatFolderOptions.length" class="note-native-popover-sep" aria-hidden="true" />
+              <button
+                v-for="option in flatFolderOptions"
+                :key="option.folder.id"
+                type="button"
+                role="menuitem"
+                class="note-native-popover-item"
+                :class="{ selected: folderId === option.folder.id }"
+                @click="selectMoveFolder(option.folder.id)"
+              >
+                <IconFolder :size="14" />
+                <span>{{ '  '.repeat(Math.min(option.depth, 4)) }}{{ option.folder.name }}</span>
+              </button>
             </div>
           </div>
+          <span v-if="knowledgeState === 'update-draft' || knowledgeState === 'update-pending' || knowledgeState === 'update-needs-revision'" class="note-native-knowledge-badge">
+            更新：{{ knowledgeTargetTitle ?? '团队知识' }}
+          </span>
         </div>
-        <div class="editor-meta-row">
-          <select v-model="folderId" aria-label="移动到文件夹" @change="moveFolder">
-            <option :value="null">未分类</option>
-            <option v-for="folder in folders" :key="folder.id" :value="folder.id">{{ folder.name }}</option>
-          </select>
-          <span v-if="knowledgeState === 'update-draft' || knowledgeState === 'update-pending' || knowledgeState === 'update-needs-revision'" class="knowledge-update-target">更新目标：{{ knowledgeTargetTitle ?? '团队知识' }}</span>
-          <span class="task-editor-meta-spacer" aria-hidden="true" />
-          <span v-if="collaborationSession" class="task-collaboration-state" :class="collaborationStatus" role="status" :title="collaborationStatusLabel">{{ collaborationStatusLabel }}</span>
-          <span class="task-editor-save-state" aria-live="polite">{{ formatLastSavedAt(lastSavedAt) }}</span>
+
+        <div class="note-native-topbar-right">
+          <span
+            v-if="linkedTaskStats.total > 0"
+            class="note-native-task-pill"
+            :class="{ 'all-done': linkedTaskStats.done === linkedTaskStats.total }"
+            :title="`关联待办已完成 ${linkedTaskStats.done}/${linkedTaskStats.total}`"
+          >
+            <IconListCheck :size="13" />
+            <span>{{ linkedTaskStats.done }}/{{ linkedTaskStats.total }}</span>
+          </span>
+          <button
+            type="button"
+            class="note-native-icon-btn note-native-star-btn"
+            :class="{ 'is-starred': note.isFavorite }"
+            :aria-label="note.isFavorite ? '取消星标' : '设为星标'"
+            :title="note.isFavorite ? '取消星标' : '设为星标'"
+            @click="emit('favorite', !note.isFavorite)"
+          >
+            <IconStarFilled v-if="note.isFavorite" :size="15" />
+            <IconStar v-else :size="15" />
+          </button>
+          <button
+            v-if="collaboration"
+            type="button"
+            class="note-native-icon-btn"
+            aria-label="分享笔记"
+            title="分享给团队成员"
+            @click="emit('share')"
+          >
+            <IconShare :size="15" />
+          </button>
+          <button
+            v-if="collaboration"
+            type="button"
+            class="note-native-icon-btn"
+            :disabled="knowledgeState === 'update-pending'"
+            :aria-label="knowledgeActionLabel"
+            :title="knowledgeActionLabel"
+            @click="emit('publish')"
+          >
+            <IconBook :size="15" />
+          </button>
+          <div ref="readingSettingsHost" class="note-native-reading-host" @click.stop>
+            <button
+              type="button"
+              class="note-native-icon-btn"
+              :class="{ active: readingSettingsOpen }"
+              aria-label="阅读排版"
+              title="阅读排版"
+              aria-haspopup="dialog"
+              :aria-expanded="readingSettingsOpen"
+              @click="readingSettingsOpen = !readingSettingsOpen; moreOpen = false"
+            >
+              <IconTypography :size="15" />
+            </button>
+            <section v-if="readingSettingsOpen" class="note-native-reading-panel" role="dialog" aria-label="阅读排版设置">
+              <div class="note-native-reading-heading">页面排版</div>
+              <div class="note-native-reading-row">
+                <span>画布宽度</span>
+                <div class="note-native-segment">
+                  <button type="button" :class="{ active: readingWidth === 'standard' }" @click="readingWidth = 'standard'">标准</button>
+                  <button type="button" :class="{ active: readingWidth === 'wide' }" @click="readingWidth = 'wide'">宽屏</button>
+                  <button type="button" :class="{ active: readingWidth === 'full' }" @click="readingWidth = 'full'">撑满</button>
+                </div>
+              </div>
+              <div class="note-native-reading-row">
+                <span>正文字号</span>
+                <div class="note-native-segment">
+                  <button type="button" :class="{ active: readingSize === 'compact' }" @click="readingSize = 'compact'">紧凑</button>
+                  <button type="button" :class="{ active: readingSize === 'standard' }" @click="readingSize = 'standard'">标准</button>
+                  <button type="button" :class="{ active: readingSize === 'comfortable' }" @click="readingSize = 'comfortable'">舒适</button>
+                </div>
+              </div>
+              <div class="note-native-reading-row">
+                <span>字体</span>
+                <div class="note-native-segment">
+                  <button type="button" :class="{ active: readingFont === 'system' }" @click="readingFont = 'system'">系统</button>
+                  <button type="button" :class="{ active: readingFont === 'serif' }" @click="readingFont = 'serif'">衬线</button>
+                  <button type="button" :class="{ active: readingFont === 'mono' }" @click="readingFont = 'mono'">等宽</button>
+                </div>
+              </div>
+              <span class="note-native-popover-sep" aria-hidden="true" />
+              <div class="note-native-reading-heading">写作视图</div>
+              <label class="note-native-reading-toggle">
+                <span>格式工具栏</span>
+                <input v-model="showFormatToolbar" type="checkbox" />
+              </label>
+              <label class="note-native-reading-toggle">
+                <span>文档大纲</span>
+                <input v-model="showMiniOutline" type="checkbox" />
+              </label>
+            </section>
+          </div>
+          <button
+            ref="immersiveTrigger"
+            type="button"
+            class="note-native-icon-btn"
+            :class="{ active: immersiveOpen }"
+            :aria-label="immersiveOpen ? '退出沉浸式编辑' : '进入沉浸式编辑'"
+            :aria-pressed="immersiveOpen"
+            :title="immersiveOpen ? '退出沉浸式编辑（Esc）' : '沉浸式编辑'"
+            @click="immersiveOpen ? closeImmersive() : toggleImmersive()"
+          >
+            <IconMinimize v-if="immersiveOpen" :size="15" />
+            <IconMaximize v-else :size="15" />
+          </button>
+          <div ref="moreHost" class="note-more-host">
+            <button type="button" class="note-native-icon-btn" aria-label="更多笔记操作" title="更多笔记操作" @click="moreOpen = !moreOpen; readingSettingsOpen = false"><IconDots :size="16" /></button>
+            <section v-if="moreOpen" class="note-more-menu">
+              <button type="button" @click="readingSettingsOpen = true; moreOpen = false"><IconTypography :size="15" />阅读排版…</button>
+              <button v-if="collaboration" type="button" @click="emit('share'); moreOpen = false"><IconShare :size="15" />分享</button>
+              <button type="button" @click="emit('favorite', !note?.isFavorite); moreOpen = false"><IconStar :size="15" />{{ note?.isFavorite ? '取消星标' : '设为星标' }}</button>
+              <button type="button" @click="emit('duplicate', note); moreOpen = false"><IconCopy :size="15" />复制笔记</button>
+              <button type="button" @click="requestSaveAsTemplate(); moreOpen = false"><IconBookmark :size="15" />保存为模板</button>
+              <button type="button" @click="emit('export', note); moreOpen = false"><IconDownload :size="15" />导出 Markdown</button>
+              <button v-if="collaboration" type="button" :disabled="knowledgeState === 'update-pending'" @click="emit('publish'); moreOpen = false"><IconBook :size="15" />{{ knowledgeActionLabel }}</button>
+              <span />
+              <button class="danger-text" type="button" @click="emit('remove'); moreOpen = false">删除笔记</button>
+            </section>
+          </div>
         </div>
       </header>
-      <RichTextToolbar v-if="editor && collaborationContentReady" :editor="editor" attachment diagram @link="setLink" @attachment="openFilePicker('embedded')" @diagram="openDiagramEditor(null, (payload) => { editor?.chain().focus().insertContent(payload).run() })" />
-      <input ref="fileInput" class="sr-only" type="file" multiple :accept="fileAccept" @change="handleFiles(($event.target as HTMLInputElement).files)" />
-      <div class="selection-menu-host">
-        <BubbleMenu v-if="editor" :editor="editor" :tippy-options="bubbleMenuOptions" class="selection-menu">
-          <button type="button" @mousedown.prevent @click="createTodoFromSelection">创建代办</button>
-          <button type="button" @mousedown.prevent @click="copySelection">复制</button>
-        </BubbleMenu>
-      </div>
-      <RichTextDocument
-        v-if="!editor"
-        class="note-editor-collaboration-fallback"
-        :model-value="editorContent ?? note.contentJson"
-        :editable="false"
+
+      <RichTextToolbar
+        v-if="editor && collaborationContentReady && showFormatToolbar"
+        :editor="editor"
+        attachment
+        diagram
+        native-style
+        @link="setLink"
+        @attachment="openFilePicker('embedded')"
+        @diagram="openDiagramEditor(null, (payload) => { editor?.chain().focus().insertContent(payload).run() })"
       />
-      <EditorContent v-else class="tiptap-editor" :editor="editor" />
+      <input ref="fileInput" class="sr-only" type="file" multiple :accept="fileAccept" @change="handleFiles(($event.target as HTMLInputElement).files)" />
+
+      <div class="note-native-scroll-shell">
+        <nav v-if="showMiniOutline && outlineHeadings.length > 0" class="note-native-outline" aria-label="文档大纲">
+          <button
+            v-for="heading in outlineHeadings"
+            :key="heading.id"
+            type="button"
+            class="note-native-outline-item"
+            :class="{ active: activeOutlineIndex === heading.index }"
+            :style="{ '--level': heading.level }"
+            :title="heading.text"
+            @click="scrollToOutlineHeading(heading)"
+          >
+            <span>{{ heading.text }}</span>
+          </button>
+        </nav>
+
+        <div ref="scrollAreaRef" class="note-native-scroll-area">
+          <div class="note-native-canvas">
+            <div class="note-native-meta-strip">
+              <span aria-live="polite">{{ noteMetaStats }}</span>
+              <span v-if="collaborationSession" class="note-native-sync-dot" :class="collaborationStatus" role="status" :title="collaborationStatusLabel">{{ collaborationStatusLabel }}</span>
+            </div>
+            <input
+              v-model="title"
+              class="note-title-input note-native-title-input"
+              aria-label="笔记标题"
+              placeholder="未命名笔记"
+              maxlength="500"
+              :disabled="!collaborationContentReady"
+              @input="onTitleInput"
+              @blur="commitCollaborativeTitle"
+            />
+            <div class="selection-menu-host">
+              <BubbleMenu v-if="editor" :editor="editor" :tippy-options="bubbleMenuOptions" class="selection-menu">
+                <button type="button" @mousedown.prevent @click="createTodoFromSelection">创建代办</button>
+                <button type="button" @mousedown.prevent @click="copySelection">复制</button>
+              </BubbleMenu>
+            </div>
+            <RichTextDocument
+              v-if="!editor"
+              class="note-editor-collaboration-fallback"
+              :model-value="editorContent ?? note.contentJson"
+              :editable="false"
+            />
+            <EditorContent v-else class="tiptap-editor" :editor="editor" />
+
+            <section class="note-native-bottom-section">
+              <div class="note-native-bottom-header">
+                <button type="button" class="note-native-bottom-toggle" :class="{ open: attachmentPanelOpen }" :aria-expanded="attachmentPanelOpen" aria-controls="note-file-attachments" @click="attachmentPanelOpen = !attachmentPanelOpen">
+                  <IconChevronRight :size="13" />
+                  <span>文件附件（{{ visibleAttachments.length }}）</span>
+                </button>
+                <button type="button" class="note-native-bottom-upload" @click="openFilePicker('standalone')"><IconPlus :size="13" />上传文件</button>
+              </div>
+              <div v-if="attachmentPanelOpen" id="note-file-attachments" class="note-native-bottom-body">
+                <div v-if="visibleAttachments.length" class="attachment-list">
+                  <article v-for="attachment in visibleAttachments" :key="attachment.id">
+                    <span class="attachment-icon"><IconFile :size="17" /></span>
+                    <a :href="attachment.url" target="_blank" rel="noopener noreferrer"><strong>{{ attachment.originalName }}</strong><small>{{ formatSize(attachment.size) }}</small></a>
+                    <button v-if="isSpreadsheetName(attachment.originalName)" type="button" class="attachment-import-button" @click="importAttachmentAsTable(attachment)">插入为表格</button>
+                    <button type="button" aria-label="删除附件" @click="emit('deleteAttachment', attachment)"><IconTrash :size="16" /></button>
+                  </article>
+                </div>
+                <p v-else class="note-native-bottom-hint">正文图片只在正文中展示；这里用于管理 PDF、DOCX、Markdown 和文本文件。</p>
+              </div>
+            </section>
+          </div>
+        </div>
+      </div>
+
       <span v-if="taskFeedback" class="note-task-feedback" role="status">{{ taskFeedback }}</span>
       <EditorSlashMenu :commands="workFollowSlashCommands" :active-index="slash.activeIndex.value" :position="slash.position.value" :open="slash.open.value" id-prefix="note-slash-command" @select="insertSlashBlock" @hover="slash.activeIndex.value = $event" />
-      <section class="attachment-panel" :class="{ 'is-expanded': attachmentPanelOpen }">
-        <header>
-          <button type="button" class="attachment-panel-toggle" :aria-expanded="attachmentPanelOpen" aria-controls="note-file-attachments" @click="attachmentPanelOpen = !attachmentPanelOpen">
-            <strong>文件附件</strong><span>{{ visibleAttachments.length }}</span>
-          </button>
-          <button type="button" @click="openFilePicker('standalone')"><IconPlus :size="15" /> 上传文件</button>
-        </header>
-        <div v-if="attachmentPanelOpen" id="note-file-attachments" class="attachment-panel-body">
-          <div v-if="visibleAttachments.length" class="attachment-list">
-            <article v-for="attachment in visibleAttachments" :key="attachment.id">
-              <span class="attachment-icon"><IconFile :size="17" /></span>
-              <a :href="attachment.url" target="_blank" rel="noopener noreferrer"><strong>{{ attachment.originalName }}</strong><small>{{ formatSize(attachment.size) }}</small></a>
-              <button v-if="isSpreadsheetName(attachment.originalName)" type="button" class="attachment-import-button" @click="importAttachmentAsTable(attachment)">插入为表格</button>
-              <button type="button" aria-label="删除附件" @click="emit('deleteAttachment', attachment)"><IconTrash :size="16" /></button>
-            </article>
-          </div>
-          <p v-else>正文图片只在正文中展示；这里用于管理 PDF、DOCX、Markdown 和文本文件。</p>
-        </div>
-      </section>
       <EditorLinkDialog ref="linkDialog" :editor="() => editor" />
       <EditorSheetPickerDialog :open="sheetPickerOpen" :sheets="sheetPickerSheets" @select="resolveSheetPicker($event)" @close="resolveSheetPicker(null)" />
       <DrawioEditorModal ref="drawioModal" />

@@ -277,6 +277,17 @@ html {
   grid-template-columns: 220px 300px minmax(0, 1fr);
 }
 
+/* 个人笔记合并侧栏（方案A）：文件夹树与笔记列表同栏，编辑器独占剩余宽度。 */
+.notes-workspace.is-merged {
+  grid-template-columns: 260px minmax(0, 1fr);
+}
+
+@media (max-width: 1279px) {
+  .notes-workspace.is-merged {
+    grid-template-columns: 240px minmax(0, 1fr);
+  }
+}
+
 /* Desktop workspaces are viewport-sized rows. Every pane must be allowed to
    shrink to that row and own its scrolling; otherwise a long editor body can
    raise the grid row and stretch the neighboring list pane with it. */

@@ -116,15 +116,6 @@ const currentView = computed<NoteView>(() => {
 })
 const onboarding = computed(() => route.query.onboarding === '1')
 const personalView = computed(() => ['recent', 'all', 'inbox', 'favorites'].includes(currentView.value))
-const noteListHeading = computed(() => {
-  if (currentView.value === 'recent') return '最近'
-  if (currentView.value === 'inbox') return '收件箱'
-  if (currentView.value === 'favorites') return '收藏'
-  if (currentView.value === 'all' && selectedFolderId.value) {
-    return folders.value.find((folder) => folder.id === selectedFolderId.value)?.name ?? '全部'
-  }
-  return '全部'
-})
 const visibleKnowledge = computed(() => knowledgeStatusFilter.value === 'archived' ? archivedKnowledge.value : knowledge.value)
 const visibleSharedNotes = computed(() => sharedNotes.value)
 const selectedPublishedKnowledge = computed(() => selectedNote.value
@@ -502,11 +493,14 @@ async function selectSearchResult(item: SearchItem) {
 }
 
 async function loadPersonal() {
-  const isDefaultPersonalList = currentView.value === 'all' && !selectedFolderId.value && !search.value.trim()
+  // 合并侧栏（方案A）：全部视图的树形模式始终持有全量笔记，按 folderId 分组内嵌渲染；
+  // selectedFolderId 只作为新建/导入的目标文件夹上下文，不再过滤列表。
+  const isAllTree = currentView.value === 'all' && !search.value.trim()
+  const isDefaultPersonalList = isAllTree && !selectedFolderId.value
   notes.value = isDefaultPersonalList
     ? await consumePrefetchedNotesList()
     : await fetchNotes({
-      folderId: currentView.value === 'all' ? selectedFolderId.value ?? undefined : undefined,
+      folderId: !isAllTree && currentView.value === 'all' ? selectedFolderId.value ?? undefined : undefined,
       q: search.value.trim() || undefined,
       favorite: currentView.value === 'favorites' ? true : undefined,
       unfiled: currentView.value === 'inbox',
@@ -624,8 +618,8 @@ async function activateView(view: NoteView) {
 
 async function selectFolder(id: string | null) {
   selectedFolderId.value = id
+  // 树形模式下笔记列表恒为全量，切换文件夹上下文无需重新加载。
   if (currentView.value !== 'all') await router.push({ path: '/notes', query: { view: 'all' } })
-  else await loadView()
 }
 async function selectCategory(id: string | null) { selectedCategoryId.value = id; if (currentView.value === 'knowledge') await loadView() }
 
@@ -1367,10 +1361,10 @@ onBeforeRouteLeave(() => flushEditorsForNavigation())
       <div><span class="eyebrow">FIRST RUN</span><strong>欢迎来到备忘录</strong><p>先阅读这份使用指南，再开始安排你的工作。</p></div>
       <button class="primary-button" type="button" @click="finishOnboarding">开始使用</button>
     </section>
-    <div class="notes-workspace card" :aria-busy="viewLoading">
-      <NoteNavigation :view="currentView" :folders="folders" :selected-folder-id="selectedFolderId" :all-count="navigationCounts.all" :unfiled-count="navigationCounts.unfiled" :favorite-count="navigationCounts.favorites" :folder-counts="navigationCounts.folders" :shared-count="navigationCounts.shared" :shared-by-me-count="navigationCounts.sharedByMe" :knowledge-count="navigationCounts.knowledge" :submissions-count="navigationCounts.submissionsTotal" :submissions-pending-count="navigationCounts.submissionsPending" :review-pending-count="navigationCounts.reviewPending" :has-team="hasTeam" :can-review="canReview" :categories="categories" :selected-category-id="selectedCategoryId" @view="activateView" @folder="selectFolder" @category="selectCategory" @create-category="openCreateCategory" @rename-category="openRenameCategory" @remove-category="requestDeleteCategory" @create-folder="createFolder" @rename-folder="renameFolder" @remove-folder="removeFolder" @open-search="openGlobalSearch" />
+    <div class="notes-workspace card" :class="{ 'is-merged': personalView }" :aria-busy="viewLoading">
+      <NoteNavigation :view="currentView" :folders="folders" :selected-folder-id="selectedFolderId" :all-count="navigationCounts.all" :unfiled-count="navigationCounts.unfiled" :favorite-count="navigationCounts.favorites" :folder-counts="navigationCounts.folders" :shared-count="navigationCounts.shared" :shared-by-me-count="navigationCounts.sharedByMe" :knowledge-count="navigationCounts.knowledge" :submissions-count="navigationCounts.submissionsTotal" :submissions-pending-count="navigationCounts.submissionsPending" :review-pending-count="navigationCounts.reviewPending" :has-team="hasTeam" :can-review="canReview" :categories="categories" :selected-category-id="selectedCategoryId" :personal="personalView" :notes="notes" :selected-note-id="selectedNote?.id ?? null" :search="search" :loading="viewLoading" @view="activateView" @folder="selectFolder" @category="selectCategory" @create-category="openCreateCategory" @rename-category="openRenameCategory" @remove-category="requestDeleteCategory" @create-folder="createFolder" @rename-folder="renameFolder" @remove-folder="removeFolder" @open-search="openGlobalSearch" @select-note="selectPersonal" @create-note="createBlankNote" @open-templates="openTemplates" @open-import="openMarkdownImport" @update-search="updateSearch" @remove-note="requestDeleteNote" />
       <template v-if="personalView || currentView === 'sharedByMe'">
-        <NoteList :notes="currentView === 'sharedByMe' ? sharedByMeNotes : notes" :selected-id="selectedNote?.id ?? null" :search="search" :heading="currentView === 'sharedByMe' ? '我分享的' : noteListHeading" :loading="viewLoading" :empty-state="currentView === 'sharedByMe' ? { title: '还没有分享出去的笔记', description: '打开一篇笔记，点右上角 ⋯ → 分享，勾选团队成员即可；取消分享也在同一个弹窗里。', actions: false } : null" @select="selectPersonal" @create="createBlankNote" @templates="openTemplates" @import="openMarkdownImport" @search="updateSearch" @remove="requestDeleteNote" />
+        <NoteList v-if="currentView === 'sharedByMe'" :notes="sharedByMeNotes" :selected-id="selectedNote?.id ?? null" :search="search" heading="我分享的" :loading="viewLoading" :empty-state="{ title: '还没有分享出去的笔记', description: '打开一篇笔记，点右上角 ⋯ → 分享，勾选团队成员即可；取消分享也在同一个弹窗里。', actions: false }" @select="selectPersonal" @create="createBlankNote" @templates="openTemplates" @import="openMarkdownImport" @search="updateSearch" @remove="requestDeleteNote" />
         <NoteEditor
           ref="noteEditor"
           :key="selectedNote?.id ?? 'empty-note'"

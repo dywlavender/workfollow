@@ -51,12 +51,21 @@ def _append_notification_url(message: str, url: str | None) -> str:
     return f"{text}；查看详情：{url}。"
 
 
-def recipient_ids(participant_ids: Iterable[str], actor_user_id: str | None = None) -> list[str]:
-    """Return affected users once, excluding the user who performed the action."""
+def recipient_ids(
+    participant_ids: Iterable[str],
+    actor_user_id: str | None = None,
+    *,
+    include_actor: bool = False,
+) -> list[str]:
+    """Return affected users once, excluding the user who performed the action.
+
+    include_actor keeps the actor when they are also a participant, so a
+    self-assigned task still notifies its owner.
+    """
     return sorted({
         user_id
         for user_id in participant_ids
-        if user_id and user_id != actor_user_id
+        if user_id and (include_actor or user_id != actor_user_id)
     })
 
 
@@ -88,9 +97,10 @@ def dispatch_event(
     event_key: str | None = None,
     settings: Settings | None = None,
     commit: bool = True,
+    include_actor: bool = False,
 ) -> NotificationDispatchResult:
     """Fan out one event to the in-app and external channels consistently."""
-    recipients = recipient_ids(participant_ids, actor_user_id)
+    recipients = recipient_ids(participant_ids, actor_user_id, include_actor=include_actor)
     payload = dict(data_json or {})
     url = _notification_url(payload)
     in_app_count = 0

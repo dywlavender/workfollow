@@ -13,8 +13,10 @@ import TaskItem from '@tiptap/extension-task-item'
 import TaskList from '@tiptap/extension-task-list'
 import TextStyle from '@tiptap/extension-text-style'
 import Underline from '@tiptap/extension-underline'
+import CodeBlock from '@tiptap/extension-code-block'
 import StarterKit from '@tiptap/starter-kit'
 import { VueNodeViewRenderer } from '@tiptap/vue-3'
+import CodeBlockNode from '@/components/editor/CodeBlockNode.vue'
 import DiagramBlockNode from '@/components/editor/DiagramBlockNode.vue'
 import ResizableImageNode from '@/components/editor/ResizableImageNode.vue'
 import { normalizeFontSize } from '@/modules/editor/fontSizing'
@@ -219,17 +221,51 @@ export function collapseAllEmptyParagraphs(editor: CoreEditor): boolean {
  * The single document schema used by task and note editors.
  * Domain-specific menus and persistence adapters stay in their own components.
  */
+export const WorkFollowCodeBlock = CodeBlock.extend({
+  addAttributes() {
+    return {
+      ...this.parent?.(),
+      filename: {
+        default: null,
+        parseHTML: (element: HTMLElement) => element.getAttribute('data-filename') || null,
+        renderHTML: (attributes: { filename?: string | null }) => attributes.filename
+          ? { 'data-filename': attributes.filename }
+          : {},
+      },
+      lineNumbers: {
+        default: false,
+        parseHTML: (element: HTMLElement) => element.getAttribute('data-line-numbers') === 'true',
+        renderHTML: (attributes: { lineNumbers?: boolean }) => attributes.lineNumbers
+          ? { 'data-line-numbers': 'true' }
+          : {},
+      },
+      wrap: {
+        default: false,
+        parseHTML: (element: HTMLElement) => element.getAttribute('data-wrap') === 'true',
+        renderHTML: (attributes: { wrap?: boolean }) => attributes.wrap
+          ? { 'data-wrap': 'true' }
+          : {},
+      },
+    }
+  },
+  addNodeView() {
+    return VueNodeViewRenderer(CodeBlockNode)
+  },
+})
+
 export function createWorkFollowEditorExtensions(
   placeholder: string,
   options: { collaboration?: boolean } = {},
 ): Extensions {
   const starterKitOptions: Parameters<typeof StarterKit.configure>[0] = {
     heading: { levels: [1, 2, 3, 4, 5, 6] },
+    codeBlock: false,
   }
   if (options.collaboration) starterKitOptions.history = false
 
   return [
     StarterKit.configure(starterKitOptions),
+    WorkFollowCodeBlock,
     WorkFollowBlockId,
     TaskLinkMark,
     NoteLinkMark,

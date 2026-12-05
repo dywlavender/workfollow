@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import type { Editor } from '@tiptap/core'
 import {
+  IconArrowBackUp,
+  IconArrowForwardUp,
+  IconChevronDown,
   IconCode,
   IconHighlight,
   IconLink,
@@ -11,11 +14,14 @@ import {
   IconPaperclip,
   IconPlus,
   IconQuote,
+  IconSeparatorHorizontal,
   IconSitemap,
+  IconStrikethrough,
   IconTable,
   IconTableColumn,
   IconTableRow,
   IconTrash,
+  IconTypography,
 } from '@tabler/icons-vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 
@@ -27,7 +33,8 @@ const props = withDefaults(defineProps<{
   editor: Editor
   attachment?: boolean
   diagram?: boolean
-}>(), { attachment: false, diagram: false })
+  nativeStyle?: boolean
+}>(), { attachment: false, diagram: false, nativeStyle: false })
 
 const emit = defineEmits<{
   link: []
@@ -36,6 +43,8 @@ const emit = defineEmits<{
 }>()
 
 const colorMenuOpen = ref<'text' | 'highlight' | null>(null)
+const blockMenuOpen = ref(false)
+const insertMenuOpen = ref(false)
 const tableMenuOpen = ref(false)
 const tableActive = ref(false)
 const tableRows = Array.from({ length: 8 }, (_, index) => index + 1)
@@ -50,6 +59,22 @@ const selectedTableSize = computed(() => ({
 }))
 let editorResizeObserver: ResizeObserver | undefined
 
+const activeBlockLabel = computed(() => {
+  if (props.editor.isActive('heading', { level: 1 })) return '标题 1'
+  if (props.editor.isActive('heading', { level: 2 })) return '标题 2'
+  if (props.editor.isActive('heading', { level: 3 })) return '标题 3'
+  return '正文'
+})
+
+function setBlockType(kind: 'p' | 'h1' | 'h2' | 'h3') {
+  const chain = props.editor.chain().focus()
+  if (kind === 'p') chain.setParagraph().run()
+  else if (kind === 'h1') chain.toggleHeading({ level: 1 }).run()
+  else if (kind === 'h2') chain.toggleHeading({ level: 2 }).run()
+  else chain.toggleHeading({ level: 3 }).run()
+  blockMenuOpen.value = false
+}
+
 function setTextColor(editor: Editor, color: string | null) {
   editor.chain().focus().setMark('textStyle', { color }).run()
   colorMenuOpen.value = null
@@ -62,9 +87,11 @@ function setHighlightColor(editor: Editor, color: string | null) {
   colorMenuOpen.value = null
 }
 
-function closeColorMenu() {
+function closeAllMenus() {
   colorMenuOpen.value = null
   tableMenuOpen.value = false
+  blockMenuOpen.value = false
+  insertMenuOpen.value = false
 }
 
 function measureEditorWidth() {
@@ -82,6 +109,8 @@ function refreshTableState() {
 
 function toggleTableMenu() {
   colorMenuOpen.value = null
+  blockMenuOpen.value = false
+  insertMenuOpen.value = false
   tableMenuOpen.value = !tableMenuOpen.value
   if (!tableMenuOpen.value) return
   measureEditorWidth()
@@ -97,8 +126,24 @@ function runTableCommand(command: 'addRowAfter' | 'deleteRow' | 'addColumnAfter'
   props.editor.chain().focus()[command]().run()
 }
 
+function runInsert(kind: 'code' | 'mermaid' | 'table' | 'hr' | 'attachment' | 'diagram') {
+  insertMenuOpen.value = false
+  if (kind === 'code') props.editor.chain().focus().toggleCodeBlock().run()
+  else if (kind === 'mermaid') {
+    props.editor.chain().focus().insertContent({
+      type: 'codeBlock',
+      attrs: { language: 'mermaid' },
+      content: [{ type: 'text', text: 'flowchart LR\n  A[开始] --> B[处理] --> C[完成]' }],
+    }).run()
+  }
+  else if (kind === 'table') props.editor.chain().focus().insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run()
+  else if (kind === 'hr') props.editor.chain().focus().setHorizontalRule().run()
+  else if (kind === 'attachment') emit('attachment')
+  else emit('diagram')
+}
+
 onMounted(() => {
-  document.addEventListener('click', closeColorMenu)
+  document.addEventListener('click', closeAllMenus)
   props.editor.on('transaction', refreshTableState)
   refreshTableState()
   void nextTick(() => {
@@ -108,39 +153,70 @@ onMounted(() => {
   })
 })
 onBeforeUnmount(() => {
-  document.removeEventListener('click', closeColorMenu)
+  document.removeEventListener('click', closeAllMenus)
   props.editor.off('transaction', refreshTableState)
   editorResizeObserver?.disconnect()
 })
 </script>
 
 <template>
-  <div class="editor-toolbar" role="toolbar" aria-label="编辑工具栏">
-    <button type="button" :class="{ active: editor.isActive('heading', { level: 2 }) }" title="标题" aria-label="二级标题" @mousedown.prevent @click="editor.chain().focus().toggleHeading({ level: 2 }).run()">H2</button>
-    <EditorFontSizeSelect :editor="editor" />
+  <div class="editor-toolbar" :class="{ 'is-native-toolbar': nativeStyle }" role="toolbar" aria-label="编辑工具栏">
+    <template v-if="nativeStyle">
+      <button type="button" title="撤销" aria-label="撤销" :disabled="!editor.can().undo()" @mousedown.prevent @click="editor.chain().focus().undo().run()"><IconArrowBackUp :size="15" /></button>
+      <button type="button" title="重做" aria-label="重做" :disabled="!editor.can().redo()" @mousedown.prevent @click="editor.chain().focus().redo().run()"><IconArrowForwardUp :size="15" /></button>
+      <span class="native-tb-sep" aria-hidden="true" />
+      <div class="native-tb-dropdown-host" @click.stop>
+        <button type="button" class="native-tb-block-trigger" title="段落与标题" aria-haspopup="menu" :aria-expanded="blockMenuOpen" @mousedown.prevent @click="blockMenuOpen = !blockMenuOpen; colorMenuOpen = null; tableMenuOpen = false; insertMenuOpen = false">
+          <IconTypography :size="14" />
+          <span>{{ activeBlockLabel }}</span>
+          <IconChevronDown :size="12" />
+        </button>
+        <div v-if="blockMenuOpen" class="note-native-popover-menu" role="menu" aria-label="切换段落类型">
+          <button type="button" role="menuitem" class="note-native-popover-item" :class="{ selected: activeBlockLabel === '正文' }" @mousedown.prevent @click="setBlockType('p')">正文</button>
+          <button type="button" role="menuitem" class="note-native-popover-item" :class="{ selected: activeBlockLabel === '标题 1' }" @mousedown.prevent @click="setBlockType('h1')">标题 1</button>
+          <button type="button" role="menuitem" class="note-native-popover-item" :class="{ selected: activeBlockLabel === '标题 2' }" @mousedown.prevent @click="setBlockType('h2')">标题 2</button>
+          <button type="button" role="menuitem" class="note-native-popover-item" :class="{ selected: activeBlockLabel === '标题 3' }" @mousedown.prevent @click="setBlockType('h3')">标题 3</button>
+        </div>
+      </div>
+      <span class="native-tb-sep" aria-hidden="true" />
+    </template>
+    <template v-else>
+      <button type="button" :class="{ active: editor.isActive('heading', { level: 2 }) }" title="标题" aria-label="二级标题" @mousedown.prevent @click="editor.chain().focus().toggleHeading({ level: 2 }).run()">H2</button>
+      <EditorFontSizeSelect :editor="editor" />
+    </template>
+
     <button type="button" :class="{ active: editor.isActive('bold') }" title="粗体" aria-label="粗体" @mousedown.prevent @click="editor.chain().focus().toggleBold().run()"><strong>B</strong></button>
     <button type="button" :class="{ active: editor.isActive('italic') }" title="斜体" aria-label="斜体" @mousedown.prevent @click="editor.chain().focus().toggleItalic().run()"><em>I</em></button>
     <button type="button" :class="{ active: editor.isActive('underline') }" title="下划线" aria-label="下划线" @mousedown.prevent @click="editor.chain().focus().toggleUnderline().run()"><u>U</u></button>
-    <button type="button" title="无序列表" aria-label="无序列表" :class="{ active: editor.isActive('bulletList') }" @mousedown.prevent @click="editor.chain().focus().toggleBulletList().run()"><IconList :size="16" /></button>
-    <button type="button" title="有序列表" aria-label="有序列表" :class="{ active: editor.isActive('orderedList') }" @mousedown.prevent @click="editor.chain().focus().toggleOrderedList().run()"><IconListNumbers :size="16" /></button>
-    <button type="button" title="代办列表" aria-label="代办列表" :class="{ active: editor.isActive('taskList') }" @mousedown.prevent @click="editor.chain().focus().toggleTaskList().run()"><IconListCheck :size="16" /></button>
+    <button v-if="nativeStyle" type="button" :class="{ active: editor.isActive('strike') }" title="删除线" aria-label="删除线" @mousedown.prevent @click="editor.chain().focus().toggleStrike().run()"><IconStrikethrough :size="15" /></button>
+    <button v-if="nativeStyle" type="button" title="代码块" aria-label="代码块" :class="{ active: editor.isActive('codeBlock') }" @mousedown.prevent @click="editor.chain().focus().toggleCodeBlock().run()"><IconCode :size="15" /></button>
+
     <div class="note-color-host" @click.stop>
-      <button type="button" class="note-color-trigger" title="文字颜色" aria-label="文字颜色" @mousedown.prevent @click="colorMenuOpen = colorMenuOpen === 'text' ? null : 'text'"><strong>A</strong></button>
+      <button type="button" class="note-color-trigger native-tb-color-btn" title="文字颜色" aria-label="文字颜色" @mousedown.prevent @click="colorMenuOpen = colorMenuOpen === 'text' ? null : 'text'; blockMenuOpen = false; tableMenuOpen = false; insertMenuOpen = false">
+        <strong>A</strong>
+        <span v-if="nativeStyle" class="native-tb-color-bar" aria-hidden="true" />
+      </button>
       <section v-if="colorMenuOpen === 'text'" class="note-color-palette" aria-label="选择文字颜色">
         <button v-for="color in workFollowTextColors" :key="color.label" type="button" class="note-color-swatch" :class="{ default: !color.value }" :style="{ '--swatch-color': color.swatch }" :title="color.label" :aria-label="color.label" @mousedown.prevent @click="setTextColor(editor, color.value)"><span /></button>
       </section>
     </div>
     <div class="note-color-host" @click.stop>
-      <button type="button" class="note-color-trigger" title="背景颜色" aria-label="背景颜色" @mousedown.prevent @click="colorMenuOpen = colorMenuOpen === 'highlight' ? null : 'highlight'"><IconHighlight :size="16" /></button>
+      <button type="button" class="note-color-trigger" title="背景颜色" aria-label="背景颜色" @mousedown.prevent @click="colorMenuOpen = colorMenuOpen === 'highlight' ? null : 'highlight'; blockMenuOpen = false; tableMenuOpen = false; insertMenuOpen = false"><IconHighlight :size="15" /></button>
       <section v-if="colorMenuOpen === 'highlight'" class="note-color-palette" aria-label="选择背景颜色">
         <button v-for="color in workFollowHighlightColors" :key="color.label" type="button" class="note-color-swatch" :class="{ default: !color.value }" :style="{ '--swatch-color': color.swatch }" :title="color.label" :aria-label="color.label" @mousedown.prevent @click="setHighlightColor(editor, color.value)"><span /></button>
       </section>
     </div>
-    <button type="button" title="引用" aria-label="引用" :class="{ active: editor.isActive('blockquote') }" @mousedown.prevent @click="editor.chain().focus().toggleBlockquote().run()"><IconQuote :size="16" /></button>
-    <button type="button" title="代码块" aria-label="代码块" :class="{ active: editor.isActive('codeBlock') }" @mousedown.prevent @click="editor.chain().focus().toggleCodeBlock().run()"><IconCode :size="16" /></button>
-    <button type="button" title="链接" aria-label="链接" @mousedown.prevent @click="emit('link')"><IconLink :size="16" /></button>
+
+    <span v-if="nativeStyle" class="native-tb-sep" aria-hidden="true" />
+    <button type="button" title="无序列表" aria-label="无序列表" :class="{ active: editor.isActive('bulletList') }" @mousedown.prevent @click="editor.chain().focus().toggleBulletList().run()"><IconList :size="15" /></button>
+    <button type="button" title="有序列表" aria-label="有序列表" :class="{ active: editor.isActive('orderedList') }" @mousedown.prevent @click="editor.chain().focus().toggleOrderedList().run()"><IconListNumbers :size="15" /></button>
+    <button type="button" title="代办列表" aria-label="代办列表" :class="{ active: editor.isActive('taskList') }" @mousedown.prevent @click="editor.chain().focus().toggleTaskList().run()"><IconListCheck :size="15" /></button>
+
+    <span v-if="nativeStyle" class="native-tb-sep" aria-hidden="true" />
+    <button type="button" title="引用" aria-label="引用" :class="{ active: editor.isActive('blockquote') }" @mousedown.prevent @click="editor.chain().focus().toggleBlockquote().run()"><IconQuote :size="15" /></button>
+    <button v-if="!nativeStyle" type="button" title="代码块" aria-label="代码块" :class="{ active: editor.isActive('codeBlock') }" @mousedown.prevent @click="editor.chain().focus().toggleCodeBlock().run()"><IconCode :size="15" /></button>
     <div class="table-insert-host" @click.stop>
-      <button type="button" :class="{ active: tableMenuOpen }" title="插入表格" aria-label="插入表格" aria-haspopup="dialog" :aria-expanded="tableMenuOpen" @mousedown.prevent @click="toggleTableMenu"><IconTable :size="16" /></button>
+      <button type="button" :class="{ active: tableMenuOpen }" title="插入表格" aria-label="插入表格" aria-haspopup="dialog" :aria-expanded="tableMenuOpen" @mousedown.prevent @click="toggleTableMenu"><IconTable :size="15" /></button>
       <section v-if="tableMenuOpen" class="table-size-picker" role="dialog" aria-label="选择表格大小">
         <strong>{{ selectedTableSize.rows }} 行 × {{ selectedTableSize.cols }} 列</strong>
         <div class="table-size-grid" :style="{ '--table-picker-columns': maxTableColumns }" role="grid">
@@ -167,7 +243,27 @@ onBeforeUnmount(() => {
       <button type="button" title="删除当前列" aria-label="删除当前列" @mousedown.prevent @click="runTableCommand('deleteColumn')"><IconTableColumn :size="15" /><IconMinus class="table-control-sign" :size="9" /></button>
       <button class="table-delete-button" type="button" title="删除整个表格" aria-label="删除整个表格" @mousedown.prevent @click="runTableCommand('deleteTable')"><IconTrash :size="15" /></button>
     </div>
-    <button v-if="attachment" type="button" title="图片或附件" aria-label="图片或附件" @mousedown.prevent @click="emit('attachment')"><IconPaperclip :size="16" /></button>
-    <button v-if="diagram" type="button" title="流程图（drawio）" aria-label="插入流程图" @mousedown.prevent @click="emit('diagram')"><IconSitemap :size="16" /></button>
+    <button v-if="attachment" type="button" title="图片或附件" aria-label="图片或附件" @mousedown.prevent @click="emit('attachment')"><IconPaperclip :size="15" /></button>
+    <button type="button" title="链接" aria-label="链接" @mousedown.prevent @click="emit('link')"><IconLink :size="15" /></button>
+    <button v-if="diagram && !nativeStyle" type="button" title="流程图（drawio）" aria-label="插入流程图" @mousedown.prevent @click="emit('diagram')"><IconSitemap :size="15" /></button>
+
+    <template v-if="nativeStyle">
+      <span class="native-tb-sep" aria-hidden="true" />
+      <div class="native-tb-dropdown-host" @click.stop>
+        <button type="button" class="native-tb-insert-trigger" title="插入内容块" aria-haspopup="menu" :aria-expanded="insertMenuOpen" @mousedown.prevent @click="insertMenuOpen = !insertMenuOpen; blockMenuOpen = false; colorMenuOpen = null; tableMenuOpen = false">
+          <IconPlus :size="13" />
+          <span>插入</span>
+          <IconChevronDown :size="11" />
+        </button>
+        <div v-if="insertMenuOpen" class="note-native-popover-menu align-right" role="menu" aria-label="插入内容块">
+          <button type="button" role="menuitem" class="note-native-popover-item" @mousedown.prevent @click="runInsert('code')"><IconCode :size="14" />代码块</button>
+          <button type="button" role="menuitem" class="note-native-popover-item" @mousedown.prevent @click="runInsert('mermaid')"><IconSitemap :size="14" />Mermaid 图表</button>
+          <button type="button" role="menuitem" class="note-native-popover-item" @mousedown.prevent @click="runInsert('table')"><IconTable :size="14" />表格 (3×3)</button>
+          <button v-if="diagram" type="button" role="menuitem" class="note-native-popover-item" @mousedown.prevent @click="runInsert('diagram')"><IconSitemap :size="14" />流程图 (drawio)</button>
+          <button v-if="attachment" type="button" role="menuitem" class="note-native-popover-item" @mousedown.prevent @click="runInsert('attachment')"><IconPaperclip :size="14" />图片或附件</button>
+          <button type="button" role="menuitem" class="note-native-popover-item" @mousedown.prevent @click="runInsert('hr')"><IconSeparatorHorizontal :size="14" />分割线</button>
+        </div>
+      </div>
+    </template>
   </div>
 </template>

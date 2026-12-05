@@ -342,6 +342,7 @@ def _queue_task_update_notification(
     recipients = notification_dispatcher.recipient_ids(
         [item.user_id for item in _active_assignments(todo)],
         actor_id,
+        include_actor=True,
     )
     if not recipients:
         return 0
@@ -490,7 +491,7 @@ def notify_task_created(db: Session, todo: Todo, actor_id: str, *, commit: bool 
         todo.id,
         todo.title,
         len(active_ids),
-        len(notification_dispatcher.recipient_ids(active_ids, actor_id)),
+        len(notification_dispatcher.recipient_ids(active_ids, actor_id, include_actor=True)),
         external_notification_service.external_notifications_enabled(),
     )
     result = notification_dispatcher.dispatch_event(
@@ -498,6 +499,7 @@ def notify_task_created(db: Session, todo: Todo, actor_id: str, *, commit: bool 
         event="TASK_ASSIGNEE_ADDED",
         participant_ids=active_ids,
         actor_user_id=actor_id,
+        include_actor=True,
         in_app_type=NotificationType.TEAM_TASK_ASSIGNED,
         external_type=NotificationType.TASK_ASSIGNEE_ADDED,
         title="你有新的指派任务",
@@ -523,7 +525,7 @@ def notify_assignees_changed(
     added_ids = current_ids - previous_ids
     removed_ids = previous_ids - current_ids
     all_participants = previous_ids | current_ids
-    recipients = notification_dispatcher.recipient_ids(all_participants, actor_id)
+    recipients = notification_dispatcher.recipient_ids(all_participants, actor_id, include_actor=True)
     logger.info(
         "【通知触发入口】任务成员变更 task_id=%s title=%s added=%s removed=%s recipients=%s changed=%s external_enabled=%s",
         todo.id,
@@ -614,6 +616,7 @@ def notify_assignees_changed(
             event=f"TASK_ASSIGNMENT_CHANGED:{group_name}",
             participant_ids=group_ids,
             actor_user_id=actor_id,
+            include_actor=True,
             in_app_type=in_app_type,
             external_type=external_type,
             title=title,
@@ -664,7 +667,7 @@ def notify_task_assignment_completed(
         todo.id,
         todo.title,
         len(active_ids),
-        len(notification_dispatcher.recipient_ids(active_ids, actor_id)),
+        len(notification_dispatcher.recipient_ids(active_ids, actor_id, include_actor=True)),
         external_notification_service.external_notifications_enabled(),
     )
     result = notification_dispatcher.dispatch_event(
@@ -672,6 +675,7 @@ def notify_task_assignment_completed(
         event="TASK_ASSIGNMENT_COMPLETED",
         participant_ids=active_ids,
         actor_user_id=actor_id,
+        include_actor=True,
         in_app_type=NotificationType.TEAM_TASK_UPDATED,
         external_type=NotificationType.TASK_ASSIGNMENT_COMPLETED,
         title="成员已完成任务",
@@ -704,7 +708,7 @@ def notify_task_completed(db: Session, todo: Todo, actor_id: str, *, commit: boo
         todo.id,
         todo.title,
         len(active_ids),
-        len(notification_dispatcher.recipient_ids(active_ids, actor_id)),
+        len(notification_dispatcher.recipient_ids(active_ids, actor_id, include_actor=True)),
         external_notification_service.external_notifications_enabled(),
     )
     result = notification_dispatcher.dispatch_event(
@@ -712,6 +716,7 @@ def notify_task_completed(db: Session, todo: Todo, actor_id: str, *, commit: boo
         event="TASK_COMPLETED",
         participant_ids=active_ids,
         actor_user_id=actor_id,
+        include_actor=True,
         in_app_type=NotificationType.TEAM_TASK_UPDATED,
         external_type=NotificationType.TASK_COMPLETED,
         title="任务已全部完成",
@@ -749,7 +754,7 @@ def notify_task_cancelled(
         todo.id,
         todo.title,
         len(participant_ids),
-        len(notification_dispatcher.recipient_ids(participant_ids, actor_id)),
+        len(notification_dispatcher.recipient_ids(participant_ids, actor_id, include_actor=True)),
         external_notification_service.external_notifications_enabled(),
     )
     result = notification_dispatcher.dispatch_event(
@@ -757,6 +762,7 @@ def notify_task_cancelled(
         event="TASK_CANCELLED",
         participant_ids=participant_ids,
         actor_user_id=actor_id,
+        include_actor=True,
         in_app_type=NotificationType.TEAM_TASK_CANCELLED,
         external_type=NotificationType.TASK_CANCELLED,
         title="任务已取消",
@@ -825,6 +831,7 @@ def notify_task_updated(
         event="TASK_UPDATED",
         participant_ids=active_ids,
         actor_user_id=actor_id,
+        include_actor=True,
         in_app_type=NotificationType.TEAM_TASK_UPDATED,
         external_type=NotificationType.TASK_UPDATED,
         title="任务信息已更新",
