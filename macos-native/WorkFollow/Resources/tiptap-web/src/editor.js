@@ -13,7 +13,7 @@ import TaskList from '@tiptap/extension-task-list';
 import TextStyle from '@tiptap/extension-text-style';
 import Underline from '@tiptap/extension-underline';
 import { Decoration, DecorationSet } from '@tiptap/pm/view';
-import { DOMParser as ProseMirrorParser, Fragment, Slice } from '@tiptap/pm/model';
+import { DOMParser as ProseMirrorParser, DOMSerializer, Fragment, Slice } from '@tiptap/pm/model';
 import { closeHistory, isHistoryTransaction, redoDepth, undoDepth } from '@tiptap/pm/history';
 import { EditorState, Plugin, PluginKey, Selection, TextSelection } from '@tiptap/pm/state';
 import DOMPurify from 'dompurify';
@@ -155,8 +155,10 @@ function createTasks() {
   for (let depth = selection.$from.depth; depth > 0 && !blockID; depth--) {
     blockID = selection.$from.node(depth).attrs.id;
   }
+  const coords = editor.view.coordsAtPos(selection.to);
+  const rect = { x: coords.left, y: coords.top, width: Math.max(1, coords.right - coords.left), height: Math.max(16, coords.bottom - coords.top) };
   taskSelection = { doc, end: selection.to, request: ++requestID };
-  post({ type: 'createTasks', token: session.token, request: taskSelection.request, text, blockID: blockID || '' });
+  post({ type: 'createTasks', token: session.token, request: taskSelection.request, text, blockID: blockID || '', rect });
   return true;
 }
 
@@ -609,6 +611,33 @@ function containerKeys(view, event) {
     }
   }
 
+  // ArrowDown on the last line of a trailing non-paragraph block creates a fresh paragraph below.
+  if (event.key === 'ArrowDown' && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
+    if (state.selection.node && state.selection.to === state.doc.content.size && state.selection.node.type.name !== 'paragraph') {
+      event.preventDefault();
+      const endPos = state.doc.content.size;
+      const tr = state.tr.insert(endPos, state.schema.nodes.paragraph.create());
+      view.dispatch(tr.setSelection(TextSelection.create(tr.doc, endPos + 1)).scrollIntoView());
+      return true;
+    }
+    if (empty && $from.depth >= 1 && $from.after(1) === state.doc.content.size) {
+      const top = $from.node(1);
+      const escapable = ['codeBlock', 'table', 'blockquote', 'callout', 'toggle', 'columns'];
+      if (escapable.includes(top.type.name)) {
+        const atLastLine = top.type.name === 'codeBlock' && $from.parent === top
+          ? !top.textContent.slice($from.parentOffset).includes('\n')
+          : view.endOfTextblock('down') && !Selection.findFrom(state.doc.resolve($from.after()), 1, true);
+        if (atLastLine) {
+          event.preventDefault();
+          const after = $from.after(1);
+          const tr = state.tr.insert(after, state.schema.nodes.paragraph.create());
+          view.dispatch(tr.setSelection(TextSelection.create(tr.doc, after + 1)).scrollIntoView());
+          return true;
+        }
+      }
+    }
+  }
+
   // Inside Callout or Toggle: pressing Enter on a trailing empty paragraph exits the container cleanly.
   if (event.key === 'Enter' && !event.shiftKey && !event.metaKey && !event.ctrlKey && $from.depth >= 2) {
     const container = $from.node(1);
@@ -787,10 +816,10 @@ function setup(document) {
       NoteAttributes, LegacyStyle, noteInputRules(busy),
       Extension.create({ name: 'noteNavigation', addProseMirrorPlugins: () => [
         findPlugin, revealPlugin, sectionFoldingPlugin(busy), paragraphFocusPlugin, multiBlockPlugin, inlineAIPlugin,
-        taskChecklistPlugin(() => taskMode() && compact.checklistReminders, (id, rect) => {
+        taskChecklistPlugin(() => !compact || (taskMode() && compact.checklistReminders), (id, rect) => {
           if (session) post({ type: 'openChecklistReminder', token: session.token, id,
             rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height } });
-        }, icon('bell')),
+        }, icon('directory:calendar')),
         new Plugin({ props: { decorations: presentation.tagWidgets } }),
         new Plugin({ props: { decorations: state => leadingParagraphDecoration(state, busy) } }),
       ] }),
@@ -1114,18 +1143,22 @@ canvas.addEventListener('click', event => {
   }
 });
 page.addEventListener('mousedown', event => {
-  if (event.button === 0 && editor?.isEditable && (event.target === page || event.target === canvas)) {
-    event.preventDefault();
-    const { doc } = editor.state;
-    const last = doc.lastChild;
-    if (last && last.type.name !== 'paragraph') {
-      const endPos = doc.content.size;
-      const tr = editor.state.tr.insert(endPos, editor.state.schema.nodes.paragraph.create());
-      editor.view.dispatch(tr.setSelection(TextSelection.create(tr.doc, endPos + 1)).scrollIntoView());
-      editor.view.focus();
-    } else {
-      editor.commands.focus('end');
-    }
+  if (event.button !== 0 || !editor?.isEditable) return;
+  const editorDom = editor.view.dom;
+  const lastEl = editorDom.lastElementChild;
+  const belowLastBlock = lastEl ? event.clientY > lastEl.getBoundingClientRect().bottom : false;
+  const clickedOutsideBlocks = event.target === page || event.target === canvas || (event.target === editorDom && belowLastBlock);
+  if (!clickedOutsideBlocks) return;
+  event.preventDefault();
+  const { doc } = editor.state;
+  const last = doc.lastChild;
+  if (last && last.type.name !== 'paragraph') {
+    const endPos = doc.content.size;
+    const tr = editor.state.tr.insert(endPos, editor.state.schema.nodes.paragraph.create());
+    editor.view.dispatch(tr.setSelection(TextSelection.create(tr.doc, endPos + 1)).scrollIntoView());
+    editor.view.focus();
+  } else {
+    editor.commands.focus('end');
   }
 });
 
@@ -1176,7 +1209,8 @@ window.tipTapNotes = {
     return snapshot(token);
   },
   setTaskReminder({ token, id, reminderAt }) {
-    if (!taskMode() || !compact.checklistReminders || session?.token !== token || !editor.isEditable || busy()) return null;
+    const allowsChecklistReminder = !compact || (taskMode() && compact.checklistReminders);
+    if (!allowsChecklistReminder || session?.token !== token || !editor.isEditable || busy()) return null;
     if (!patchTaskReminder(editor.view, id, reminderAt)) return null;
     clearTimeout(saveTimer);
     return snapshot(token);
@@ -1315,9 +1349,18 @@ window.tipTapNotes = {
   exportMarkdown({ token, images }) {
     return session?.token === token ? toMarkdown(editor.state.doc, images || {}) : null;
   },
-  exportHTML({ token, assets = {}, includeFiles = false }) {
+  exportHTML({ token, assets = {}, includeFiles = false, includeCover = true }) {
     return session?.token === token
-      ? exportDocument(editor, assets, includeFiles === true, presentation.exportCover(assets)) : null;
+      ? exportDocument(editor, assets, includeFiles === true, includeCover !== false ? presentation.exportCover(assets) : null) : null;
+  },
+  copyBodyHTML({ token }) {
+    if (session?.token !== token || !editor) return null;
+    const { doc } = editor.state;
+    const start = bodyStart(doc);
+    const fragment = doc.content.cut(start);
+    const container = document.createElement('div');
+    container.append(DOMSerializer.fromSchema(editor.schema).serializeFragment(fragment));
+    return container.innerHTML;
   },
   imageAssets({ token, includeFiles = false, includeCover = false }) {
     if (!editor || session?.token !== token) return [];

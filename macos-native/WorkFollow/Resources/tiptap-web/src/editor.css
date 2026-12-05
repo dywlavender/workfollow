@@ -260,14 +260,26 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
 [data-mode="compact"][data-content-sized="true"] #page { height: auto; overflow: visible; }
 [data-mode="compact"][data-content-sized="true"] #canvas { min-height: 0; padding: 2px 0 6px; }
 .task-item-reminder {
-  display: inline-flex; align-items: center; gap: 4px; margin-inline-start: 6px; padding: 0 5px;
-  height: 18px; vertical-align: text-bottom; border: 0; border-radius: 6px;
+  display: inline-flex; align-items: center; gap: 4px; margin-inline-start: 6px; padding: 0 6px;
+  height: 19px; vertical-align: text-bottom; border: 0; border-radius: 999px;
   font-family: inherit; font-size: 11px; line-height: 1; color: var(--muted); background: transparent;
-  cursor: pointer; white-space: nowrap;
+  cursor: pointer; white-space: nowrap; transition: background-color 120ms ease, color 120ms ease, opacity 120ms ease;
 }
-.task-item-reminder :is(svg,.wf-symbol) { width: 12px; height: 12px; }
+.task-item-reminder :is(svg,.wf-symbol) { width: 11.5px; height: 11.5px; }
 .task-item-reminder[data-reminded="true"] { color: var(--accent); background: var(--accent-soft); }
+.task-item-reminder[data-reminded="true"][data-urgency="overdue"] {
+  color: var(--danger); background: color-mix(in srgb, var(--danger) 13%, transparent);
+}
+.task-item-reminder[data-reminded="true"][data-urgency="upcoming"] {
+  color: var(--muted); background: var(--soft);
+}
+.task-item-reminder[data-reminded="true"][data-urgency="done"] {
+  color: var(--faint); background: transparent; opacity: .68; text-decoration: line-through;
+}
 .task-item-reminder:hover { background: var(--hover); }
+.task-item-reminder[data-reminded="true"][data-urgency="overdue"]:hover {
+  background: color-mix(in srgb, var(--danger) 20%, transparent);
+}
 .task-reminder-row:not(:hover):not(:focus-within) > div > p > .task-item-reminder[data-reminded="false"] { opacity: 0; }
 .read-only .task-item-reminder { pointer-events: none; }
 .read-only .task-item-reminder[data-reminded="false"] { display: none; }

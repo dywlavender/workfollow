@@ -47,28 +47,54 @@ const reminderEpoch = 978307200;
 const reminderDate = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric' });
 const reminderTime = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 
-function checklistDecorations(doc, open, bellIcon) {
+function formatChecklistDate(date, allDay) {
+  const now = new Date();
+  const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const startTarget = new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
+  const dayDiff = Math.round((startTarget - startToday) / 86400000);
+  let dayLabel;
+  if (dayDiff === 0) dayLabel = '今天';
+  else if (dayDiff === 1) dayLabel = '明天';
+  else if (dayDiff === -1) dayLabel = '昨天';
+  else dayLabel = reminderDate.format(date);
+  return allDay ? dayLabel : dayLabel + ' ' + reminderTime.format(date);
+}
+
+function checklistUrgency(date, checked) {
+  if (checked) return 'done';
+  const now = new Date();
+  if (date.getTime() < now.getTime()) return 'overdue';
+  const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const startTarget = new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
+  const dayDiff = Math.round((startTarget - startToday) / 86400000);
+  return dayDiff <= 1 ? 'soon' : 'upcoming';
+}
+
+function checklistDecorations(doc, open, calendarIcon) {
   const decorations = [];
   doc.descendants((node, pos) => {
     if (node.type.name !== 'taskItem' || !node.firstChild?.attrs.id) return;
     const { id, legacyChecklist } = node.firstChild.attrs;
     const seconds = legacyChecklist?.reminderAt;
     const date = typeof seconds === 'number' ? new Date((seconds + reminderEpoch) * 1000) : null;
-    const display = date && Number.isFinite(date.getTime()) ? reminderDate.format(date) +
-       (legacyChecklist.allDay ? '' : ' ' + reminderTime.format(date)) : '';
+    const valid = date && Number.isFinite(date.getTime());
+    const display = valid ? formatChecklistDate(date, !!legacyChecklist?.allDay) : '';
+    const urgency = valid ? checklistUrgency(date, !!node.attrs.checked) : '';
     decorations.push(Decoration.node(pos, pos + node.nodeSize, { class: 'task-reminder-row' }));
     decorations.push(Decoration.widget(pos + 2 + node.firstChild.content.size, view => {
       const button = document.createElement('button');
       button.type = 'button'; button.tabIndex = -1; button.contentEditable = 'false';
       button.className = 'task-item-reminder'; button.dataset.blockId = id;
-      button.dataset.reminded = String(!!display); button.setAttribute('aria-label', display || '设置检查项提醒');
-      button.title = display ? '检查项提醒 ' + display : '设置检查项提醒';
-      button.innerHTML = bellIcon;
+      button.dataset.reminded = String(!!display);
+      if (urgency) button.dataset.urgency = urgency;
+      button.setAttribute('aria-label', display || '设置到期时间');
+      button.title = display ? '到期时间 ' + display : '设置到期时间';
+      button.innerHTML = calendarIcon;
       if (display) button.append(document.createTextNode(display));
       button.onmousedown = event => event.preventDefault();
       button.onclick = event => { event.preventDefault(); if (view.editable) open(id, button.getBoundingClientRect()); };
       return button;
-    }, { side: 1, key: id + ':' + display, stopEvent: () => true, ignoreSelection: true }));
+    }, { side: 1, key: id + ':' + display + ':' + urgency, stopEvent: () => true, ignoreSelection: true }));
   });
   return DecorationSet.create(doc, decorations);
 }

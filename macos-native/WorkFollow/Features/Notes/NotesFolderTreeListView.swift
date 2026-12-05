@@ -22,6 +22,8 @@ struct NotesFolderTreeListView: View {
     @State private var directoryContext: DirectoryContext?
     @StateObject private var menuController = BusinessMenuController()
     @State private var creationFolderID: String?
+    @FocusState private var searchFocused: Bool
+    @Namespace private var filterTabNamespace
     @AppStorage("notes.directory.order") private var directoryOrder = NoteDirectoryOrder.recentlyEdited
     @AppStorage("notes.directory.starsFirst") private var starsFirst = true
     @AppStorage("notes.directory.density") private var directoryDensity = NoteDirectoryDensity.tree
@@ -37,6 +39,10 @@ struct NotesFolderTreeListView: View {
     @State private var templateTargetFolder: String?
     /// 右键「编辑文件夹」的目标节点：非 nil 时弹出图标 + 名称颜色编辑弹窗。
     @State private var editingFolder: NoteFolderNode?
+    /// ⌘/⇧ 多选的笔记 ID 集合（仅在选中 2 篇及以上时非空）。
+    @State private var multiSelectedNoteIDs: Set<UUID> = []
+    @State private var trashQuery = ""
+    @State private var selectedTrashIDs: Set<UUID> = []
 
     // MARK: - 统一的非阻塞弹窗
 
@@ -103,22 +109,36 @@ struct NotesFolderTreeListView: View {
         return creationFolderID.flatMap(notes.folderName(forNodeID:))
             ?? selectedNoteFolder ?? NoteFolderTree.unfiledName
     }
+    private var activeMultiSelection: Set<UUID> {
+        guard !trash, !searching else { return [] }
+        let valid = multiSelectedNoteIDs.filter { notes.note($0)?.deletedAt == nil }
+        return valid.count > 1 ? valid : []
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            header
             if trash {
+                trashHeader
+                trashSearchBar
                 ScrollView {
                     LazyVStack(spacing: 0) { trashRows }
                         .frame(maxWidth: .infinity)
                 }
                 .compactScrollbars()
+                if !activeTrashSelection.isEmpty {
+                    trashBatchBar(activeTrashSelection)
+                }
             } else {
-                searchBar
-                directoryFilters
+                VStack(spacing: 0) {
+                    searchBar
+                    directoryFilters
+                }
                 ZStack {
                     directory
                     if searching { searchResultList }
+                }
+                if !activeMultiSelection.isEmpty {
+                    multiSelectionBar(activeMultiSelection)
                 }
                 trashEntry
             }
@@ -168,77 +188,125 @@ struct NotesFolderTreeListView: View {
 
     // MARK: - 头部 / 搜索
 
-    private var header: some View {
-        HStack(spacing: 8) {
-            if trash {
-                Button {
-                    environment.navigate(to: .notes)
-                } label: {
-                    Image(systemName: "chevron.left").frame(width: 24, height: 24)
-                }
-                .buttonStyle(.plain).hoverTip("返回笔记")
+    private var filteredTrashRows: [Note] {
+        notes.rows(trash: true, query: trashQuery.trimmingCharacters(in: .whitespacesAndNewlines), folder: nil)
+    }
+    private var activeTrashSelection: Set<UUID> {
+        let valid = Set(filteredTrashRows.map(\.id))
+        return selectedTrashIDs.intersection(valid)
+    }
+
+    private var trashHeader: some View {
+        let rows = filteredTrashRows
+        let allSelected = !rows.isEmpty && rows.allSatisfy { selectedTrashIDs.contains($0.id) }
+        return HStack(spacing: 8) {
+            Button {
+                selectedTrashIDs = []
+                trashQuery = ""
+                environment.navigate(to: .notes)
+            } label: {
+                Image(systemName: "chevron.left").frame(width: 24, height: 24)
             }
-            Text(trash ? "垃圾桶" : "笔记").font(WFType.pageTitle).fixedSize()
+            .buttonStyle(.plain).hoverTip("返回笔记")
+            Text("垃圾桶").font(WFType.pageTitle).fixedSize()
             Spacer(minLength: 0)
-            if trash {
-                Button("全部删除") {
-                    present(DialogRequest(
-                        title: "清空笔记垃圾桶",
-                        message: "垃圾桶中的笔记将被永久删除，无法恢复。任务不受影响。",
-                        confirm: "全部删除", destructive: true) { _ in notes.emptyTrash() })
+            if !rows.isEmpty {
+                Button(allSelected ? "取消全选" : "全选") {
+                    selectedTrashIDs = allSelected ? [] : Set(rows.map(\.id))
                 }
-                .disabled(notes.trashCount == 0)
-            } else {
-                let target = creationFolder
-                let path = notes.folderPath(named: target).joined(separator: " › ")
-                Button {
-                    presentNewSubfolder(under: nil, name: "")
-                } label: {
-                    Image(systemName: "folder.badge.plus").frame(width: 28, height: 28)
-                }
-                .buttonStyle(.plain).foregroundStyle(WFColors.accent)
-                .hoverTip("新建文件夹")
-                .accessibilityLabel("新建文件夹")
-                Button {
-                    templateTargetFolder = target
-                    showNoteTemplatePicker = true
-                } label: {
-                    Image(systemName: "doc.badge.plus").frame(width: 28, height: 28)
-                }
-                .buttonStyle(.plain).foregroundStyle(WFColors.accent)
-                .hoverTip("在「\(path)」中从模板新建")
-                .accessibilityLabel("从模板新建")
-                Button {
-                    createNote(in: target)
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "plus").font(.system(size: 12, weight: .semibold))
-                        Text(target).font(WFType.caption).lineLimit(1)
-                    }
-                    .padding(.horizontal, 7)
-                    .frame(minWidth: 28, minHeight: 28)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain).foregroundStyle(WFColors.onAccent)
-                .background(WFColors.accent, in: RoundedRectangle(cornerRadius: 6))
-                .hoverTip("在「\(path)」中新建笔记")
-                .accessibilityLabel("新建笔记")
-                .accessibilityValue(path)
+                .buttonStyle(.plain)
+                .font(WFType.supporting)
+                .foregroundStyle(WFColors.accent)
             }
+            Button("清空") {
+                present(DialogRequest(
+                    title: "清空笔记垃圾桶",
+                    message: "垃圾桶中的笔记将被永久删除，无法恢复。任务不受影响。",
+                    confirm: "全部删除", destructive: true) {
+                        _ in
+                        selectedTrashIDs = []
+                        notes.emptyTrash()
+                    })
+            }
+            .disabled(notes.trashCount == 0)
         }
         .frame(height: 44)
     }
 
-    private var searchBar: some View {
-        HStack(spacing: 4) {
-            HStack(spacing: 5) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 12, weight: .medium))
+    private var trashSearchBar: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 12))
+                .foregroundStyle(WFColors.tertiaryText)
+            TextField("搜索垃圾桶笔记", text: $trashQuery)
+                .textFieldStyle(.plain)
+                .font(.system(size: 12.5))
+                .frame(height: 26)
+            if !trashQuery.isEmpty {
+                Button { trashQuery = "" } label: {
+                    Image(systemName: "xmark.circle.fill").font(.system(size: 11.5))
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(WFColors.tertiaryText)
+            }
+        }
+        .padding(.horizontal, 9)
+        .frame(height: 28)
+        .background(WFColors.quickAddIdleFill, in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func trashBatchBar(_ ids: Set<UUID>) -> some View {
+        HStack(spacing: 6) {
+            Text("已选 \(ids.count) 篇")
+                .font(WFType.captionStrong)
+                .foregroundStyle(WFColors.accent)
+                .monospacedDigit()
+            Spacer(minLength: 4)
+            Button("恢复") {
+                for id in ids { notes.restore(id) }
+                selectedTrashIDs.subtract(ids)
+                environment.feedback.show(FeedbackEvent(kind: .success, message: "已恢复 \(ids.count) 篇笔记"))
+            }
+            .buttonStyle(.plain)
+            .font(WFType.supporting)
+            .foregroundStyle(WFColors.accent)
+            Button("永久删除") {
+                present(DialogRequest(
+                    title: "永久删除选中的 \(ids.count) 篇笔记？",
+                    message: "永久删除后无法恢复。",
+                    confirm: "删除", destructive: true) { _ in
+                        for id in ids { notes.purge(id) }
+                        selectedTrashIDs.subtract(ids)
+                    })
+            }
+            .buttonStyle(.plain)
+            .font(WFType.supporting)
+            .foregroundStyle(WFColors.danger)
+            Button { selectedTrashIDs = [] } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(WFColors.tertiaryText)
+                    .frame(width: 22, height: 24)
+            }
+            .buttonStyle(.plain)
+            .hoverTip("取消选择")
+        }
+        .padding(.horizontal, 8)
+        .frame(height: 32)
+        .background(WFColors.selection, in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private var searchBar: some View {
+        let customViewActive = directoryOrder != .recentlyEdited || directoryDensity != .tree
+        return HStack(spacing: 4) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 12, weight: .regular))
+                    .foregroundStyle(searchFocused ? WFColors.accent : WFColors.tertiaryText)
                 TextField("搜索笔记", text: $query)
                     .textFieldStyle(.plain)
-                    .font(WFType.body)
-                    .padding(.leading, -1)
+                    .font(.system(size: 12.5))
+                    .focused($searchFocused)
                     .frame(height: 28)
                     .onSubmit(submitSearch)
                     .onKeyPress(.upArrow) { moveSearchSelection(-1) }
@@ -249,66 +317,156 @@ struct NotesFolderTreeListView: View {
                         return .handled
                     }
                 if !query.isEmpty {
-                    Button { query = "" } label: { Image(systemName: "xmark.circle.fill").font(WFType.caption) }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(WFColors.tertiaryText)
-                        .accessibilityLabel("清除搜索")
+                    Button { query = "" } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 11.5))
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(WFColors.tertiaryText)
+                    .accessibilityLabel("清除搜索")
                 }
             }
-            .padding(.horizontal, 8)
+            .padding(.horizontal, 9)
             .frame(height: 28)
             .background {
                 if backgroundTheme.isThemed || glassActive {
-                    WFGlassSurface(shape: RoundedRectangle(cornerRadius: 6),
-                                   fallback: backgroundTheme.inputFill)
+                    WFGlassSurface(shape: RoundedRectangle(cornerRadius: 8),
+                                   fallback: WFColors.quickAddIdleFill)
                 } else {
-                    RoundedRectangle(cornerRadius: 6).fill(backgroundTheme.inputFill)
+                    RoundedRectangle(cornerRadius: 8).fill(WFColors.quickAddIdleFill)
                 }
             }
             .overlay {
-                RoundedRectangle(cornerRadius: 6).strokeBorder(WFColors.border, lineWidth: 1)
+                if searchFocused {
+                    RoundedRectangle(cornerRadius: 8)
+                        .strokeBorder(WFColors.accent.opacity(0.45), lineWidth: 1)
+                }
             }
-            WFGlassControlGroup(spacing: 0) {
-                BusinessMenu {
-                    BusinessMenuOption("按最近更新排序", selected: directoryOrder == .recentlyEdited) {
-                        directoryOrder = .recentlyEdited
-                    }
-                    BusinessMenuOption("按标题排序", selected: directoryOrder == .title) { directoryOrder = .title }
-                    Divider()
-                    BusinessMenuOption("星标置顶", selected: starsFirst) { starsFirst.toggle() }
-                    Divider()
-                    BusinessMenuOption("紧凑树", selected: directoryDensity == .tree) { directoryDensity = .tree }
-                    BusinessMenuOption("摘要卡片", selected: directoryDensity == .cards) { directoryDensity = .cards }
-                } label: { Image(systemName: "arrow.up.arrow.down") }
-                    .fixedSize().hoverTip("笔记排序与视图")
+
+            BusinessMenu {
+                BusinessMenuOption("按最近更新排序", selected: directoryOrder == .recentlyEdited) {
+                    directoryOrder = .recentlyEdited
+                }
+                BusinessMenuOption("按标题排序", selected: directoryOrder == .title) { directoryOrder = .title }
+                Divider()
+                BusinessMenuOption("星标置顶", selected: starsFirst) { starsFirst.toggle() }
+                Divider()
+                BusinessMenuOption("紧凑树", selected: directoryDensity == .tree) { directoryDensity = .tree }
+                BusinessMenuOption("摘要卡片", selected: directoryDensity == .cards) { directoryDensity = .cards }
+            } label: {
+                Image(systemName: "arrow.up.arrow.down")
+                    .font(.system(size: 12.5, weight: .regular))
+                    .foregroundStyle(customViewActive ? WFColors.accent : WFColors.secondaryText)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+                    .rowHoverBackground(selected: false, cornerRadius: 7)
             }
+            .fixedSize()
+            .hoverTip("笔记排序与视图")
+            .accessibilityLabel("笔记排序与视图")
         }
-        .frame(height: 34)
+        .frame(height: 43)
     }
 
     private var directoryFilters: some View {
-        HStack(spacing: 8) {
-            Picker("笔记筛选", selection: $notes.directoryFilter) {
+        HStack(spacing: 4) {
+            HStack(spacing: 16) {
                 ForEach(NoteDirectoryFilter.allCases, id: \.self) { filter in
-                    Text(filter.rawValue).tag(filter)
+                    let active = notes.directoryFilter == filter
+                    Button {
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            notes.directoryFilter = filter
+                        }
+                    } label: {
+                        VStack(spacing: 0) {
+                            Spacer(minLength: 0)
+                            Text(filter.rawValue)
+                                .font(.system(size: 12.5, weight: active ? .semibold : .regular))
+                                .foregroundStyle(active ? WFColors.text : WFColors.secondaryText)
+                            Spacer(minLength: 0)
+                            ZStack {
+                                Color.clear.frame(height: 2)
+                                if active {
+                                    Capsule()
+                                        .fill(WFColors.accent)
+                                        .frame(width: 18, height: 2)
+                                        .matchedGeometryEffect(id: "notesFilterIndicator", in: filterTabNamespace)
+                                }
+                            }
+                        }
+                        .frame(height: 30)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(filter.rawValue)
+                    .accessibilityAddTraits(active ? .isSelected : [])
                 }
             }
-            .pickerStyle(.segmented).labelsHidden().controlSize(.small)
+            .padding(.leading, 4)
+
             Spacer(minLength: 4)
-            BusinessMenu {
-                BusinessMenuOption("全部标签", selected: notes.directoryTag == nil) { notes.directoryTag = nil }
-                ForEach(notes.noteTagCounts.keys.sorted { $0.localizedStandardCompare($1) == .orderedAscending }, id: \.self) { tag in
-                    BusinessMenuOption("\(tag)（\(notes.noteTagCounts[tag, default: 0])）",
-                                       selected: notes.directoryTag == tag) { notes.directoryTag = tag }
+
+            HStack(spacing: 0) {
+                BusinessMenu {
+                    BusinessMenuOption("全部标签", selected: notes.directoryTag == nil) { notes.directoryTag = nil }
+                    ForEach(notes.noteTagCounts.keys.sorted { $0.localizedStandardCompare($1) == .orderedAscending }, id: \.self) { tag in
+                        BusinessMenuOption("\(tag)（\(notes.noteTagCounts[tag, default: 0])）",
+                                           selected: notes.directoryTag == tag) { notes.directoryTag = tag }
+                    }
+                } label: {
+                    Group {
+                        if let activeTag = notes.directoryTag {
+                            HStack(spacing: 3) {
+                                Image(systemName: "tag.fill")
+                                    .font(.system(size: 10.5, weight: .medium))
+                                Text(activeTag)
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .lineLimit(1)
+                                    .frame(maxWidth: 64, alignment: .leading)
+                            }
+                            .foregroundStyle(WFColors.accent)
+                            .padding(.leading, 7)
+                            .padding(.trailing, 3)
+                            .frame(height: 22)
+                        } else {
+                            Image(systemName: "tag")
+                                .font(.system(size: 12, weight: .regular))
+                                .foregroundStyle(WFColors.secondaryText)
+                                .frame(width: 26, height: 26)
+                                .contentShape(Rectangle())
+                                .rowHoverBackground(selected: false, cornerRadius: 6)
+                        }
+                    }
                 }
-            } label: {
-                Image(systemName: notes.directoryTag == nil ? "tag" : "tag.fill")
-                    .foregroundStyle(notes.directoryTag == nil ? WFColors.secondaryText : WFColors.accent)
-                    .frame(width: 24, height: 24)
+                .fixedSize()
+                .hoverTip(notes.directoryTag ?? "按标签筛选")
+                .accessibilityLabel("按标签筛选")
+
+                if notes.directoryTag != nil {
+                    Button { notes.directoryTag = nil } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(WFColors.accent.opacity(0.8))
+                            .frame(width: 18, height: 22)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.trailing, 3)
+                    .hoverTip("清除标签筛选")
+                    .accessibilityLabel("清除标签筛选")
+                }
             }
-            .fixedSize()
-            .hoverTip(notes.directoryTag ?? "按标签筛选")
-            .accessibilityLabel("按标签筛选")
+            .background {
+                if notes.directoryTag != nil {
+                    Capsule().fill(WFColors.selection)
+                }
+            }
+        }
+        .frame(height: 30)
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(WFColors.border.opacity(0.75))
+                .frame(height: 0.5)
         }
     }
 
@@ -344,8 +502,22 @@ struct NotesFolderTreeListView: View {
                     if searchResults?.query != searchQuery {
                         ProgressView().controlSize(.small).padding(10)
                     } else if searchEntries.isEmpty {
-                        Text("没有找到笔记").font(WFType.supporting)
-                            .foregroundStyle(WFColors.secondaryText).padding(10)
+                        let hasActiveFilter = notes.directoryFilter != .all || notes.directoryTag != nil
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(hasActiveFilter ? "当前筛选下没有找到笔记" : "没有找到笔记")
+                                .font(WFType.supporting)
+                                .foregroundStyle(WFColors.secondaryText)
+                            if hasActiveFilter {
+                                Button("在全部笔记中搜索") {
+                                    notes.directoryFilter = .all
+                                    notes.directoryTag = nil
+                                }
+                                .buttonStyle(.plain)
+                                .font(WFType.caption)
+                                .foregroundStyle(WFColors.accent)
+                            }
+                        }
+                        .padding(10)
                     }
                     ForEach(Array(searchEntries.enumerated()), id: \.element.id) { offset, entry in
                         if case .openNote(let id) = entry.action, let note = notes.note(id) {
@@ -406,11 +578,14 @@ struct NotesFolderTreeListView: View {
     // MARK: - 树
 
     private var directory: some View {
-        NativeNotesOutline(notes: notes, isVisible: !searching, options: directoryOptions, selectedNoteID: selectedNoteID,
+        NativeNotesOutline(notes: notes, isVisible: !searching, options: directoryOptions,
+                           selectedNoteID: selectedNoteID, selectedNoteIDs: activeMultiSelection,
                            floatingNoteIDs: floatingNoteIDs, onOpenNote: openNote,
+                           onSelectionChange: { multiSelectedNoteIDs = $0 },
+                           onTrashSelected: { trashNotes($0) },
+                           onFocusEditor: { environment.tipTapNoteEditor.focusEditor() },
                            onNewSubfolder: { presentNewSubfolder(under: $0, name: $1) },
                            onVisitFolder: { creationFolderID = $0 }) { target, point in
-            if let id = target.noteID, notes.selectedID != id { notes.selectedID = id }
             menuController.reset()
             directoryContext = DirectoryContext(target: target, point: point)
         }
@@ -433,7 +608,10 @@ struct NotesFolderTreeListView: View {
                     .allowsHitTesting(false)
             }
         }
-        .onDisappear { directoryContext = nil }
+        .onDisappear {
+            directoryContext = nil
+            multiSelectedNoteIDs = []
+        }
     }
 
     @ViewBuilder
@@ -446,8 +624,28 @@ struct NotesFolderTreeListView: View {
                 folderMenu(folder)
             }
         case .note(let id):
-            if let note = notes.note(id) {
+            let batch = activeMultiSelection
+            if batch.count > 1, batch.contains(id) {
+                batchNoteMenu(batch)
+            } else if let note = notes.note(id) {
                 noteRowMenu(note)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func quickTemplateMenu(in folder: String) -> some View {
+        BusinessMenu("从模板新建", systemImage: "doc.text") {
+            BusinessMenuOption("每周工作（本周）", symbol: "calendar") {
+                _ = applyNoteTemplate(BuiltInNoteTemplates.weeklyWork(), folder: folder)
+            }
+            BusinessMenuOption("每周工作（下周）", symbol: "calendar.badge.plus") {
+                _ = applyNoteTemplate(BuiltInNoteTemplates.nextWeeklyWork(), folder: folder)
+            }
+            Divider()
+            BusinessMenuOption("更多模板…", symbol: "square.grid.2x2") {
+                templateTargetFolder = folder
+                showNoteTemplatePicker = true
             }
         }
     }
@@ -455,10 +653,7 @@ struct NotesFolderTreeListView: View {
     @ViewBuilder
     private func folderMenu(_ folder: NoteFolderNode) -> some View {
         Button("新建文件") { createNote(in: folder.name) }
-        Button("从模板新建…") {
-            templateTargetFolder = folder.name
-            showNoteTemplatePicker = true
-        }
+        quickTemplateMenu(in: folder.name)
         Divider()
         Button("新建子文件夹…") { presentNewSubfolder(under: folder.id, name: folder.name) }
         if folder.depth > 0 {
@@ -484,25 +679,47 @@ struct NotesFolderTreeListView: View {
 
     /// 垃圾桶入口：固定在侧栏底部（分隔线 + 单行），与树滚动区分离。
     private var trashEntry: some View {
-        VStack(spacing: 0) {
+        let target = creationFolder
+        return VStack(spacing: 0) {
             Divider().padding(.bottom, 6)
-            Button {
-                environment.navigate(to: .notesTrash)
-            } label: {
-                HStack(spacing: WFSpace.sm) {
-                    Image(systemName: "trash").font(.system(size: 12)).frame(width: 15)
-                    Text("垃圾桶").font(WFType.navigation)
-                    Spacer()
-                    countBadge(notes.trashCount)
+            HStack(spacing: 4) {
+                Button {
+                    environment.navigate(to: .notesTrash)
+                } label: {
+                    HStack(spacing: WFSpace.sm) {
+                        Image(systemName: "trash").font(.system(size: 12)).frame(width: 15)
+                        Text("垃圾桶").font(WFType.navigation)
+                        Spacer()
+                        countBadge(notes.trashCount)
+                    }
+                    .padding(.horizontal, WFSpace.sm)
+                    .frame(height: 30)
+                    .contentShape(Rectangle())
                 }
-                .padding(.horizontal, WFSpace.sm)
-                .frame(height: 30)
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
+                .foregroundStyle(WFColors.secondaryText)
+                .rowHoverBackground(selected: false, cornerRadius: 6)
+                .accessibilityLabel("垃圾桶")
+
+                BusinessMenu(title: "新建") {
+                    BusinessMenuOption("新建笔记", symbol: "doc.badge.plus") { createNote(in: target) }
+                    quickTemplateMenu(in: target)
+                    Divider()
+                    BusinessMenuOption("新建文件夹", symbol: "folder.badge.plus") {
+                        presentNewSubfolder(under: nil, name: "")
+                    }
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(WFColors.secondaryText)
+                        .frame(width: 28, height: 30)
+                        .contentShape(Rectangle())
+                        .rowHoverBackground(selected: false, cornerRadius: 6)
+                }
+                .fixedSize()
+                .hoverTip("新建笔记或文件夹")
+                .accessibilityLabel("新建笔记或文件夹")
             }
-            .buttonStyle(.plain)
-            .foregroundStyle(WFColors.secondaryText)
-            .rowHoverBackground(selected: false, cornerRadius: 6)
-            .accessibilityLabel("垃圾桶")
         }
     }
 
@@ -519,23 +736,43 @@ struct NotesFolderTreeListView: View {
     // MARK: - 垃圾桶
 
     @ViewBuilder private var trashRows: some View {
-        let rows = notes.rows(trash: true, query: "", folder: nil)
+        let rows = filteredTrashRows
         if rows.isEmpty {
-            Text("笔记垃圾桶是空的").foregroundStyle(.secondary).padding()
+            Text(trashQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "笔记垃圾桶是空的" : "没有匹配的已删除笔记")
+                .foregroundStyle(.secondary).padding()
         }
         ForEach(rows) { note in
+            let selected = selectedTrashIDs.contains(note.id)
             HStack(spacing: 6) {
+                Button {
+                    if selected { selectedTrashIDs.remove(note.id) }
+                    else { selectedTrashIDs.insert(note.id) }
+                } label: {
+                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                        .font(.system(size: 13))
+                        .foregroundStyle(selected ? WFColors.accent : WFColors.tertiaryText)
+                        .frame(width: 20, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(selected ? "取消选择" : "选择笔记")
                 Text(note.title.isEmpty ? "未命名笔记" : note.title)
                     .font(WFType.navigation).lineLimit(1)
                 Spacer()
-                Button { notes.restore(note.id) } label: {
+                Button {
+                    selectedTrashIDs.remove(note.id)
+                    notes.restore(note.id)
+                } label: {
                     Image(systemName: "arrow.uturn.backward").frame(width: 24, height: 24)
                         .contentShape(Rectangle())
                 }.buttonStyle(.plain).hoverTip("恢复笔记：\(note.title)")
                 Button {
                     let id = note.id
                     present(DialogRequest(title: "永久删除笔记？", confirm: "删除",
-                                          destructive: true) { _ in self.notes.purge(id) })
+                                          destructive: true) { _ in
+                        selectedTrashIDs.remove(id)
+                        self.notes.purge(id)
+                    })
                 } label: {
                     Image(systemName: "trash.slash").frame(width: 24, height: 24)
                         .contentShape(Rectangle())
@@ -543,7 +780,7 @@ struct NotesFolderTreeListView: View {
             }
             .padding(.horizontal, WFSpace.sm)
             .frame(height: 30)
-            .rowHoverBackground(selected: false, cornerRadius: 6)
+            .rowHoverBackground(selected: selected, cornerRadius: 6)
         }
     }
 
@@ -567,9 +804,10 @@ struct NotesFolderTreeListView: View {
     @discardableResult
     private func applyNoteTemplate(_ template: TaskTemplate, folder: String? = nil) -> UUID? {
         query = ""
+        let resolved = BuiltInNoteTemplates.resolve(template)
         let folder = folder ?? creationFolder
-        let title = template.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let id = notes.create(folder: folder, title: title, document: template.document)
+        let title = resolved.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let id = notes.create(folder: folder, title: title, document: resolved.document)
         notes.expandAncestors(ofFolderNamed: folder)
         detailOnly = true
         return id
@@ -585,52 +823,221 @@ struct NotesFolderTreeListView: View {
         })
     }
 
+    private func multiSelectionBar(_ ids: Set<UUID>) -> some View {
+        let selectedNotes = ids.compactMap { notes.note($0) }.filter { $0.deletedAt == nil }
+        let allStarred = !selectedNotes.isEmpty && selectedNotes.allSatisfy(\.favorite)
+        let allTags = environment.taskWorkspace.orderedTags.map(\.name)
+        return HStack(spacing: 4) {
+            Text("已选 \(ids.count) 篇")
+                .font(WFType.captionStrong)
+                .foregroundStyle(WFColors.accent)
+                .monospacedDigit()
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            BusinessMenu(width: PopupMetrics.menuWidthCompact, title: "移动到文件夹") {
+                moveFolderMenuOptions(for: ids, currentFolder: nil)
+            } label: {
+                Image(systemName: "folder")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(WFColors.secondaryText)
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
+                    .rowHoverBackground(selected: false, cornerRadius: 5)
+            }
+            .fixedSize()
+            .hoverTip("移动到文件夹")
+            .accessibilityLabel("批量移动到文件夹")
+
+            Button { setStarred(!allStarred, for: ids) } label: {
+                Image(systemName: allStarred ? "star.fill" : "star")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(allStarred ? Color.orange : WFColors.secondaryText)
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
+                    .rowHoverBackground(selected: false, cornerRadius: 5)
+            }
+            .buttonStyle(.plain)
+            .hoverTip(allStarred ? "取消全部收藏" : "全部收藏")
+            .accessibilityLabel(allStarred ? "取消全部收藏" : "全部收藏")
+
+            if !allTags.isEmpty {
+                BusinessMenu(width: PopupMetrics.menuWidthCompact, title: "批量标签") {
+                    batchTagMenuOptions(for: ids, selectedNotes: selectedNotes, allTags: allTags)
+                } label: {
+                    Image(systemName: "tag")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(WFColors.secondaryText)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                        .rowHoverBackground(selected: false, cornerRadius: 5)
+                }
+                .fixedSize()
+                .hoverTip("批量添加或移除标签")
+                .accessibilityLabel("批量添加或移除标签")
+            }
+
+            Button {
+                trashNotes(ids)
+            } label: {
+                Image(systemName: "trash")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(WFColors.danger)
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
+                    .rowHoverBackground(selected: false, cornerRadius: 5)
+            }
+            .buttonStyle(.plain)
+            .hoverTip("批量移到垃圾桶")
+            .accessibilityLabel("批量移到垃圾桶")
+
+            Button { multiSelectedNoteIDs = [] } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(WFColors.tertiaryText)
+                    .frame(width: 22, height: 24)
+                    .contentShape(Rectangle())
+                    .rowHoverBackground(selected: false, cornerRadius: 5)
+            }
+            .buttonStyle(.plain)
+            .hoverTip("取消多选（Esc）")
+            .accessibilityLabel("取消多选")
+        }
+        .padding(.horizontal, 8)
+        .frame(height: 32)
+        .background(WFColors.selection, in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    @ViewBuilder
+    private func moveFolderMenuOptions(for ids: Set<UUID>, currentFolder: String?) -> some View {
+        BusinessMenuOption(NoteFolderTree.unfiledName,
+                           selected: currentFolder == NoteFolderTree.unfiledName,
+                           symbol: "tray") {
+            moveNotes(ids, to: NoteFolderTree.unfiledName)
+        }
+        if !notes.folderNodes.isEmpty { Divider() }
+        ForEach(notes.folderNodes) { folder in
+            BusinessMenuOption(String(repeating: "  ", count: min(folder.depth, 5)) + folder.name,
+                               selected: currentFolder == folder.name,
+                               symbol: "folder") {
+                moveNotes(ids, to: folder.name)
+            }
+        }
+        Divider()
+        BusinessMenuOption("移到新文件夹…", symbol: "folder.badge.plus") {
+            present(DialogRequest(title: "新建文件夹", placeholder: "文件夹名称",
+                                  confirm: "创建") { value in
+                guard self.notes.addFolder(value, parentID: nil) != nil else {
+                    self.presentNotice("名称为空或已存在")
+                    return
+                }
+                self.moveNotes(ids, to: value)
+            })
+        }
+    }
+
+    @ViewBuilder
+    private func batchTagMenuOptions(for ids: Set<UUID>, selectedNotes: [Note], allTags: [String]) -> some View {
+        ForEach(allTags, id: \.self) { tag in
+            let allHave = !selectedNotes.isEmpty && selectedNotes.allSatisfy { $0.tags.contains(tag) }
+            BusinessMenuOption(tag, selected: allHave, symbol: "tag") {
+                toggleTag(tag, presentOnAll: allHave, for: ids)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func batchNoteMenu(_ ids: Set<UUID>) -> some View {
+        let selectedNotes = ids.compactMap { notes.note($0) }.filter { $0.deletedAt == nil }
+        let allStarred = !selectedNotes.isEmpty && selectedNotes.allSatisfy(\.favorite)
+        let allTags = environment.taskWorkspace.orderedTags.map(\.name)
+        BusinessMenu("移动到（已选 \(ids.count) 篇）", systemImage: "folder") {
+            moveFolderMenuOptions(for: ids, currentFolder: nil)
+        }
+        BusinessMenuOption(allStarred ? "取消全部收藏" : "全部收藏",
+                           symbol: allStarred ? "star.slash" : "star") {
+            setStarred(!allStarred, for: ids)
+        }
+        if !allTags.isEmpty {
+            BusinessMenu("标签", systemImage: "tag") {
+                batchTagMenuOptions(for: ids, selectedNotes: selectedNotes, allTags: allTags)
+            }
+        }
+        NoteDirectoryIconMenu(icon: nil) { icon in
+            for id in ids { notes.setNoteIcon(icon, for: id) }
+            environment.feedback.show(FeedbackEvent(kind: .success, message: "已更新 \(ids.count) 篇笔记图标"))
+        }
+        Divider()
+        BusinessMenuOption("取消多选", symbol: "xmark.circle") { multiSelectedNoteIDs = [] }
+        Divider()
+        BusinessMenuOption("移到垃圾桶（\(ids.count) 篇）", symbol: "trash", color: .red) {
+            trashNotes(ids)
+        }
+    }
+
     @ViewBuilder
     private func noteRowMenu(_ note: Note) -> some View {
-        Button("打开笔记") { openNote(note.id) }
+        let isFloating = floatingNoteIDs.contains(note.id)
+        BusinessMenuOption("打开笔记", symbol: "doc.text") { openNote(note.id) }
+        BusinessMenuOption(isFloating ? "切到独立浮窗" : "打开独立浮窗", symbol: "rectangle.on.rectangle") {
+            if isFloating { FloatingNoteWindowController.shared.bringToFront(noteID: note.id) }
+            else { FloatingNoteWindowController.shared.open(noteID: note.id) }
+        }
+        BusinessMenuOption(note.favorite ? "取消收藏" : "收藏", symbol: note.favorite ? "star.slash" : "star") {
+            notes.toggleFavorite(note.id)
+        }
         Divider()
-        BusinessMenu("移动到") {
-            Button(NoteFolderTree.unfiledName) { moveNote(note.id, to: NoteFolderTree.unfiledName) }
-            ForEach(notes.folderNodes) { folder in
-                Button {
-                    moveNote(note.id, to: folder.name)
-                } label: {
-                    Text(folder.name).lineLimit(1).padding(.leading, CGFloat(min(folder.depth, 6)) * 10)
-                }
-                .accessibilityLabel(notes.folderPath(named: folder.name).joined(separator: " › "))
-            }
-            Divider()
-            Button("移到新文件夹…") {
-                let id = note.id
-                present(DialogRequest(title: "新建文件夹", placeholder: "文件夹名称",
-                                      confirm: "创建") { value in
-                    guard self.notes.addFolder(value, parentID: nil) != nil else {
-                        self.presentNotice("名称为空或已存在")
-                        return
-                    }
-                    self.moveNote(id, to: value)
-                })
-            }
+        BusinessMenu("移动到", systemImage: "folder") {
+            moveFolderMenuOptions(for: [note.id], currentFolder: note.folder)
         }
         NoteDirectoryIconMenu(icon: note.icon) { notes.setNoteIcon($0, for: note.id) }
         Divider()
-        Button("复制笔记正文") { copyPlainText(note) }
-        Button("导出 Markdown…") { environment.exportTipTapNote(note) }
+        BusinessMenuOption("复制笔记正文", symbol: "doc.on.doc") { environment.copyTipTapNoteBody(note) }
+        BusinessMenu("导出笔记", systemImage: "square.and.arrow.up") {
+            ForEach(TipTapNoteExportFormat.allCases, id: \.self) { format in
+                BusinessMenuOption(format.menuTitle) { environment.exportTipTapNote(note, as: format) }
+            }
+        }
         if note.hasPreservedRichContent {
-            Button("创建纯文本副本") { _ = notes.createPlainTextCopy(note.id) }
+            BusinessMenuOption("创建纯文本副本", symbol: "doc.plaintext") { _ = notes.createPlainTextCopy(note.id) }
         }
         Divider()
-        Button("移到垃圾桶", role: .destructive) { environment.trashTipTapNote(note.id) }
+        BusinessMenuOption("移到垃圾桶", symbol: "trash", color: .red) { environment.trashTipTapNote(note.id) }
     }
 
-    private func moveNote(_ id: UUID, to folder: String) {
-        notes.moveNoteToFolder(id, named: folder)
+    private func moveNotes(_ ids: Set<UUID>, to folder: String) {
+        for id in ids { notes.moveNoteToFolder(id, named: folder) }
         notes.expandAncestors(ofFolderNamed: folder)
+        if ids.count > 1 {
+            environment.feedback.show(FeedbackEvent(kind: .success, message: "已将 \(ids.count) 篇笔记移到「\(folder)」"))
+        }
     }
 
-    private func copyPlainText(_ note: Note) {
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setString(notePlainTextBody(note.document), forType: .string)
+    private func setStarred(_ starred: Bool, for ids: Set<UUID>) {
+        for id in ids {
+            guard let note = notes.note(id), note.deletedAt == nil, note.favorite != starred else { continue }
+            notes.toggleFavorite(id)
+        }
+        if ids.count > 1 {
+            environment.feedback.show(FeedbackEvent(kind: .success, message: starred ? "已收藏 \(ids.count) 篇笔记" : "已取消收藏 \(ids.count) 篇笔记"))
+        }
+    }
+
+    private func toggleTag(_ tag: String, presentOnAll: Bool, for ids: Set<UUID>) {
+        for id in ids {
+            guard let note = notes.note(id), note.deletedAt == nil else { continue }
+            if presentOnAll {
+                if note.tags.contains(tag) { notes.removeTag(tag, from: id) }
+            } else {
+                if !note.tags.contains(tag) { notes.addTag(tag, to: id) }
+            }
+        }
+        if ids.count > 1 {
+            environment.feedback.show(FeedbackEvent(kind: .success, message: presentOnAll ? "已从 \(ids.count) 篇笔记移除标签「\(tag)」" : "已为 \(ids.count) 篇笔记添加标签「\(tag)」"))
+        }
+    }
+
+    private func trashNotes(_ ids: Set<UUID>) {
+        multiSelectedNoteIDs = []
+        environment.trashTipTapNotes(ids)
     }
 }

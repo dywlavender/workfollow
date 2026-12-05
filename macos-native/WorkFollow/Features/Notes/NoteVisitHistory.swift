@@ -8,7 +8,7 @@ final class NoteVisitHistory: ObservableObject {
         var blockID: UUID? = nil
     }
 
-    private var visits: [Visit] = []
+    @Published private(set) var visits: [Visit] = []
     @Published private(set) var position = -1
     var canGoBack: Bool { position > 0 }
     var canGoForward: Bool { position + 1 < visits.count }

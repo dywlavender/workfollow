@@ -12,6 +12,18 @@ import SwiftUI
 /// 那一天，四象限给的是象限默认值（对齐 `createTaskFromComposer` /
 /// `createTaskInMatrixQuadrant`）。
 struct TaskQuickComposer: View {
+    struct Draft {
+        let title: String
+        let listName: String
+        let schedule: TaskSchedule
+        let priority: TaskPriority
+        let tags: [String]
+        let reminder: Date?
+        let reminderOffsets: [Int]
+        let frequency: TaskRepeat
+        let recurrenceRule: RecurrenceRule?
+    }
+
     @ObservedObject var workspace: TaskWorkspaceModel
 
     /// 用户没动日期时，页面替它决定的日程。
@@ -21,6 +33,7 @@ struct TaskQuickComposer: View {
     /// 打开时的优先级（四象限的象限默认值；日历为无）。
     let presetPriority: TaskPriority
     let selectsCreatedTask: Bool
+    let onSubmitDraft: ((Draft) -> Void)?
     let requestClose: () -> Void
 
     @State private var title = ""
@@ -38,6 +51,7 @@ struct TaskQuickComposer: View {
     @State private var frequency: TaskRepeat = .never
     @State private var recurrenceRule: RecurrenceRule?
     @State private var datePage: TaskDatePopoverV2.Page?
+    @State private var submitted = false
     @FocusState private var titleFocused: Bool
     @Environment(\.workfollowBackgroundTheme) private var backgroundTheme
     @Environment(\.colorScheme) private var colorScheme
@@ -48,14 +62,18 @@ struct TaskQuickComposer: View {
          presetPriority: TaskPriority,
          presetList: TaskList? = nil,
          presetTags: [String] = [],
+         initialTitle: String = "",
          selectsCreatedTask: Bool = true,
+         onSubmitDraft: ((Draft) -> Void)? = nil,
          requestClose: @escaping () -> Void) {
         self.workspace = workspace
         self.fallbackSchedule = fallbackSchedule
         self.presetSchedule = presetSchedule
         self.presetPriority = presetPriority
         self.selectsCreatedTask = selectsCreatedTask
+        self.onSubmitDraft = onSubmitDraft
         self.requestClose = requestClose
+        _title = State(initialValue: initialTitle)
         _schedule = State(initialValue: presetSchedule ?? TaskSchedule())
         _overridden = State(initialValue: presetSchedule?.dueAt != nil)
         _priority = State(initialValue: presetPriority)
@@ -75,6 +93,9 @@ struct TaskQuickComposer: View {
             WFGlassSurface(shape: Rectangle(),
                            fallback: backgroundTheme.popupFillOrFallback(WFColors.overlay, for: colorScheme))
         }
+        .background {
+            QuickComposerKeyBridge(onSubmit: submit, restoreFocus: { titleFocused = true })
+        }
         .schedulePopover(isPresented: datePopoverBinding) {
             if let page = datePage {
                 TaskDatePopoverV2(task: draftTask, workspace: workspace, initialPage: page,
@@ -85,7 +106,14 @@ struct TaskQuickComposer: View {
                 .environment(\.timeZone, workspace.calendar.timeZone)
             }
         }
-        .onAppear { titleFocused = true }
+        .onChange(of: datePage) { oldValue, newValue in
+            if oldValue != nil && newValue == nil {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { titleFocused = true }
+            }
+        }
+        .onAppear {
+            DispatchQueue.main.async { titleFocused = true }
+        }
     }
 
     // MARK: 三行
@@ -285,11 +313,22 @@ struct TaskQuickComposer: View {
 
     /// 回车提交：标题为空不创建（同原版 `_submit`）。
     private func submit() {
+        guard !submitted else { return }
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        submitted = true
+        let resolvedSchedule = overridden ? schedule : fallbackSchedule
+        if let onSubmitDraft {
+            onSubmitDraft(Draft(title: trimmed, listName: listName, schedule: resolvedSchedule,
+                                priority: priority, tags: tags, reminder: reminder,
+                                reminderOffsets: reminderOffsets, frequency: frequency,
+                                recurrenceRule: recurrenceRule))
+            requestClose()
+            return
+        }
         let result = workspace.createDraft(title: trimmed,
                               list: listName,
-                              schedule: overridden ? schedule : fallbackSchedule,
+                              schedule: resolvedSchedule,
                               priority: priority,
                               tags: tags,
                               reminder: reminder,
@@ -310,5 +349,142 @@ struct TaskQuickComposer: View {
         case .medium: "中优先级"
         case .high: "高优先级"
         }
+    }
+}
+
+/// AppKit 级焦点与回车桥接：子面板（日期/优先级/清单菜单）关闭把 key 还给
+/// 新建卡窗口时自动把焦点拉回标题输入框；即使光标不在输入框，只要当前没有
+/// 展开子面板且非输入法组合态，按回车也能直接提交创建。
+private struct QuickComposerKeyBridge: NSViewRepresentable {
+    let onSubmit: () -> Void
+    let restoreFocus: () -> Void
+
+    final class Coordinator {
+        var onSubmit: () -> Void
+        var restoreFocus: () -> Void
+        weak var anchorView: NSView?
+        private var keyMonitor: Any?
+        private var keyWindowObserver: NSObjectProtocol?
+
+        init(onSubmit: @escaping () -> Void, restoreFocus: @escaping () -> Void) {
+            self.onSubmit = onSubmit
+            self.restoreFocus = restoreFocus
+        }
+
+        func attach(to view: NSView) {
+            anchorView = view
+            if keyMonitor == nil {
+                keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                    MainActor.assumeIsolated {
+                        self?.handleKeyDown(event) ?? event
+                    }
+                }
+            }
+            if keyWindowObserver == nil {
+                keyWindowObserver = NotificationCenter.default.addObserver(
+                    forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main
+                ) { [weak self] notification in
+                    MainActor.assumeIsolated {
+                        guard let self, let window = self.anchorView?.window,
+                              notification.object as? NSWindow === window else { return }
+                        self.focusTextFieldIfNeeded(in: window)
+                    }
+                }
+            }
+        }
+
+        func detach() {
+            if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
+            keyMonitor = nil
+            if let keyWindowObserver { NotificationCenter.default.removeObserver(keyWindowObserver) }
+            keyWindowObserver = nil
+        }
+
+        @MainActor
+        private func focusTextFieldIfNeeded(in window: NSWindow) {
+            guard !hasVisibleChildPopup(window) else { return }
+            if !window.isKeyWindow { window.makeKey() }
+            if let responder = window.firstResponder as? NSTextView,
+               responder.delegate is NSTextField { return }
+            if let root = window.contentView, let field = Self.firstEditableField(in: root) {
+                window.makeFirstResponder(field)
+            }
+            restoreFocus()
+        }
+
+        @MainActor
+        func handleKeyDown(_ event: NSEvent) -> NSEvent? {
+            guard event.keyCode == 36 || event.keyCode == 76 else { return event }
+            let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
+            guard modifiers.isEmpty else { return event }
+            guard let window = anchorView?.window,
+                  window.isVisible,
+                  window.alphaValue > 0.01,
+                  !hasVisibleChildPopup(window) else { return event }
+            let matchesComposer = event.window === window || (window.isKeyWindow && event.window == nil)
+            let matchesParent = window.parent != nil && event.window === window.parent
+            guard matchesComposer || matchesParent else { return event }
+            if matchesComposer,
+               let client = window.firstResponder as? NSTextInputClient,
+               client.hasMarkedText() {
+                return event
+            }
+            onSubmit()
+            return nil
+        }
+
+        @MainActor
+        private func hasVisibleChildPopup(_ window: NSWindow) -> Bool {
+            (window.childWindows ?? []).contains { child in
+                child.isVisible && child.alphaValue > 0.01 && !(child is HoverTipPanel)
+            }
+        }
+
+        private static func firstEditableField(in view: NSView) -> NSTextField? {
+            if let field = view as? NSTextField, field.isEditable, field.isEnabled { return field }
+            for child in view.subviews {
+                if let match = firstEditableField(in: child) { return match }
+            }
+            return nil
+        }
+    }
+
+    final class KeyBridgeView: NSView {
+        var onKeyEvent: ((NSEvent) -> Bool)?
+        override func performKeyEquivalent(with event: NSEvent) -> Bool {
+            if onKeyEvent?(event) == true { return true }
+            return super.performKeyEquivalent(with: event)
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onSubmit: onSubmit, restoreFocus: restoreFocus)
+    }
+
+    func makeNSView(context: Context) -> KeyBridgeView {
+        let view = KeyBridgeView(frame: .zero)
+        view.onKeyEvent = { [weak coordinator = context.coordinator] event in
+            MainActor.assumeIsolated {
+                coordinator?.handleKeyDown(event) == nil
+            }
+        }
+        context.coordinator.attach(to: view)
+        return view
+    }
+
+    func updateNSView(_ nsView: KeyBridgeView, context: Context) {
+        context.coordinator.onSubmit = onSubmit
+        context.coordinator.restoreFocus = restoreFocus
+        nsView.onKeyEvent = { [weak coordinator = context.coordinator] event in
+            MainActor.assumeIsolated {
+                coordinator?.handleKeyDown(event) == nil
+            }
+        }
+        context.coordinator.attach(to: nsView)
+    }
+
+    static func dismantleNSView(_ nsView: KeyBridgeView, coordinator: Coordinator) {
+        nsView.onKeyEvent = nil
+        coordinator.detach()
     }
 }

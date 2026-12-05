@@ -343,6 +343,26 @@ struct TaskInspectorShell: View {
 
     private func moreActionsPopover(_ task: Task) -> some View {
         VStack(spacing: 2) {
+            HStack(spacing: 4) {
+                moreQuickTile("置顶",
+                              symbol: task.isPinned ? "pin.fill" : "pin",
+                              active: task.isPinned) {
+                    _ = workspace.setPinned(task.id, !task.isPinned)
+                }
+                .hoverTip(task.isPinned ? "取消置顶" : "置顶任务")
+                moreQuickTile("标签", symbol: "tag", active: !task.tags.isEmpty) {
+                    openActionPanel(.tags)
+                }
+                .inspectorRenderAnchor(.tagsMenuRow)
+                moreQuickTile("附件", symbol: "paperclip", active: !task.attachments.isEmpty) {
+                    addAttachments(to: task.id)
+                }
+                moreQuickTile("删除", symbol: "trash", destructive: true) {
+                    workspace.requestDelete(task.id)
+                }
+            }
+            .padding(.bottom, 4)
+            Divider().padding(.horizontal, 6).padding(.bottom, 4)
             moreAction("添加子任务", symbol: "list.bullet.indent") {
                 workspace.requestChildTitleEditor(for: task.id)
             }
@@ -367,20 +387,7 @@ struct TaskInspectorShell: View {
             .disabled(task.isClosed || task.skippedAt != nil || task.convertedNoteID != nil ||
                       workspace.allTasks.contains { $0.parentID == task.id })
             .inspectorRenderAnchor(.parentMenuRow)
-            moreAction(task.isPinned ? "取消置顶" : "置顶", symbol: "pin") {
-                _ = workspace.setPinned(task.id, !task.isPinned)
-            }
-            moreAction(task.isAbandoned ? "恢复" : "放弃", symbol: "xmark.square") {
-                if task.isAbandoned { _ = workspace.restore(task.id) }
-                else { _ = workspace.abandon(task.id) }
-            }
-            .disabled(task.status == .completed)
-            moreAction("标签", symbol: "tag") { openActionPanel(.tags) }
-                .inspectorRenderAnchor(.tagsMenuRow)
-            moreAction("上传附件", symbol: "paperclip") { addAttachments(to: task.id) }
             focusSubmenuRow(task)
-            // 预计专注入口随专注动作进子菜单（TI2-10）：滴答的 focus 动作
-            // （番茄 / 正计时 / 预计）同属一个出口，顶层菜单保持滴答的项序。
             Divider().padding(.horizontal, 8).padding(.vertical, 4)
             moreAction("任务动态", symbol: "list.bullet.rectangle") { openActionPanel(.activity) }
                 .inspectorRenderAnchor(.activityMenuRow)
@@ -392,7 +399,6 @@ struct TaskInspectorShell: View {
                 else { _ = environment.convertTaskToNote(task.id) }
             }
             .inspectorRenderAnchor(.noteConversionMenuRow)
-            // 本工程比滴答多的一项：正文流程图入口（与斜杠菜单同一个编辑器命令）。
             moreAction("流程图", symbol: "point.3.connected.trianglepath.dotted") {
                 if let floating = FloatingEditorWindowController.shared.panel(for: .task(task.id)) {
                     floatingTasks.bringToFront(taskID: task.id)
@@ -401,12 +407,50 @@ struct TaskInspectorShell: View {
                     editorHandle.insertDiagram()
                 }
             }
-            moreAction("删除", symbol: "trash") { workspace.requestDelete(task.id) }
+            moreAction(task.isAbandoned ? "恢复" : "放弃", symbol: "xmark.square") {
+                if task.isAbandoned { _ = workspace.restore(task.id) }
+                else { _ = workspace.abandon(task.id) }
+            }
+            .disabled(task.status == .completed)
         }
         .padding(8)
         .frame(width: PopupMetrics.taskActionsWidth)
         .fixedSize(horizontal: false, vertical: true)
         .inspectorRenderAnchor(.moreMenu)
+    }
+
+    private func moreQuickTile(
+        _ title: String,
+        symbol: String,
+        active: Bool = false,
+        destructive: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button {
+            actionPresentation.dismiss(.more)
+            action()
+        } label: {
+            VStack(spacing: 4) {
+                Image(systemName: symbol)
+                    .font(.system(size: 13.5, weight: .medium))
+                Text(title)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(destructive ? WFColors.danger : active ? WFColors.accent : WFColors.secondaryText)
+            .frame(maxWidth: .infinity)
+            .frame(height: 44)
+            .background(destructive ? WFColors.danger.opacity(0.06) : active ? WFColors.selection : WFColors.quickAddIdleFill.opacity(0.75),
+                        in: RoundedRectangle(cornerRadius: 8))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { entering in
+            if entering {
+                cancelFocusSubmenuIntent()
+                actionPresentation.dismissSubmenu()
+            }
+        }
     }
 
     private func focusSubmenuRow(_ task: Task) -> some View {
@@ -1136,7 +1180,7 @@ struct TaskInspectorShell: View {
                 }
             }
             Divider()
-            Button("新清单…") { newListName = ""; showNewList = true }
+            BusinessMenuOption("新清单…", symbol: "plus") { newListName = ""; showNewList = true }
         } label: {
             Label(task.list.name, systemImage: "tray")
                 .font(WFType.control)

@@ -20,6 +20,7 @@ struct NotesWorkspaceView: View {
     @AppStorage("notes.reading.typewriter") private var typewriter = false
     @AppStorage(TipTapFormattingToolbarPreference.note) private var formatToolbarVisible = true
     @State private var readingSettingsVisible = false
+    @State private var linkedTasksVisible = false
 
     private var trash: Bool { navigation.destination == .notesTrash }
 
@@ -56,7 +57,14 @@ struct NotesWorkspaceView: View {
         .onChange(of: notes.directoryTag) { _, tag in if tag != nil { detailOnly = false } }
         .onChange(of: notes.revealRequest) { _, _ in query = ""; detailOnly = true }
         .onChange(of: notes.searchRevealRequest) { _, _ in revealSearch() }
-        .onAppear { revealSearch() }
+        .onChange(of: note?.id) { _, _ in
+            linkedTasksVisible = false
+            recordVisibleNoteVisit(note)
+        }
+        .onAppear {
+            recordVisibleNoteVisit(note)
+            revealSearch()
+        }
         .sheet(item: $environment.noteHistoryRequest) { request in
             NoteHistorySheet(noteID: request.id).environmentObject(environment)
         }
@@ -95,27 +103,103 @@ struct NotesWorkspaceView: View {
                             sourceModeActive: Bool) -> some View {
         let mirrored = floatingNotes.isOpen(note.id)
         return VStack(spacing: 0) {
-            HStack(spacing: 14) {
+            HStack(spacing: 8) {
                 if compact {
-                    Button { detailOnly = false } label: { Image(systemName: "chevron.left").foregroundStyle(WFColors.secondaryText) }
-                        .hoverTip("返回笔记列表")
+                    Button { detailOnly = false } label: {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(WFColors.secondaryText)
+                            .frame(width: 26, height: 26)
+                            .contentShape(Rectangle())
+                            .rowHoverBackground(selected: false, cornerRadius: 6)
+                    }
+                    .buttonStyle(.plain)
+                    .hoverTip("返回笔记列表")
                 }
                 if trash {
                     Label("已删除", systemImage: "trash").foregroundStyle(.secondary)
                 } else {
-                    HStack(spacing: 8) {
+                    if environment.notesImmersive {
+                        Button {
+                            withAnimation(.easeOut(duration: 0.16)) {
+                                environment.notesImmersive = false
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.down.right.and.arrow.up.left")
+                                    .font(.system(size: 11, weight: .medium))
+                                Text("退出沉浸")
+                                    .font(WFType.caption)
+                            }
+                            .foregroundStyle(WFColors.accent)
+                            .padding(.horizontal, 8)
+                            .frame(height: 24)
+                            .background(WFColors.selection, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .hoverTip("退出沉浸写作（⌘⇧F）")
+                        .accessibilityLabel("退出沉浸写作")
+                    }
+                    HStack(spacing: 2) {
                         Button { environment.moveNoteVisit(by: -1) } label: {
-                            Image(systemName: "chevron.left").foregroundStyle(WFColors.secondaryText)
+                            Image(systemName: "chevron.left")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(visits.canGoBack ? WFColors.secondaryText : WFColors.tertiaryText.opacity(0.42))
+                                .frame(width: 26, height: 26)
+                                .contentShape(Rectangle())
+                                .rowHoverBackground(selected: false, cornerRadius: 6)
                         }
-                            .disabled(!visits.canGoBack).hoverTip("上一篇笔记").accessibilityLabel("上一篇笔记")
+                        .buttonStyle(.plain)
+                        .disabled(!visits.canGoBack)
+                        .hoverTip("上一篇笔记（⌘[）")
+                        .accessibilityLabel("上一篇笔记")
                         Button { environment.moveNoteVisit(by: 1) } label: {
-                            Image(systemName: "chevron.right").foregroundStyle(WFColors.secondaryText)
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(visits.canGoForward ? WFColors.secondaryText : WFColors.tertiaryText.opacity(0.42))
+                                .frame(width: 26, height: 26)
+                                .contentShape(Rectangle())
+                                .rowHoverBackground(selected: false, cornerRadius: 6)
                         }
-                            .disabled(!visits.canGoForward).hoverTip("下一篇笔记").accessibilityLabel("下一篇笔记")
+                        .buttonStyle(.plain)
+                        .disabled(!visits.canGoForward)
+                        .hoverTip("下一篇笔记（⌘]）")
+                        .accessibilityLabel("下一篇笔记")
                     }
                     .fixedSize()
-                    Text(notes.folderPath(named: note.folder).joined(separator: " › "))
-                        .font(WFType.supporting).foregroundStyle(.secondary).lineLimit(1)
+                    BusinessMenu(width: PopupMetrics.menuWidthCompact, title: "移动到文件夹") {
+                        BusinessMenuOption(NoteFolderTree.unfiledName,
+                                           selected: note.folder == NoteFolderTree.unfiledName,
+                                           symbol: "tray") {
+                            notes.moveNoteToFolder(note.id, named: NoteFolderTree.unfiledName)
+                        }
+                        if !notes.folderNodes.isEmpty { Divider() }
+                        ForEach(notes.folderNodes) { folder in
+                            BusinessMenuOption(String(repeating: "  ", count: min(folder.depth, 5)) + folder.name,
+                                               selected: note.folder == folder.name,
+                                               symbol: "folder") {
+                                notes.moveNoteToFolder(note.id, named: folder.name)
+                                notes.expandAncestors(ofFolderNamed: folder.name)
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(notes.folderPath(named: note.folder).joined(separator: " › "))
+                                .font(WFType.supporting)
+                                .foregroundStyle(WFColors.secondaryText)
+                                .lineLimit(1)
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 8.5, weight: .semibold))
+                                .foregroundStyle(WFColors.tertiaryText)
+                        }
+                        .padding(.horizontal, 6)
+                        .frame(height: 24)
+                        .contentShape(Rectangle())
+                        .rowHoverBackground(selected: false, cornerRadius: 6)
+                    }
+                    .fixedSize()
+                    .hoverTip("点击切换所属文件夹")
+                    .accessibilityLabel("所属文件夹：\(notes.folderPath(named: note.folder).joined(separator: " › "))")
                 }
                 Spacer()
                 if trash {
@@ -126,60 +210,101 @@ struct NotesWorkspaceView: View {
                     Button(role: .destructive) { purgeID = note.id } label: { Image(systemName: "trash.slash") }
                         .hoverTip("永久删除笔记")
                 } else {
-                    NoteStarButton(note: note)
-                    let toggleReadingSettings = { readingSettingsVisible.toggle() }
-                    Button(action: toggleReadingSettings) {
-                        Text("Aa").foregroundStyle(WFColors.secondaryText)
-                            .frame(minWidth: 24, minHeight: 26)
-                            .contentShape(Rectangle())
-                    }
+                    if sourceModeActive {
+                        Button { host.performEditorCommand("source") } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "doc.richtext")
+                                    .font(.system(size: 11, weight: .medium))
+                                Text("返回编辑")
+                                    .font(WFType.caption)
+                            }
+                            .foregroundStyle(WFColors.accent)
+                            .padding(.horizontal, 8)
+                            .frame(height: 24)
+                            .background(WFColors.selection, in: Capsule())
+                        }
                         .buttonStyle(.plain)
-                        .firstMouseAction(toggleReadingSettings)
-                        .hoverTip("阅读排版")
-                        .accessibilityLabel("阅读排版")
+                        .hoverTip("退出 Markdown 源码模式（⌘/）")
+                        .accessibilityLabel("返回笔记编辑")
+                    }
+                    NoteLinkedTasksPill(noteID: note.id, tasks: environment.taskWorkspace, isPresented: $linkedTasksVisible)
+                    HStack(spacing: 4) {
+                        NoteStarButton(note: note)
+                        Button {
+                            if mirrored { floatingNotes.bringToFront(noteID: note.id) }
+                            else { floatingNotes.open(noteID: note.id) }
+                        } label: {
+                            Image(systemName: "rectangle.on.rectangle")
+                                .font(.system(size: 13.5, weight: .regular))
+                                .foregroundStyle(mirrored ? WFColors.accent : WFColors.secondaryText)
+                                .frame(width: 28, height: 28)
+                                .contentShape(Rectangle())
+                                .rowHoverBackground(selected: mirrored, cornerRadius: 7)
+                        }
+                        .buttonStyle(.plain)
+                        .hoverTip(mirrored ? "切到独立浮窗" : "打开独立浮窗")
+                        .accessibilityLabel(mirrored ? "切到独立浮窗" : "打开独立浮窗")
+                        Button { notes.aiPaneVisible.toggle() } label: {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 13.5, weight: .regular))
+                                .foregroundStyle(notes.aiPaneVisible && !mirrored ? WFColors.accent : WFColors.secondaryText)
+                                .frame(width: 28, height: 28)
+                                .contentShape(Rectangle())
+                                .rowHoverBackground(selected: notes.aiPaneVisible && !mirrored, cornerRadius: 7)
+                        }
+                        .buttonStyle(.plain)
+                        .hoverTip(notes.aiPaneVisible ? "关闭 AI 助手" : "打开 AI 助手")
+                        .accessibilityIdentifier("note.ai")
+                        .workflowActionAnchor("note.ai")
+                        .disabled(mirrored)
+                        BusinessMenu(title: "更多笔记操作") {
+                            BusinessMenuOption("阅读排版…", symbol: "textformat.size") {
+                                readingSettingsVisible = true
+                            }
+                            BusinessMenu("大纲", systemImage: "list.bullet.indent") {
+                                ForEach(NoteOutlineMode.allCases, id: \.self) { item in
+                                    BusinessMenuOption(item.label, selected: outlineMode == item, symbol: item.symbol) {
+                                        outlineMode = item
+                                    }
+                                }
+                            }
+                            BusinessMenuOption(sourceModeActive ? "返回笔记编辑" : "Markdown 源码", symbol: "chevron.left.forwardslash.chevron.right") {
+                                host.performEditorCommand("source")
+                            }.disabled(mirrored)
+                            Divider()
+                            BusinessMenuOption("复制笔记正文", symbol: "doc.on.doc") {
+                                environment.copyTipTapNoteBody(note, from: host)
+                            }
+                            BusinessMenu("导出笔记", systemImage: "square.and.arrow.up") {
+                                ForEach(TipTapNoteExportFormat.allCases, id: \.self) { format in
+                                    BusinessMenuOption(format.menuTitle) { environment.exportTipTapNote(note, as: format, from: host) }
+                                }
+                            }
+                            Divider()
+                            BusinessMenuOption("版本历史…", symbol: "clock.arrow.circlepath") { environment.showNoteHistory(note.id) }
+                            BusinessMenuOption("保存快照", symbol: "bookmark") { environment.saveManualNoteSnapshot(note.id) }
+                            Divider()
+                            BusinessMenuOption("移到垃圾桶", symbol: "trash", color: .red) {
+                                environment.trashTipTapNote(note.id); detailOnly = false
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis")
+                                .font(.system(size: 13.5, weight: .regular))
+                                .foregroundStyle(readingSettingsVisible ? WFColors.accent : WFColors.secondaryText)
+                                .frame(width: 28, height: 28)
+                                .contentShape(Rectangle())
+                                .rowHoverBackground(selected: readingSettingsVisible, cornerRadius: 7)
+                        }
+                        .fixedSize()
+                        .hoverTip("更多笔记操作")
+                        .accessibilityLabel("更多笔记操作")
                         .workflowActionAnchor("note.readingSettings")
                         .propertyPanelTrigger("note.readingSettings")
-                    NoteOutlineMenu(mode: $outlineMode)
-                    Button { notes.aiPaneVisible.toggle() } label: {
-                        Image(systemName: "sparkles")
-                            .foregroundStyle(notes.aiPaneVisible && !mirrored ? WFColors.accent : WFColors.secondaryText)
                     }
-                    .hoverTip(notes.aiPaneVisible ? "关闭 AI 助手" : "打开 AI 助手")
-                    .accessibilityIdentifier("note.ai")
-                    .workflowActionAnchor("note.ai")
-                    .disabled(mirrored)
-                    BusinessMenu(title: "更多笔记操作") {
-                        BusinessMenuOption(sourceModeActive ? "返回笔记编辑" : "Markdown 源码", symbol: "chevron.left.forwardslash.chevron.right") {
-                            host.performEditorCommand("source")
-                        }.disabled(mirrored)
-                        BusinessMenuOption("打开独立浮窗", symbol: "rectangle.on.rectangle") { floatingNotes.open(noteID: note.id) }
-                            .disabled(mirrored)
-                        BusinessMenu("导出笔记", systemImage: "square.and.arrow.up") {
-                            ForEach(TipTapNoteExportFormat.allCases, id: \.self) { format in
-                                BusinessMenuOption(format.menuTitle) { environment.exportTipTapNote(note, as: format, from: host) }
-                            }
-                        }
-                        Divider()
-                        BusinessMenuOption("版本历史…", symbol: "clock.arrow.circlepath") { environment.showNoteHistory(note.id) }
-                        BusinessMenuOption("保存快照") { environment.saveManualNoteSnapshot(note.id) }
-                        Divider()
-                        BusinessMenuOption("复制笔记正文") {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(notePlainTextBody(note.document), forType: .string)
-                        }
-                        Divider()
-                        BusinessMenuOption("移到垃圾桶", symbol: "trash", color: .red) {
-                            environment.trashTipTapNote(note.id); detailOnly = false
-                        }
-                    } label: {
-                        Image(systemName: "ellipsis").foregroundStyle(WFColors.secondaryText).frame(width: 24, height: 24)
-                    }
-                        .fixedSize()
-                        .accessibilityLabel("更多笔记操作")
                 }
             }
             .buttonStyle(.borderless)
-            .padding(.horizontal, 16)
+            .padding(.horizontal, 14)
             .frame(height: 43)
             Divider()
             if mirrored {
@@ -243,68 +368,27 @@ struct NotesWorkspaceView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .anchoredPropertyPanel(isPresented: $readingSettingsVisible, trigger: "note.readingSettings",
                                width: PopupMetrics.noteReadingSettingsWidth, title: "阅读排版") {
-            readingSettings
+            NoteReadingSettingsPanel(readingWidth: $readingWidth, readingSize: $readingSize,
+                                     readingFont: $readingFont, formatToolbarVisible: $formatToolbarVisible,
+                                     immersive: $environment.notesImmersive, focusMode: $focusMode,
+                                     typewriter: $typewriter, showsWidthAndImmersive: true)
+        }
+        .anchoredPropertyPanel(isPresented: $linkedTasksVisible, trigger: "note.linkedTasks",
+                               width: 296, title: "关联待办") {
+            NoteLinkedTasksPanel(noteID: note.id, tasks: environment.taskWorkspace) { taskID in
+                linkedTasksVisible = false
+                environment.openTask(taskID)
+            }
         }
         .background { WorkfollowReadingSurface() }
     }
 
-    private var readingSettings: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("页面排版").font(WFType.supporting.weight(.semibold))
-                readingPicker("画布宽度", selection: $readingWidth) {
-                    Text("标准").tag("standard")
-                    Text("宽屏").tag("wide")
-                    Text("撑满").tag("full")
-                }
-                readingPicker("正文字号", selection: $readingSize) {
-                    Text("紧凑").tag("compact")
-                    Text("标准").tag("standard")
-                    Text("舒适").tag("comfortable")
-                }
-                readingPicker("字体", selection: $readingFont) {
-                    Text("系统").tag("system")
-                    Text("衬线").tag("serif")
-                    Text("等宽").tag("mono")
-                }
-            }
-            Divider()
-            VStack(alignment: .leading, spacing: 7) {
-                Text("写作模式").font(WFType.supporting.weight(.semibold))
-                readingToggle("格式工具栏", icon: "textformat", isOn: $formatToolbarVisible)
-                readingToggle("沉浸写作", icon: "rectangle.center.inset.filled", isOn: $environment.notesImmersive)
-                readingToggle("段落聚焦", icon: "scope", isOn: $focusMode)
-                readingToggle("打字机居中", icon: "text.aligncenter", isOn: $typewriter)
-            }
-        }
-        .padding(15)
+    private func recordVisibleNoteVisit(_ note: Note?) {
+        guard !trash, let note, note.deletedAt == nil else { return }
+        notes.visitHistory.select(note.id)
     }
 
-    private func readingPicker<Options: View>(_ title: String, selection: Binding<String>,
-                                              @ViewBuilder options: () -> Options) -> some View {
-        HStack(spacing: 10) {
-            Text(title).font(WFType.supporting).foregroundStyle(.secondary)
-                .frame(width: 64, alignment: .leading)
-                .accessibilityHidden(true)
-            Picker(title, selection: selection, content: options)
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(maxWidth: .infinity)
-        }
-    }
 
-    private func readingToggle(_ title: String, icon: String, isOn: Binding<Bool>) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: icon).foregroundStyle(.secondary).frame(width: 16)
-                .accessibilityHidden(true)
-            Text(title).font(WFType.supporting).accessibilityHidden(true)
-            Spacer()
-            Toggle(title, isOn: isOn)
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .controlSize(.small)
-        }
-    }
 
     private func listDivider(width: CGFloat, maximum: CGFloat) -> some View {
         Rectangle().fill(WFColors.border).frame(width: WFMetrics.divider)
@@ -327,4 +411,258 @@ private struct TipTapNoteDetail<Content: View>: View {
     @ViewBuilder let content: (Bool) -> Content
 
     var body: some View { content(commandState.value.source) }
+}
+
+struct NoteReadingSettingsPanel: View {
+    @Binding var readingWidth: String
+    @Binding var readingSize: String
+    @Binding var readingFont: String
+    @Binding var formatToolbarVisible: Bool
+    @Binding var immersive: Bool
+    @Binding var focusMode: Bool
+    @Binding var typewriter: Bool
+    var showsWidthAndImmersive: Bool = true
+
+    private struct ReadingSegmentChoice: Identifiable {
+        let id: String
+        let title: String
+        var fontDesign: Font.Design = .default
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("页面排版")
+                    .font(WFType.captionStrong)
+                    .foregroundStyle(WFColors.tertiaryText)
+                    .padding(.horizontal, 4)
+                if showsWidthAndImmersive {
+                    readingSegmentRow("画布宽度", selection: $readingWidth, choices: [
+                        .init(id: "standard", title: "标准"),
+                        .init(id: "wide", title: "宽屏"),
+                        .init(id: "full", title: "撑满"),
+                    ])
+                }
+                readingSegmentRow("正文字号", selection: $readingSize, choices: [
+                    .init(id: "compact", title: "紧凑"),
+                    .init(id: "standard", title: "标准"),
+                    .init(id: "comfortable", title: "舒适"),
+                ])
+                readingSegmentRow("字体", selection: $readingFont, choices: [
+                    .init(id: "system", title: "系统", fontDesign: .default),
+                    .init(id: "serif", title: "衬线", fontDesign: .serif),
+                    .init(id: "mono", title: "等宽", fontDesign: .monospaced),
+                ])
+            }
+            Divider()
+            VStack(alignment: .leading, spacing: 2) {
+                Text("写作模式")
+                    .font(WFType.captionStrong)
+                    .foregroundStyle(WFColors.tertiaryText)
+                    .padding(.horizontal, 4)
+                    .padding(.bottom, 4)
+                readingToggle("格式工具栏", icon: "textformat", isOn: $formatToolbarVisible)
+                if showsWidthAndImmersive {
+                    readingToggle("沉浸写作", icon: "rectangle.center.inset.filled", isOn: $immersive)
+                }
+                readingToggle("段落聚焦", icon: "scope", isOn: $focusMode)
+                readingToggle("打字机居中", icon: "text.aligncenter", isOn: $typewriter)
+            }
+        }
+        .padding(14)
+    }
+
+    private func readingSegmentRow(_ title: String, selection: Binding<String>,
+                                   choices: [ReadingSegmentChoice]) -> some View {
+        HStack(spacing: 10) {
+            Text(title)
+                .font(WFType.supporting)
+                .foregroundStyle(WFColors.secondaryText)
+                .frame(width: 56, alignment: .leading)
+                .padding(.leading, 4)
+                .accessibilityHidden(true)
+            HStack(spacing: 2) {
+                ForEach(choices) { choice in
+                    let active = selection.wrappedValue == choice.id
+                    Button {
+                        withAnimation(.easeOut(duration: 0.14)) {
+                            selection.wrappedValue = choice.id
+                        }
+                    } label: {
+                        Text(choice.title)
+                            .font(.system(size: 12, weight: active ? .medium : .regular, design: choice.fontDesign))
+                            .foregroundStyle(active ? WFColors.accent : WFColors.secondaryText)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 24)
+                            .background {
+                                if active {
+                                    RoundedRectangle(cornerRadius: 5.5)
+                                        .fill(WFColors.content)
+                                        .overlay {
+                                            RoundedRectangle(cornerRadius: 5.5)
+                                                .strokeBorder(WFColors.border, lineWidth: 0.5)
+                                        }
+                                        .shadow(color: Color.black.opacity(0.06), radius: 1.5, y: 0.5)
+                                }
+                            }
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("\(title)：\(choice.title)")
+                    .accessibilityAddTraits(active ? .isSelected : [])
+                }
+            }
+            .padding(2)
+            .background(WFColors.quickAddIdleFill, in: RoundedRectangle(cornerRadius: 7.5))
+        }
+    }
+
+    private func readingToggle(_ title: String, icon: String, isOn: Binding<Bool>) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: icon)
+                .font(.system(size: 13, weight: .regular))
+                .foregroundStyle(isOn.wrappedValue ? WFColors.accent : WFColors.secondaryText)
+                .frame(width: 18)
+                .accessibilityHidden(true)
+            Text(title)
+                .font(WFType.supporting)
+                .foregroundStyle(WFColors.text)
+                .accessibilityHidden(true)
+            Spacer()
+            Toggle(title, isOn: isOn)
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+        }
+        .padding(.horizontal, 6)
+        .frame(height: 30)
+        .rowHoverBackground(selected: false, cornerRadius: 6)
+    }
+}
+
+struct NoteLinkedTasksPill: View {
+    let noteID: UUID
+    @ObservedObject var tasks: TaskWorkspaceModel
+    @Binding var isPresented: Bool
+
+    private var linked: [Task] {
+        tasks.tasks(fromNote: noteID)
+            .filter { $0.deletedAt == nil && !$0.isNoteTask && !$0.isConverted }
+    }
+
+    var body: some View {
+        let items = linked
+        if !items.isEmpty {
+            let doneCount = items.filter(\.isClosed).count
+            let allDone = doneCount == items.count
+            Button { isPresented.toggle() } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: allDone ? "checkmark.circle.fill" : "checklist")
+                        .font(.system(size: 11, weight: .medium))
+                    Text("\(doneCount)/\(items.count)")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .monospacedDigit()
+                }
+                .foregroundStyle(isPresented || allDone ? WFColors.accent : WFColors.secondaryText)
+                .padding(.horizontal, 8)
+                .frame(height: 24)
+                .background(isPresented ? WFColors.selection : WFColors.quickAddIdleFill, in: Capsule())
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .propertyPanelTrigger("note.linkedTasks")
+            .hoverTip("关联待办（已完成 \(doneCount)/\(items.count)）")
+            .accessibilityLabel("关联待办，已完成 \(doneCount) / \(items.count)")
+        }
+    }
+}
+
+struct NoteLinkedTasksPanel: View {
+    let noteID: UUID
+    @ObservedObject var tasks: TaskWorkspaceModel
+    let onOpenTask: (UUID) -> Void
+
+    private var linked: [Task] {
+        tasks.tasks(fromNote: noteID)
+            .filter { $0.deletedAt == nil && !$0.isNoteTask && !$0.isConverted }
+    }
+
+    var body: some View {
+        let items = linked
+        let doneCount = items.filter(\.isClosed).count
+        let now = tasks.clock()
+        let calendar = tasks.calendar
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("关联待办")
+                    .font(WFType.captionStrong)
+                    .foregroundStyle(WFColors.text)
+                Spacer()
+                Text("已完成 \(doneCount)/\(items.count)")
+                    .font(WFType.caption)
+                    .foregroundStyle(WFColors.tertiaryText)
+                    .monospacedDigit()
+            }
+            .padding(.horizontal, 4)
+            Divider()
+            if items.isEmpty {
+                Text("暂无关联待办")
+                    .font(WFType.supporting)
+                    .foregroundStyle(WFColors.secondaryText)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 12)
+            } else {
+                ScrollView {
+                    VStack(spacing: 2) {
+                        ForEach(items) { task in
+                            HStack(spacing: 8) {
+                                Button {
+                                    _ = tasks.changeStatus(task)
+                                } label: {
+                                    Image(systemName: task.isClosed ? "checkmark.circle.fill" : "circle")
+                                        .font(.system(size: 14))
+                                        .foregroundStyle(task.isClosed ? WFColors.accent : WFColors.tertiaryText)
+                                        .frame(width: 20, height: 20)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .hoverTip(task.isClosed ? "标为未完成" : "完成待办")
+
+                                Button {
+                                    onOpenTask(task.id)
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Text(task.title.isEmpty ? "无标题待办" : task.title)
+                                            .font(WFType.supporting)
+                                            .foregroundStyle(task.isClosed ? WFColors.tertiaryText : WFColors.text)
+                                            .strikethrough(task.isClosed)
+                                            .lineLimit(1)
+                                        Spacer(minLength: 4)
+                                        if let due = task.schedule.dueAt {
+                                            let overdue = !task.isClosed
+                                                && calendar.startOfDay(for: due) < calendar.startOfDay(for: now)
+                                            Text(TaskDateLabel.text(due, hasTime: task.schedule.hasTime, now: now, calendar: calendar))
+                                                .font(.system(size: 11))
+                                                .foregroundStyle(overdue ? WFColors.danger : WFColors.tertiaryText)
+                                                .lineLimit(1)
+                                        }
+                                        Image(systemName: "arrow.up.right")
+                                            .font(.system(size: 10, weight: .medium))
+                                            .foregroundStyle(WFColors.tertiaryText)
+                                    }
+                                    .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.horizontal, 6)
+                            .rowHoverBackground(selected: false, cornerRadius: 6)
+                        }
+                    }
+                }
+                .frame(maxHeight: 260)
+            }
+        }
+        .padding(12)
+    }
 }

@@ -7,13 +7,15 @@ struct TipTapFormattingPaletteCard: View {
     let palette: [TipTapFormattingThemeColor]
     let onPick: (TipTapFormattingColor?) -> Void
     @ObservedObject private var recents = TipTapRecentFormattingColors.shared
+    @State private var hoveredID: String?
+    @State private var hoveredName: String?
     private let columns = Array(repeating: GridItem(.flexible(), spacing: 4), count: 10)
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             let recent = recents.colors(for: axis)
             if !recent.isEmpty {
-                section("最近使用") {
+                section("最近使用", trailing: hoveredName) {
                     HStack(spacing: 4) {
                         ForEach(Array(recent.enumerated()), id: \.offset) { index, color in
                             swatch(color, name: name(for: color), id: "recent.\(index)", width: 22)
@@ -21,7 +23,7 @@ struct TipTapFormattingPaletteCard: View {
                     }
                 }
             }
-            section("主题自适应") {
+            section("主题自适应", trailing: recent.isEmpty ? hoveredName : nil) {
                 HStack(spacing: 4) {
                     swatch(nil, name: axis == .ink ? "恢复默认文字颜色" : "清除背景高亮", id: "default", width: 18)
                     ForEach(palette) { tone in
@@ -40,9 +42,20 @@ struct TipTapFormattingPaletteCard: View {
         .padding(12)
     }
 
-    private func section<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+    private func section<Content: View>(_ title: String, trailing: String? = nil,
+                                        @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 5) {
-            Text(title).font(WFType.supporting).foregroundStyle(WFColors.secondaryText)
+            HStack(spacing: 6) {
+                Text(title).font(WFType.supporting).foregroundStyle(WFColors.secondaryText)
+                Spacer(minLength: 4)
+                if let trailing {
+                    Text(trailing)
+                        .font(WFType.caption)
+                        .foregroundStyle(WFColors.accent)
+                        .lineLimit(1)
+                        .transition(.opacity)
+                }
+            }
             content()
         }
     }
@@ -51,6 +64,7 @@ struct TipTapFormattingPaletteCard: View {
         let color = choice.flatMap { Self.color(for: $0, axis: axis, palette: palette) }
         let inkTone = axis == .ink && choice?.tone != nil
         let selected = self.selected == choice
+        let hovered = hoveredID == id
         let anchor = "editor.format.palette.\(axis.rawValue).\(id)"
         return Button { onPick(choice) } label: {
             RoundedRectangle(cornerRadius: 4)
@@ -72,12 +86,26 @@ struct TipTapFormattingPaletteCard: View {
                 }
                 .overlay {
                     RoundedRectangle(cornerRadius: 4)
-                        .strokeBorder(selected ? WFColors.accent : WFColors.border, lineWidth: selected ? 1.5 : 0.5)
+                        .strokeBorder(selected ? WFColors.accent : hovered ? WFColors.accent.opacity(0.85) : WFColors.border,
+                                      lineWidth: (selected || hovered) ? 1.5 : 0.5)
                 }
                 .frame(width: width, height: 19)
+                .scaleEffect(hovered ? 1.14 : 1.0)
+                .shadow(color: hovered ? Color.black.opacity(0.16) : .clear, radius: 2.5, y: 1)
+                .animation(.easeOut(duration: 0.1), value: hovered)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .zIndex(hovered ? 1 : 0)
+        .onHover { inside in
+            if inside {
+                hoveredID = id
+                hoveredName = name
+            } else if hoveredID == id {
+                hoveredID = nil
+                hoveredName = nil
+            }
+        }
         .accessibilityLabel(name)
         .accessibilityAddTraits(selected ? .isSelected : [])
         .accessibilityIdentifier(anchor)

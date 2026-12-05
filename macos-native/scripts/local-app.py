@@ -104,13 +104,75 @@ def validate(app):
     return value
 
 
-def require_quit(app):
+def _app_executable(app):
+    return app / "Contents/MacOS" / info(app).get("CFBundleExecutable", "WorkFollow")
+
+
+def _is_app_running(executable):
+    processes = subprocess.run(["/bin/ps", "-axo", "comm="], capture_output=True, text=True, check=True)
+    return str(executable) in {line.strip() for line in processes.stdout.splitlines()}
+
+
+def _app_pids(executable):
+    expected = str(executable)
+    processes = subprocess.run(["/bin/ps", "-axo", "pid=,comm="], capture_output=True, text=True, check=True)
+    rows = (line.strip().split(None, 1) for line in processes.stdout.splitlines())
+    return [int(row[0]) for row in rows if len(row) == 2 and row[1] == expected]
+
+
+def _wait_until_exited(executable, timeout, poll_interval=0.2):
+    deadline = time.monotonic() + timeout
+    while _is_app_running(executable):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(poll_interval)
+    return True
+
+
+def require_quit(app, graceful_timeout=5.0, term_timeout=3.0, kill_timeout=2.0, poll_interval=0.2):
     if not app.exists():
         return
-    executable = app / "Contents/MacOS" / info(app).get("CFBundleExecutable", "WorkFollow")
-    processes = subprocess.run(["/bin/ps", "-axo", "comm="], capture_output=True, text=True, check=True)
-    if str(executable) in {line.strip() for line in processes.stdout.splitlines()}:
-        raise AppError("请先在 WorkFollow 菜单中退出应用，等待保存完成，再更新或回退。")
+    executable = _app_executable(app)
+    if not _is_app_running(executable):
+        return
+    print(f"检测到应用正在运行，正在自动退出：{app}")
+    graceful_sent = False
+    try:
+        result = subprocess.run(
+            ["/usr/bin/osascript", "-e", "on run argv",
+             "-e", "tell application (item 1 of argv) to quit", "-e", "end run", str(app)],
+            capture_output=True, text=True, timeout=graceful_timeout,
+        )
+        graceful_sent = result.returncode == 0
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+    if graceful_sent and _wait_until_exited(executable, graceful_timeout, poll_interval=poll_interval):
+        return
+    if not _is_app_running(executable):
+        return
+    for pid in _app_pids(executable):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    if _wait_until_exited(executable, term_timeout, poll_interval=poll_interval):
+        return
+    for pid in _app_pids(executable):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    if _wait_until_exited(executable, kill_timeout, poll_interval=poll_interval):
+        return
+    raise AppError("无法自动退出正在运行的 WorkFollow，请手动退出后再重试。")
+
+
+def launch_app(app):
+    result = subprocess.run(["/usr/bin/open", str(app)], capture_output=True, text=True)
+    if result.returncode:
+        detail = result.stderr.strip()
+        raise AppError(f"应用已更新，但启动失败：{detail or app}")
+    print(f"已启动应用：{app}")
 
 
 def widget_processes(app):
@@ -470,49 +532,6 @@ def prune_release(dist, history, current_build, keep=3):
             path.unlink()
 
 
-def release(args, destination, backup):
-    """发布流程：先像 update 一样给本机装上（狗粮），再产出 dist 发布目录。"""
-    number = args.build_number or next_build(destination)
-    if args.clean_build:
-        archived = archive_derived_data()
-        if archived:
-            print(f"已归档构建缓存：{archived}")
-    require_quit(destination)
-    dist = args.dist_dir.expanduser().absolute()
-    with tempfile.TemporaryDirectory(prefix="workfollow-daily-") as folder:
-        package = build(Path(folder) / "WorkFollow.app", number, args.signing_identity)
-        status(install(package, destination, backup))
-    manifest = publish_release(dist, destination, args.notes)
-    hot = manifest["packages"]["hot"]
-    print(f"发布目录：{dist}")
-    print(f"全量包：{manifest['packages']['full']['file']} "
-          f"({manifest['packages']['full']['bytes'] // (1024 * 1024)}M)")
-    if hot:
-        print(f"热更包：{hot['file']}（{hot['bytes'] // (1024 * 1024)}M，"
-              f"{len(hot['files'])} 个文件，基于 build {hot['fromBuild']}）")
-    else:
-        print("热更包：无（首次发布或内容无差异）")
-    print(f"清单：{dist / 'manifest.json'}")
-
-
-def prune_release(dist, history, current_build, keep=3):
-    """history 只留最近 keep 版状态；zip 按 build 号裁剪，同步目录别越攒越大。"""
-    states = []
-    for path in history.glob("state-*.json"):
-        try:
-            states.append(json.loads(path.read_text()))
-        except (OSError, json.JSONDecodeError):
-            continue
-    states.sort(key=lambda state: state.get("build", 0), reverse=True)
-    for state in states[keep:]:
-        (history / f"state-{state.get('version')}-{state.get('build')}.json").unlink()
-    keep_builds = {state.get("build") for state in states[:keep]} | {current_build}
-    for path in list(dist.glob("WorkFollow-*-full.zip")) + list(dist.glob("WorkFollow-*-hot.zip")):
-        match = re.fullmatch(r"WorkFollow-.*-(\d+)-(full|hot)\.zip", path.name)
-        if match and int(match.group(1)) not in keep_builds:
-            path.unlink()
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["build", "install", "update", "release", "rollback", "status"])
@@ -527,6 +546,7 @@ def main():
     parser.add_argument("--dist-dir", type=Path, default=PROJECT.parent / "dist",
                         help="发布目录（放进同步盘或手动拷到另一台电脑）")
     parser.add_argument("--notes", help="本次更新的说明，会出现在另一台电脑的更新提示里")
+    parser.add_argument("--no-launch", action="store_true", help="安装或更新完成后不自动启动应用")
     args = parser.parse_args()
     destination = args.destination.expanduser().absolute()
     backup = args.backup_dir.expanduser().absolute()
@@ -535,12 +555,18 @@ def main():
             status(destination)
         elif args.command == "rollback":
             status(install(backup / "WorkFollow.app", destination, backup))
+            if not args.no_launch:
+                launch_app(destination)
         elif args.command == "install":
             if args.source is None:
                 parser.error("install 需要指定 .app 路径")
             status(install(args.source.expanduser().absolute(), destination, backup))
+            if not args.no_launch:
+                launch_app(destination)
         elif args.command == "release":
             release(args, destination, backup)
+            if not args.no_launch:
+                launch_app(destination)
         else:
             number = args.build_number or next_build(destination)
             if args.clean_build:
@@ -552,6 +578,8 @@ def main():
                 with tempfile.TemporaryDirectory(prefix="workfollow-daily-") as folder:
                     package = build(Path(folder) / "WorkFollow.app", number, args.signing_identity)
                     status(install(package, destination, backup))
+                if not args.no_launch:
+                    launch_app(destination)
             else:
                 output = args.output.expanduser().absolute()
                 if output == destination:

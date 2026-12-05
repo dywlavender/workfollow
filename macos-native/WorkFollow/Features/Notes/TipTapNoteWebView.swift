@@ -96,23 +96,36 @@ enum NoteOutlineMode: String, CaseIterable {
         case .fixed: "固定展开"
         }
     }
+
+    var symbol: String {
+        switch self {
+        case .off: "eye.slash"
+        case .mini: "line.3.horizontal"
+        case .fixed: "sidebar.right"
+        }
+    }
 }
 
 struct NoteOutlineMenu: View {
     @Binding var mode: NoteOutlineMode
 
     var body: some View {
-        Menu {
-            Picker("大纲显示", selection: $mode) {
-                ForEach(NoteOutlineMode.allCases, id: \.self) { item in Text(item.label).tag(item) }
+        BusinessMenu(width: PopupMetrics.menuWidthCompact, title: "大纲显示") {
+            ForEach(NoteOutlineMode.allCases, id: \.self) { item in
+                BusinessMenuOption(item.label, selected: mode == item, symbol: item.symbol) {
+                    mode = item
+                }
             }
         } label: {
             Image(systemName: "list.bullet.indent")
+                .font(.system(size: 13.5, weight: .regular))
                 .foregroundStyle(mode == .fixed ? WFColors.accent : WFColors.secondaryText)
+                .frame(width: 28, height: 28)
+                .contentShape(Rectangle())
+                .rowHoverBackground(selected: mode == .fixed, cornerRadius: 7)
         }
-        .menuIndicator(.hidden)
         .fixedSize()
-        .hoverTip("大纲")
+        .hoverTip("大纲（\(mode.label)）")
         .accessibilityLabel("大纲")
         .accessibilityIdentifier("note.outline")
     }
@@ -199,6 +212,7 @@ final class TipTapNoteWebView: WKWebView, WKNavigationDelegate {
     private var pendingCapture: _Concurrency.Task<Void, Error>?
     private var relinquishedNotes: Set<UUID> = []
     private var yieldingEditing = false
+    private var switchingNote = false
     private var readOnlyOverride = false
     private var backlinkLoad: _Concurrency.Task<Void, Never>?
     private var search: SearchRevealRequest?
@@ -210,11 +224,16 @@ final class TipTapNoteWebView: WKWebView, WKNavigationDelegate {
     var onOpenWritingConversation: (() -> Void)?
     lazy var inlineWriting = TipTapInlineAI(editor: self)
     var makeTagPicker: ((UUID, @escaping () -> Void) -> AnyView?)?
+    var makeSelectionTaskPopover: ((String, @escaping (TaskQuickComposer.Draft) -> Void, @escaping () -> Void) -> AnyView)?
     var onFilterTag: ((String, UUID) -> Void)?
-    var onCreateTasks: ((String, UUID, UUID?) -> [String: String]?)?
+    var onCreateTasks: ((String, UUID, UUID?, TaskQuickComposer.Draft?) -> [String: String]?)?
+    var checklistReminderNotice: (() -> String?)?
     let noteFeedback = FeedbackCenter()
     private let tagPicker = AnchoredPropertyPanel<AnyView>.Coordinator()
     private let tagPickerAnchor = AnchoredPropertyPanel<AnyView>.AnchorView(frame: .zero)
+    private let selectionTaskPopover = AnchoredPropertyPanel<AnyView>.Coordinator()
+    private let selectionTaskAnchor = AnchoredPropertyPanel<AnyView>.AnchorView(frame: .zero)
+    private var checklistReminderPanel: ChecklistItemReminderPanel?
     var onCommandContextChanged: (() -> Void)?
     var onLeaveNote: ((UUID) -> Void)?
     let commandState: TipTapNoteCommandState
@@ -241,8 +260,8 @@ final class TipTapNoteWebView: WKWebView, WKNavigationDelegate {
         }
     }
 
-    var presentedNoteID: UUID? { isHidden ? nil : session?.id }
-    var activeToken: String? { isHidden ? nil : session?.token }
+    var presentedNoteID: UUID? { (isHidden || switchingNote) ? nil : session?.id }
+    var activeToken: String? { (isHidden || switchingNote) ? nil : session?.token }
     var permitsEditing: Bool {
         guard let id = presentedNoteID else { return false }
         return session?.readOnly == false && !writesSuspended && !yieldingEditing
@@ -370,7 +389,7 @@ final class TipTapNoteWebView: WKWebView, WKNavigationDelegate {
             presentation = next
             if ready, session?.id == note.id { callLater("presentation", next.payload) }
         }
-        if desired?.id != note.id { closeTagPicker() }
+        if desired?.id != note.id { closeTagPicker(); closeSelectionTaskPopover(); checklistReminderPanel?.dismiss() }
         desired = note
         self.readOnlyOverride = readOnlyOverride
         guard entry != nil else { issue("找不到笔记编辑器资源。"); return }
@@ -381,7 +400,8 @@ final class TipTapNoteWebView: WKWebView, WKNavigationDelegate {
             window?.makeFirstResponder(nil)
         }
         if changedNote {
-            isHidden = true
+            switchingNote = true
+            if session == nil { isHidden = true }
             backlinkLoad?.cancel()
             commandState.update { $0 = .init() }
         }
@@ -498,7 +518,8 @@ final class TipTapNoteWebView: WKWebView, WKNavigationDelegate {
     private func reconcile() {
         guard ready, transition == nil, pendingCapture == nil, let desired else { return }
         guard needsReconciliation(notes?.note(desired.id) ?? desired) else {
-            if isHidden {
+            if isHidden || switchingNote {
+                switchingNote = false
                 isHidden = false
                 issue(nil)
                 if let token = activeToken { loadBacklinks(token: token) }
@@ -558,6 +579,7 @@ final class TipTapNoteWebView: WKWebView, WKNavigationDelegate {
                     commandState.update { $0.source = false }
                     issue(nil)
                 }
+                switchingNote = false
                 isHidden = session?.id != self.desired?.id
                 if let token = activeToken, token != previousToken {
                     loadBacklinks(token: token)
@@ -567,6 +589,7 @@ final class TipTapNoteWebView: WKWebView, WKNavigationDelegate {
                 if previousToken == nil, surface == .floating, window?.isKeyWindow == true { focusEditor() }
             } catch {
                 guard !_Concurrency.Task.isCancelled else { return }
+                switchingNote = false
                 isHidden = session?.id != self.desired?.id
                 issue(error.localizedDescription)
             }
@@ -680,12 +703,19 @@ final class TipTapNoteWebView: WKWebView, WKNavigationDelegate {
             onWritingSelection?(body)
         case "aiInlineAction":
             inlineWriting.act(body)
+        case "openChecklistReminder":
+            guard let session, permitsEditing, body["token"] as? String == session.token else { return }
+            showChecklistReminder(body, noteID: session.id, token: session.token)
         case "createTasks":
             guard let session, permitsEditing, body["token"] as? String == session.token,
                   let text = body["text"] as? String, let request = body["request"] as? Int else { return }
             let blockID = (body["blockID"] as? String).flatMap(UUID.init(uuidString:))
-            let item = onCreateTasks?(text, session.id, blockID)
-            callLater("selectionTaskResult", ["token": session.token, "request": request, "item": item ?? [:]])
+            if let rect = body["rect"] as? [String: Double], makeSelectionTaskPopover != nil {
+                showSelectionTaskPopover(text: text, noteID: session.id, blockID: blockID, token: session.token, request: request, anchor: rect)
+            } else {
+                let item = onCreateTasks?(text, session.id, blockID, nil)
+                callLater("selectionTaskResult", ["token": session.token, "request": request, "item": item ?? [:]])
+            }
         case "searchLinks":
             guard let session, permitsEditing, let token = body["token"] as? String, token == session.token,
                   let request = body["request"] as? Int, let query = body["query"] as? String else { return }
@@ -926,6 +956,78 @@ final class TipTapNoteWebView: WKWebView, WKNavigationDelegate {
         tagPicker.close()
         tagPicker.root = AnyView(EmptyView())
         tagPickerAnchor.removeFromSuperview()
+    }
+
+    private func showSelectionTaskPopover(text: String, noteID: UUID, blockID: UUID?, token: String, request: Int, anchor: [String: Double]) {
+        guard window != nil else { return }
+        closeSelectionTaskPopover()
+        let close: () -> Void = { [weak self] in self?.closeSelectionTaskPopover() }
+        guard let content = makeSelectionTaskPopover?(text, { [weak self] draft in
+            close()
+            guard let self, self.activeToken == token else { return }
+            let item = self.onCreateTasks?(draft.title, noteID, blockID, draft)
+            self.callLater("selectionTaskResult", ["token": token, "request": request, "item": item ?? [:]])
+        }, close) else { return }
+        let top = anchor["y"] ?? 24
+        let height = anchor["height"] ?? 20
+        let rect = CGRect(x: anchor["x"] ?? 32, y: isFlipped ? top : bounds.height - top - height, width: max(anchor["width"] ?? 24, 16), height: height).intersection(bounds)
+        if hasEditorFocus { window?.makeFirstResponder(nil) }
+        selectionTaskAnchor.frame = rect.isEmpty ? bounds : rect
+        addSubview(selectionTaskAnchor)
+        selectionTaskPopover.anchor = selectionTaskAnchor
+        selectionTaskPopover.root = content
+        selectionTaskPopover.width = WFPlanningOverlayMetrics.composerWidth
+        selectionTaskPopover.title = "新建待办"
+        selectionTaskPopover.focusPolicy = .panel
+        selectionTaskPopover.dismiss = close
+        selectionTaskPopover.presented = true
+        selectionTaskPopover.update()
+        selectionTaskPopover.panel?.becomesKeyOnlyIfNeeded = false
+    }
+
+    private func closeSelectionTaskPopover() {
+        selectionTaskPopover.presented = false
+        selectionTaskPopover.close()
+        selectionTaskPopover.root = AnyView(EmptyView())
+        selectionTaskAnchor.removeFromSuperview()
+    }
+
+    private func showChecklistReminder(_ body: [String: Any], noteID: UUID, token: String) {
+        guard let id = (body["id"] as? String).flatMap(UUID.init(uuidString:)), let window,
+              let rect = body["rect"] as? [String: CGFloat], let x = rect["x"], let top = rect["y"],
+              let width = rect["width"], let height = rect["height"] else { return }
+        let anchor = window.convertToScreen(convert(NSRect(x: x, y: isFlipped ? top : bounds.height - top - height, width: width, height: height), to: nil))
+        _Concurrency.Task { @MainActor [weak self, weak window] in
+            guard let self, let window else { return }
+            try? await self.captureLatest()
+            guard self.activeToken == token, self.permitsEditing,
+                  let note = self.notes?.note(noteID),
+                  let document = try? note.document.materialized(),
+                  let block = document.blocks.first(where: { $0.id == id }) else { return }
+            self.checklistReminderPanel?.dismiss()
+            self.checklistReminderPanel = ChecklistItemReminderPanel(
+                anchor: anchor, owner: window, now: Date(), calendar: .current,
+                current: block.checklist?.reminderAt, notice: self.checklistReminderNotice?(),
+                onSelect: { [weak self] date in
+                    self?.applyChecklistReminder(id, date: date, token: token)
+                },
+                onDismiss: { [weak self] in self?.checklistReminderPanel = nil })
+        }
+    }
+
+    private func applyChecklistReminder(_ id: UUID, date: Date?, token: String) {
+        _Concurrency.Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                try await self.captureLatest()
+                guard self.activeToken == token, self.permitsEditing else { return }
+                let value: Any = date.map { $0.timeIntervalSinceReferenceDate as Any } ?? NSNull()
+                guard let updated = try await self.call("setTaskReminder", ["token": token, "id": id.uuidString, "reminderAt": value]) as? [String: Any] else { return }
+                try self.accept(updated)
+            } catch {
+                self.issue(error.localizedDescription)
+            }
+        }
     }
 
     func unwrapInlineTags(_ names: Set<String>, for id: UUID) {

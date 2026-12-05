@@ -58,10 +58,22 @@ final class AppEnvironment: ObservableObject {
         editor.onCommandContextChanged = { [weak self] in self?.tipTapNoteCommandRouter.refresh() }
         editor.onLeaveNote = { [weak self] id in self?.scheduleNoteSnapshot(id) }
         editor.makeTagPicker = { [weak self] id, close in self?.makeNoteTagPicker(for: id, close: close) }
+        editor.makeSelectionTaskPopover = { [weak self] text, confirm, cancel in
+            self?.makeNoteSelectionTaskPopover(initialText: text, onConfirm: confirm, onCancel: cancel) ?? AnyView(EmptyView())
+        }
+        editor.checklistReminderNotice = { [weak self] in self?.reminders.checklistReminderNotice }
         editor.onFilterTag = { [weak self] tag, id in self?.filterNotes(by: tag, from: id, floating: surface == .floating) }
-        editor.onCreateTasks = { [weak self, weak editor] text, noteID, blockID in
+        editor.onCreateTasks = { [weak self, weak editor] text, noteID, blockID, draft in
             guard let self, let note = notesWorkspace.note(noteID), note.deletedAt == nil else { return nil }
             let ids = taskWorkspace.createTasksFromSelection(text, noteID: noteID, blockID: blockID,
+                listName: draft?.listName,
+                schedule: draft?.schedule,
+                priority: draft?.priority ?? .none,
+                tags: draft?.tags ?? [],
+                reminder: draft?.reminder,
+                reminderOffsets: draft.flatMap { $0.reminderOffsets.isEmpty ? nil : $0.reminderOffsets },
+                repeatFrequency: draft?.frequency ?? .never,
+                recurrenceRule: draft?.recurrenceRule,
                 feedback: surface == .floating ? editor?.noteFeedback : feedback,
                 viewTask: { [weak self] id in
                     self?.openTask(id)

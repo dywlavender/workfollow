@@ -450,8 +450,12 @@ struct SummaryWorkspaceView: View {
                 do {
                     let data = try SummaryExportService.data(for: exportDocument, format: format)
                     try data.write(to: url, options: .atomic)
-                    environment.feedback.show(FeedbackEvent(kind: .success,
-                        message: "已导出 " + url.lastPathComponent))
+                    environment.feedback.show(FeedbackEvent(
+                        kind: .success,
+                        message: "已导出 " + url.lastPathComponent,
+                        destinationTitle: "在访达中显示",
+                        destinationAction: { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+                    ))
                 } catch {
                     let message = (error as? SummaryExportError) == .imageTooLong
                         ? error.localizedDescription

@@ -83,7 +83,12 @@ enum NoteExportService {
                 do {
                     let data = try data(for: refreshed?() ?? note, format: format)
                     try data.write(to: url, options: .atomic)
-                    feedback.show(FeedbackEvent(kind: .success, message: "已导出 " + url.lastPathComponent))
+                    feedback.show(FeedbackEvent(
+                        kind: .success,
+                        message: "已导出 " + url.lastPathComponent,
+                        destinationTitle: "在访达中显示",
+                        destinationAction: { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+                    ))
                 } catch {
                     feedback.show(FeedbackEvent(kind: .error, message: "导出失败：" + error.localizedDescription))
                 }

@@ -162,13 +162,29 @@ export function createMenus({ busy, noteActions, taskMode, allowsAI, taskCommand
     button.dataset.mark = symbol;
     bubble.append(button);
   }
+  const bubbleInk = menuButton('icon bubble-ink', '文字颜色', '', () => {
+    const attrs = editor.getAttributes('textStyle');
+    colors.open(bubbleInk.getBoundingClientRect(), [{
+      axis: 'ink',
+      label: '文字颜色',
+      allowHex: true,
+      currentTone: attrs?.tone || null,
+      currentHex: !attrs?.tone ? normalizeHex(attrs?.color) : null,
+      apply(choice) {
+        if (editor.isEditable && !busy()) applyInk(choice);
+        updateFormatStates();
+      },
+    }], { name: 'bubble-ink', recentActions: true });
+  }, '文字颜色');
+  bubbleInk.innerHTML = colorIndicator('ink');
+  bubbleInk.dataset.mark = 'textStyle';
   const bubbleHighlight = menuButton('icon bubble-highlight', '背景高亮', '',
     () => palette(bubbleHighlight, 'background', applyHighlight), '背景高亮（⌥⌘H）');
   bubbleHighlight.innerHTML = colorIndicator('highlight');
   bubbleHighlight.dataset.mark = 'highlight';
   const bubbleLink = iconButton('link', '添加链接', () => editLink(), 'icon', '添加链接（⌥⌘K）');
   bubbleLink.dataset.mark = 'link';
-  bubble.append(bubbleHighlight, bubbleLink);
+  bubble.append(bubbleInk, bubbleHighlight, bubbleLink);
 
   function runBatch(action, value) {
     if (!busy()) applyBlockBatch(editor.view, action, value);
@@ -615,7 +631,9 @@ export function createMenus({ busy, noteActions, taskMode, allowsAI, taskCommand
     for (const button of bubble.querySelectorAll('[data-mark]')) button.ariaPressed = String(editor.isActive(button.dataset.mark));
     const native = nativeToolbar();
     if (!toolbarControls && !native) return;
-    const editable = editor.isEditable && !busy();
+    // Keep the last known toolbar state while IME composition is active so the top formatting bar does not flash gray on every word.
+    if (busy()) return;
+    const editable = editor.isEditable;
     const { $from } = editor.state.selection;
     const paragraph = currentParagraphStyle(editor.state.selection);
     const inTitle = $from.parent.type.name === 'noteTitle';
@@ -630,6 +648,12 @@ export function createMenus({ busy, noteActions, taskMode, allowsAI, taskCommand
     const hlHex = !hlTone ? normalizeHex(hlAttrs.color) || '' : '';
     const ink = textTone ? { tone: textTone } : textHex ? { hex: textHex } : null;
     const highlight = hlTone ? { tone: hlTone } : hlHex ? { hex: hlHex } : null;
+    const inkPreview = ink || colors.latestInk;
+    const inkIndicator = !inlineEditable ? '' : inkPreview?.tone ? `var(--ink-${inkPreview.tone})` : inkPreview?.hex || '';
+    bubbleInk.ariaPressed = String(inlineEditable && !!ink);
+    bubbleInk.dataset.tone = inlineEditable ? inkPreview?.tone || '' : '';
+    bubbleInk.dataset.hex = inlineEditable ? inkPreview?.hex || '' : '';
+    bubbleInk.style.setProperty('--indicator-color', inkIndicator);
     const hlPreview = highlight || colors.latestHighlight;
     const hlIndicator = !inlineEditable ? '' : hlPreview?.tone ? `var(--tone-${hlPreview.tone})` : hlPreview?.hex || defaultHighlightHex;
     for (const el of [bubbleHighlight, ...(!native && toolbarControls ? [toolbarControls.toolbarHighlight] : [])]) {
@@ -663,13 +687,11 @@ export function createMenus({ busy, noteActions, taskMode, allowsAI, taskCommand
       btn.disabled = !inlineEditable;
       btn.ariaPressed = String(inlineEditable && editor.isActive(btn.dataset.mark));
     }
-    const inkPreview = ink || colors.latestInk;
     toolbarColor.disabled = !inlineEditable;
     toolbarColor.ariaPressed = String(inlineEditable && !!ink);
     toolbarColor.dataset.tone = inlineEditable ? inkPreview?.tone || '' : '';
     toolbarColor.dataset.hex = inlineEditable ? inkPreview?.hex || '' : '';
-    toolbarColor.style.setProperty('--indicator-color',
-      !inlineEditable ? '' : inkPreview?.tone ? `var(--ink-${inkPreview.tone})` : inkPreview?.hex || '');
+    toolbarColor.style.setProperty('--indicator-color', inkIndicator);
     toolbarHighlight.disabled = !inlineEditable;
     toolbarHighlight.ariaPressed = String(inlineEditable && (!!highlight || editor.isActive('highlight')));
     alignment.button.disabled = !canAlign;

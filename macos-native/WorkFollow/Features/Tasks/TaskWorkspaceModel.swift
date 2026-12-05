@@ -1519,13 +1519,41 @@ final class TaskWorkspaceModel: ObservableObject {
     /// 整批一个事务，一次撤销全部消失。
     @discardableResult
     func createTasksFromSelection(_ text: String, noteID: UUID, blockID: UUID? = nil,
+                                  dueAt: Date? = nil, listName: String? = nil,
+                                  schedule: TaskSchedule? = nil, priority: TaskPriority = .none,
+                                  tags: [String] = [], reminder: Date? = nil,
+                                  reminderOffsets: [Int]? = nil, repeatFrequency: TaskRepeat = .never,
+                                  recurrenceRule: RecurrenceRule? = nil,
                                   feedback: FeedbackCenter? = nil, viewTask: ((UUID) -> Void)? = nil,
                                   afterUndo: (() -> Void)? = nil) -> [UUID] {
         let titles = text.split(whereSeparator: \.isNewline)
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
         guard !titles.isEmpty else { return [] }
-        let ids = actions.createSelectionTasks(titles: titles, noteID: noteID, blockID: blockID)
+        var ids: [UUID] = []
+        let targetList = listName.flatMap { availableListNames.contains($0) ? $0 : nil }
+        let resolvedSchedule: TaskSchedule? = schedule ?? dueAt.map { TaskSchedule(dueAt: calendar.startOfDay(for: $0)) }
+        let hasTiming = resolvedSchedule != nil || reminder != nil || !(reminderOffsets ?? []).isEmpty
+            || repeatFrequency != .never || recurrenceRule != nil
+        store.transaction {
+            ids = actions.createSelectionTasks(titles: titles, noteID: noteID, blockID: blockID)
+            for id in ids {
+                if hasTiming {
+                    _ = actions.saveTiming(id, schedule: resolvedSchedule ?? TaskSchedule(),
+                                           reminder: reminder, frequency: repeatFrequency,
+                                           recurrenceRule: recurrenceRule, reminderOffsets: reminderOffsets)
+                }
+                if priority != .none {
+                    _ = actions.setPriority(id, priority)
+                }
+                if !tags.isEmpty {
+                    _ = actions.setTags(id, tags)
+                }
+                if let targetList, targetList != TaskList.inbox.name {
+                    _ = actions.moveToList(id, TaskList(name: targetList))
+                }
+            }
+        }
         guard !ids.isEmpty else { return [] }
         revision += 1
         let first = ids[0]

@@ -44,7 +44,6 @@ struct TipTapCompactFormattingToolbarRow: View {
                     .padding(.trailing, 8)
                     .frame(height: 34)
                     .fixedSize(horizontal: true, vertical: false)
-                    .horizontalWheelScroll()
                     .background {
                         GeometryReader { content in
                             let frame = content.frame(in: .named(scrollSpace))
@@ -52,6 +51,8 @@ struct TipTapCompactFormattingToolbarRow: View {
                                 value: .init(left: frame.minX < -1, right: frame.maxX > scrollWidth + 1))
                         }
                     }
+                    .frame(minWidth: scrollWidth, alignment: taskMode ? .leading : .center)
+                    .horizontalWheelScroll()
                 }
                 .coordinateSpace(name: scrollSpace)
                 .scrollIndicators(.hidden)
@@ -191,23 +192,10 @@ struct TipTapCompactFormattingToolbarRow: View {
         .workflowActionAnchor("editor.format.indent")
     }
 
-    // Trailing pinned `+ 插入` menu: strictly extended / task-specific blocks, zero overlap with main row.
+    // Trailing pinned `+ 插入` menu: compact 2-column visual card grid instead of a tall plain list.
     private var insertMenu: some View {
-        BusinessMenu(width: PopupMetrics.menuWidth, title: "插入块", isPresented: binding(.insert)) {
-            if taskMode {
-                ForEach(Self.taskInserts) { item in menuOption(item, action: .insert(item.id)) }
-                Divider()
-            }
-            ForEach(Self.extendedInserts) { item in
-                menuOption(item, selected: state.active.contains(item.id), action: .insert(item.id))
-            }
-            if !taskMode && noteInserts {
-                Divider()
-                ForEach(Self.noteOnlyInserts) { item in
-                    menuOption(item, selected: state.active.contains(item.id), action: .insert(item.id))
-                }
-            }
-        } label: {
+        let visible = binding(.insert)
+        return Button { visible.wrappedValue.toggle() } label: {
             HStack(spacing: 3) {
                 Image(systemName: "plus").font(.system(size: 12, weight: .medium))
                 Text("插入").font(.system(size: 12, weight: .medium)).fixedSize()
@@ -216,10 +204,79 @@ struct TipTapCompactFormattingToolbarRow: View {
             .frame(width: Self.insertWidth, height: 26)
             .modifier(TipTapToolbarControl(active: panel == .insert))
         }
+        .buttonStyle(.plain)
+        .firstMouseAction { visible.wrappedValue.toggle() }
         .disabled(!state.inlineEditable)
         .accessibilityLabel("插入块")
         .hoverTip("插入更多块")
         .workflowActionAnchor("editor.format.insert")
+        .background(AnchoredPropertyPanel(isPresented: visible, width: 276,
+                                          placement: .dropdown, title: "插入块") {
+            insertGridPanel(close: { visible.wrappedValue = false })
+        })
+    }
+
+    private func insertGridPanel(close: @escaping () -> Void) -> some View {
+        let columns = [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)]
+        return VStack(alignment: .leading, spacing: 12) {
+            if taskMode {
+                insertSection("任务关联", items: Self.taskInserts, columns: columns, tint: WFColors.accent, close: close)
+            }
+            insertSection("内容块", items: Self.extendedInserts, columns: columns, tint: WFColors.tileBlue, close: close)
+            if !taskMode && noteInserts {
+                insertSection("排版与高级", items: Self.noteOnlyInserts, columns: columns, tint: WFColors.tileGreen, close: close)
+            }
+        }
+        .padding(12)
+    }
+
+    private func insertSection(_ title: String, items: [Item], columns: [GridItem], tint: Color,
+                               close: @escaping () -> Void) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+                .font(WFType.captionStrong)
+                .foregroundStyle(WFColors.tertiaryText)
+                .padding(.horizontal, 4)
+            LazyVGrid(columns: columns, spacing: 6) {
+                ForEach(items) { item in
+                    let active = state.active.contains(item.id)
+                    let badgeTint = Self.insertBadgeTint(for: item.id, fallback: tint)
+                    Button {
+                        close()
+                        perform(.insert(item.id))
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: item.symbol)
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(badgeTint)
+                                .frame(width: 24, height: 24)
+                                .background(badgeTint.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
+                            Text(item.title)
+                                .font(.system(size: 12, weight: active ? .semibold : .regular))
+                                .foregroundStyle(active ? WFColors.accent : WFColors.text)
+                                .lineLimit(1)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 6)
+                        .frame(height: 34)
+                        .contentShape(Rectangle())
+                        .rowHoverBackground(selected: active, cornerRadius: 8)
+                    }
+                    .buttonStyle(.plain)
+                    .workflowActionAnchor("editor.format.option." + item.id)
+                }
+            }
+        }
+    }
+
+    private static func insertBadgeTint(for id: String, fallback: Color) -> Color {
+        switch id {
+        case "codeBlock", "mathBlock", "mermaid": WFColors.tileBlue
+        case "callout", "toggle": WFColors.tileYellow
+        case "dateChip", "fileCard", "carousel": WFColors.tileGreen
+        case "twoColumns", "threeColumns": WFColors.tileCyan
+        default: fallback
+        }
     }
 
     @ViewBuilder

@@ -72,11 +72,14 @@
   padding: 6px 12px;
 }
 .note-export .export-code pre, .note-export .carousel-slide pre {
+  background: var(--code);
   overflow: auto;
   margin: 0;
   padding: 10px 12px;
   font-size: .85em;
   line-height: 1.55;
+  print-color-adjust: exact;
+  -webkit-print-color-adjust: exact;
 }
 .note-export .export-code[data-wrap="true"] pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .note-export .export-code[data-line-numbers="true"] code { counter-reset: export-line; }

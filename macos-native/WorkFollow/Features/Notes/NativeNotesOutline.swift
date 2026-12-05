@@ -9,8 +9,12 @@ struct NativeNotesOutline: NSViewRepresentable {
     var isVisible = true
     var options = NoteDirectoryOptions()
     let selectedNoteID: UUID?
+    var selectedNoteIDs: Set<UUID> = []
     let floatingNoteIDs: Set<UUID>
     let onOpenNote: (UUID) -> Void
+    var onSelectionChange: (Set<UUID>) -> Void = { _ in }
+    var onTrashSelected: (Set<UUID>) -> Void = { _ in }
+    var onFocusEditor: () -> Void = {}
     let onNewSubfolder: (String, String) -> Void
     var onVisitFolder: (String) -> Void = { _ in }
     let onContextMenu: (ItemID, CGPoint) -> Void
@@ -94,11 +98,15 @@ struct NativeNotesOutline: NSViewRepresentable {
         private var options = NoteDirectoryOptions()
         private var expandedFolderIDs: Set<String> = []
         private var selectedNoteID: UUID?
+        private var selectedNoteIDs: Set<UUID> = []
         private var items: [ItemID: Item] = [:]
         private var children: [ItemID?: [ItemID]] = [:]
         private var isUpdating = false
         private var collapsingItem: Item?
         private var onOpenNote: (UUID) -> Void = { _ in }
+        private var onSelectionChange: (Set<UUID>) -> Void = { _ in }
+        private var onTrashSelected: (Set<UUID>) -> Void = { _ in }
+        private var onFocusEditor: () -> Void = {}
         private var onNewSubfolder: (String, String) -> Void = { _, _ in }
         private var onVisitFolder: (String) -> Void = { _ in }
         private var onContextMenu: (ItemID, CGPoint) -> Void = { _, _ in }
@@ -125,7 +133,31 @@ struct NativeNotesOutline: NSViewRepresentable {
             outline.rowHeight = 28
             outline.intercellSpacing = NSSize(width: 0, height: 2)
             outline.indentationPerLevel = 18
+            outline.allowsMultipleSelection = true
             outline.setAccessibilityLabel("笔记目录")
+            outline.onCancelMultiSelection = { [weak self] in
+                guard let self, self.outline.selectedRowIndexes.count > 1 else { return false }
+                self.selectedNoteIDs = []
+                self.onSelectionChange([])
+                self.isUpdating = true
+                self.synchronizeSelection(reveal: false)
+                self.isUpdating = false
+                return true
+            }
+            outline.onDeleteSelected = { [weak self] in
+                guard let self else { return false }
+                let ids = Set(self.outline.selectedRowIndexes.compactMap { (self.outline.item(atRow: $0) as? Item)?.id.noteID })
+                guard !ids.isEmpty else { return false }
+                self.onTrashSelected(ids)
+                return true
+            }
+            outline.onFocusSelected = { [weak self] in
+                guard let self, self.outline.selectedRowIndexes.count == 1,
+                      let row = self.outline.selectedRowIndexes.first,
+                      (self.outline.item(atRow: row) as? Item)?.id.noteID != nil else { return false }
+                self.onFocusEditor()
+                return true
+            }
 
             let column = NSTableColumn(identifier: .init("note-name"))
             column.minWidth = 1
@@ -181,7 +213,11 @@ struct NativeNotesOutline: NSViewRepresentable {
             options = view.options
             expandedFolderIDs = notes.expandedFolderIDs
             selectedNoteID = view.selectedNoteID
+            selectedNoteIDs = view.selectedNoteIDs
             onOpenNote = view.onOpenNote
+            onSelectionChange = view.onSelectionChange
+            onTrashSelected = view.onTrashSelected
+            onFocusEditor = view.onFocusEditor
             onNewSubfolder = view.onNewSubfolder
             onVisitFolder = view.onVisitFolder
             onContextMenu = view.onContextMenu
@@ -206,6 +242,22 @@ struct NativeNotesOutline: NSViewRepresentable {
         private func rebuildRows(from notes: NotesWorkspaceModel) -> Bool {
             let rows = notes.orderedDirectoryRows(options)
             let notesByFolder = options.isFiltered ? [:] : Dictionary(grouping: rows, by: \.folder)
+            var subtreeCounts: [String: Int] = [:]
+            if !options.isFiltered {
+                var childrenByParent: [String: [NoteFolderNode]] = [:]
+                for folder in notes.folderNodes {
+                    if let parent = folder.parentID { childrenByParent[parent, default: []].append(folder) }
+                }
+                func totalCount(for folder: NoteFolderNode) -> Int {
+                    if let cached = subtreeCounts[folder.id] { return cached }
+                    let direct = notesByFolder[folder.name, default: []].count
+                    let nested = childrenByParent[folder.id, default: []].reduce(0) { $0 + totalCount(for: $1) }
+                    let total = direct + nested
+                    subtreeCounts[folder.id] = total
+                    return total
+                }
+                for folder in notes.folderNodes { _ = totalCount(for: folder) }
+            }
             var nextItems: [ItemID: Item] = [:]
             var nextChildren: [ItemID?: [ItemID]] = [:]
             var changed: [Item] = []
@@ -220,10 +272,10 @@ struct NativeNotesOutline: NSViewRepresentable {
                 nextChildren[parent, default: []].append(id)
             }
 
-            func appendFolder(id: String, name: String, parent: String?, icon: String?, color: String?) {
+            func appendFolder(id: String, name: String, parent: String?, icon: String?, color: String?, count: Int) {
                 let folder = ItemID.folder(id)
                 let entries = notesByFolder[name, default: []]
-                append(folder, Row(title: name, icon: icon, nameColorHex: color, noteCount: entries.count),
+                append(folder, Row(title: name, icon: icon, nameColorHex: color, noteCount: count),
                        to: parent.map(ItemID.folder))
                 for note in entries {
                     append(.note(note.id), row(for: note), to: folder)
@@ -234,10 +286,12 @@ struct NativeNotesOutline: NSViewRepresentable {
                 for note in rows { append(.note(note.id), row(for: note), to: nil) }
             } else {
                 appendFolder(id: NoteFolderTree.unfiledNodeID, name: NoteFolderTree.unfiledName,
-                             parent: nil, icon: nil, color: nil)
+                             parent: nil, icon: nil, color: nil,
+                             count: notesByFolder[NoteFolderTree.unfiledName, default: []].count)
                 for folder in notes.folderNodes {
                     appendFolder(id: folder.id, name: folder.name, parent: folder.parentID,
-                                 icon: folder.icon, color: folder.nameColorHex)
+                                 icon: folder.icon, color: folder.nameColorHex,
+                                 count: subtreeCounts[folder.id] ?? notesByFolder[folder.name, default: []].count)
                 }
             }
 
@@ -295,10 +349,23 @@ struct NativeNotesOutline: NSViewRepresentable {
         }
 
         private func synchronizeSelection(reveal: Bool) {
+            if selectedNoteIDs.count > 1 {
+                let indexes = IndexSet(selectedNoteIDs.compactMap { id -> Int? in
+                    guard let item = items[.note(id)] else { return nil }
+                    let row = outline.row(forItem: item)
+                    return row >= 0 ? row : nil
+                })
+                if indexes != outline.selectedRowIndexes {
+                    if indexes.isEmpty { outline.deselectAll(nil) }
+                    else { outline.selectRowIndexes(indexes, byExtendingSelection: false) }
+                }
+                return
+            }
             let row = selectedNoteID.flatMap { items[.note($0)] }.map { outline.row(forItem: $0) } ?? -1
-            if row != outline.selectedRow {
-                if row >= 0 { outline.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false) }
-                else { outline.deselectAll(nil) }
+            let target = row >= 0 ? IndexSet(integer: row) : IndexSet()
+            if target != outline.selectedRowIndexes {
+                if target.isEmpty { outline.deselectAll(nil) }
+                else { outline.selectRowIndexes(target, byExtendingSelection: false) }
             }
             if reveal, row >= 0 { outline.scrollRowToVisible(row) }
         }
@@ -340,7 +407,9 @@ struct NativeNotesOutline: NSViewRepresentable {
             guard outline.clickedRow >= 0,
                   let item = outline.item(atRow: outline.clickedRow) as? Item else { return }
             if let id = item.id.noteID {
-                onOpenNote(id)
+                if outline.selectedRowIndexes.count <= 1 {
+                    onOpenNote(id)
+                }
             } else if let folderID = item.id.folderID {
                 onVisitFolder(folderID)
                 if outline.isItemExpanded(item) { outline.collapseItem(item) }
@@ -349,9 +418,13 @@ struct NativeNotesOutline: NSViewRepresentable {
         }
 
         func outlineViewSelectionDidChange(_ notification: Notification) {
-            guard !isUpdating, collapsingItem == nil, outline.selectedRow >= 0,
-                  let id = (outline.item(atRow: outline.selectedRow) as? Item)?.id.noteID else { return }
-            onOpenNote(id)
+            guard !isUpdating, collapsingItem == nil else { return }
+            let ids = Set(outline.selectedRowIndexes.compactMap { (outline.item(atRow: $0) as? Item)?.id.noteID })
+            selectedNoteIDs = ids.count > 1 ? ids : []
+            onSelectionChange(selectedNoteIDs)
+            if ids.count == 1, let id = ids.first {
+                onOpenNote(id)
+            }
         }
 
         func outlineViewItemDidExpand(_ notification: Notification) {
@@ -410,7 +483,7 @@ struct NativeNotesOutline: NSViewRepresentable {
 
         private enum Drop {
             case folder(String, NoteFolderPlacement)
-            case note(payload: String, folder: String)
+            case notes(ids: [UUID], folder: String)
         }
 
         private func drop(from info: NSDraggingInfo, onto item: Item?, index: Int) -> Drop? {
@@ -427,10 +500,11 @@ struct NativeNotesOutline: NSViewRepresentable {
                 return .folder(id, Self.folderPlacement(moving: id, into: item?.id.realFolderID,
                                                         at: index, children: siblings))
             }
-            guard index == NSOutlineViewDropOnItemIndex, let item, item.id.folderID != nil,
-                  let payload = pasteboard.string(forType: .string), let id = NoteDragPayload.decode(payload),
-                  items[.note(id)] != nil else { return nil }
-            return .note(payload: payload, folder: item.row.title)
+            guard index == NSOutlineViewDropOnItemIndex, let item, item.id.folderID != nil else { return nil }
+            let noteIDs = (pasteboard.pasteboardItems ?? []).compactMap { NoteDragPayload.decode($0.string(forType: .string)) }
+                .filter { items[.note($0)] != nil }
+            guard !noteIDs.isEmpty else { return nil }
+            return .notes(ids: noteIDs, folder: item.row.title)
         }
 
         /// AppKit indexes all children, including notes and the pinned unfiled folder.
@@ -465,13 +539,33 @@ struct NativeNotesOutline: NSViewRepresentable {
             guard let notes, let drop = drop(from: info, onto: item as? Item, index: index) else { return false }
             switch drop {
             case .folder(let id, let placement): return notes.moveFolder(id: id, to: placement)
-            case .note(let payload, let folder): return NoteFolderDrop.move(payload: payload, to: folder, notes: notes)
+            case .notes(let ids, let folder):
+                let moved = NoteFolderDrop.move(ids: ids, to: folder, notes: notes)
+                if moved { notes.expandAncestors(ofFolderNamed: folder) }
+                return moved
             }
         }
     }
 
     final class OutlineView: NSOutlineView {
+        var onCancelMultiSelection: (() -> Bool)?
+        var onDeleteSelected: (() -> Bool)?
+        var onFocusSelected: (() -> Bool)?
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+        override func cancelOperation(_ sender: Any?) {
+            if onCancelMultiSelection?() == true { return }
+            super.cancelOperation(sender)
+        }
+        override func keyDown(with event: NSEvent) {
+            let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
+            if modifiers == .command, event.keyCode == 51 || event.keyCode == 117 {
+                if onDeleteSelected?() == true { return }
+            }
+            if modifiers.isEmpty, event.keyCode == 36 || event.keyCode == 76 {
+                if onFocusSelected?() == true { return }
+            }
+            super.keyDown(with: event)
+        }
     }
 
     private final class DirectoryCell: NSTableCellView {

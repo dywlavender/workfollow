@@ -129,6 +129,97 @@ class LocalAppTests(unittest.TestCase):
         self.assertEqual(stopped, [(12345, local_app.signal.SIGTERM)])
         self.assertEqual(registrations, [str(extension), str(extension)])
 
+    def test_require_quit_uses_osascript_graceful_quit_first(self):
+        app = self.app("running", 1)
+        executable = str(app / "Contents/MacOS/WorkFollow")
+        running = [True]
+        osascript_calls = []
+
+        def command(args, **kwargs):
+            if args == ["/bin/ps", "-axo", "comm="]:
+                return subprocess.CompletedProcess(args, 0, stdout=(executable + "\n") if running[0] else "", stderr="")
+            if args[0] == "/usr/bin/osascript":
+                osascript_calls.append(args)
+                running[0] = False
+                return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+            raise AssertionError(f"unexpected command: {args}")
+
+        with patch.object(local_app.subprocess, "run", side_effect=command), \
+                patch.object(local_app.os, "kill") as mock_kill:
+            local_app.require_quit(app, graceful_timeout=0.5, term_timeout=0.2, kill_timeout=0.2, poll_interval=0.01)
+
+        self.assertEqual(len(osascript_calls), 1)
+        self.assertEqual(osascript_calls[0][-1], str(app))
+        mock_kill.assert_not_called()
+
+    def test_require_quit_escalates_from_sigterm_to_sigkill_for_exact_executable_only(self):
+        app = self.app("stuck", 1)
+        executable = str(app / "Contents/MacOS/WorkFollow")
+        other_executable = "/Applications/WorkFollow QA.app/Contents/MacOS/WorkFollow"
+        running = [True]
+        signals_sent = []
+
+        def command(args, **kwargs):
+            if args == ["/bin/ps", "-axo", "comm="]:
+                return subprocess.CompletedProcess(args, 0, stdout=(executable + "\n") if running[0] else "", stderr="")
+            if args == ["/bin/ps", "-axo", "pid=,comm="]:
+                output = f"42001 {executable}\n42002 {other_executable}\n" if running[0] else ""
+                return subprocess.CompletedProcess(args, 0, stdout=output, stderr="")
+            if args[0] == "/usr/bin/osascript":
+                return subprocess.CompletedProcess(args, 1, stdout="", stderr="not authorized")
+            raise AssertionError(f"unexpected command: {args}")
+
+        def fake_kill(pid, sig):
+            signals_sent.append((pid, sig))
+            if sig == local_app.signal.SIGKILL:
+                running[0] = False
+
+        with patch.object(local_app.subprocess, "run", side_effect=command), \
+                patch.object(local_app.os, "kill", side_effect=fake_kill):
+            local_app.require_quit(app, graceful_timeout=0.05, term_timeout=0.05, kill_timeout=0.1, poll_interval=0.01)
+
+        self.assertEqual(signals_sent, [
+            (42001, local_app.signal.SIGTERM),
+            (42001, local_app.signal.SIGKILL),
+        ])
+
+    def test_require_quit_raises_if_process_never_exits(self):
+        app = self.app("unkillable", 1)
+        executable = str(app / "Contents/MacOS/WorkFollow")
+
+        def command(args, **kwargs):
+            if args == ["/bin/ps", "-axo", "comm="]:
+                return subprocess.CompletedProcess(args, 0, stdout=executable + "\n", stderr="")
+            if args == ["/bin/ps", "-axo", "pid=,comm="]:
+                return subprocess.CompletedProcess(args, 0, stdout=f"52001 {executable}\n", stderr="")
+            if args[0] == "/usr/bin/osascript":
+                return subprocess.CompletedProcess(args, 1, stdout="", stderr="failed")
+            raise AssertionError(f"unexpected command: {args}")
+
+        with patch.object(local_app.subprocess, "run", side_effect=command), \
+                patch.object(local_app.os, "kill"):
+            with self.assertRaisesRegex(local_app.AppError, "无法自动退出"):
+                local_app.require_quit(app, graceful_timeout=0.02, term_timeout=0.02, kill_timeout=0.02, poll_interval=0.01)
+
+    def test_launch_app_opens_bundle_and_reports_errors(self):
+        app = self.app("launchable", 1)
+        launched = []
+
+        def ok_open(args, **kwargs):
+            launched.append(args)
+            return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+        with patch.object(local_app.subprocess, "run", side_effect=ok_open):
+            local_app.launch_app(app)
+        self.assertEqual(launched, [["/usr/bin/open", str(app)]])
+
+        def fail_open(args, **kwargs):
+            return subprocess.CompletedProcess(args, 1, stdout="", stderr="LSOpenURLsWithRole failed")
+
+        with patch.object(local_app.subprocess, "run", side_effect=fail_open):
+            with self.assertRaisesRegex(local_app.AppError, "启动失败"):
+                local_app.launch_app(app)
+
 
 if __name__ == "__main__":
     unittest.main()

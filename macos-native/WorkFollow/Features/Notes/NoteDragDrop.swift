@@ -23,10 +23,20 @@ enum NoteFolderDrop {
     @MainActor
     @discardableResult
     static func move(payload: String?, to folder: String, notes: NotesWorkspaceModel) -> Bool {
-        guard let folder = target(folder: folder, trash: false),
-              let id = NoteDragPayload.decode(payload),
-              let note = notes.note(id), note.deletedAt == nil else { return false }
-        notes.moveNoteToFolder(id, named: folder)
-        return true
+        guard let id = NoteDragPayload.decode(payload) else { return false }
+        return move(ids: [id], to: folder, notes: notes)
+    }
+
+    @MainActor
+    @discardableResult
+    static func move(ids: [UUID], to folder: String, notes: NotesWorkspaceModel) -> Bool {
+        guard let folder = target(folder: folder, trash: false), !ids.isEmpty else { return false }
+        var moved = false
+        for id in ids {
+            guard let note = notes.note(id), note.deletedAt == nil else { continue }
+            notes.moveNoteToFolder(id, named: folder)
+            moved = true
+        }
+        return moved
     }
 }

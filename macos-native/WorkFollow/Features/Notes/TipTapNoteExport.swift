@@ -59,17 +59,25 @@ enum TipTapNoteExport {
     case markdown(String)
     case richFragment(String)
 
-    static func snapshot(of noteID: UUID, from editor: TipTapNoteWebView, as format: TipTapNoteExportFormat) async throws -> Self {
+    static func snapshot(of noteID: UUID, from editor: TipTapNoteWebView, as format: TipTapNoteExportFormat,
+                         includeCover: Bool = true) async throws -> Self {
         if format == .markdown { return .markdown(try await editor.markdown(for: noteID)) }
         let token = try await editor.prepareExport(for: noteID)
         let includeFiles = format == .html
-        var payload: [String: Any] = ["token": token, "includeFiles": includeFiles, "includeCover": true]
+        var payload: [String: Any] = ["token": token, "includeFiles": includeFiles, "includeCover": includeCover]
         let names = try await editor.call("imageAssets", payload) as? [String] ?? []
         payload["assets"] = editor.exportAssetURLs(for: names, includeFiles: includeFiles)
         guard let fragment = try await editor.call("exportHTML", payload) as? String else {
             throw TipTapNoteWebView.Failure.notOpen
         }
         return .richFragment(fragment)
+    }
+
+    static func styledHTML(of noteID: UUID, title: String, from editor: TipTapNoteWebView) async throws -> String {
+        guard case .richFragment(let fragment) = try await snapshot(of: noteID, from: editor, as: .html, includeCover: false) else {
+            throw TipTapNoteWebView.Failure.notOpen
+        }
+        return try html(fragment: fragment, title: title)
     }
 
     func data(title: String, as format: TipTapNoteExportFormat) async throws -> Data {
@@ -161,7 +169,7 @@ private final class TipTapNotePDF: NSObject, WKNavigationDelegate {
             throw TipTapNoteWebView.Failure.invalidDocument
         }
         var top = 0.0
-        for end in ends {
+        for (pageIndex, end) in ends.enumerated() {
             let configuration = WKPDFConfiguration()
             configuration.rect = CGRect(x: 0, y: top, width: Self.contentSize.width, height: end - top)
             let slice = try await webView.pdf(configuration: configuration)
@@ -172,15 +180,34 @@ private final class TipTapNotePDF: NSObject, WKNavigationDelegate {
             let box = page.getBoxRect(.mediaBox)
             context.beginPDFPage(nil)
             context.saveGState()
+            context.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+            context.fill(paper)
             context.translateBy(x: Self.margin - box.minX, y: paper.height - Self.margin - box.maxY)
             context.clip(to: box)
             context.drawPDFPage(page)
             context.restoreGState()
+            if ends.count > 1 {
+                Self.drawPageNumber("\(pageIndex + 1) / \(ends.count)", in: context, paper: paper)
+            }
             context.endPDFPage()
             top = end
         }
         context.closePDF()
         return data as Data
+    }
+
+    private static func drawPageNumber(_ text: String, in context: CGContext, paper: CGRect) {
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .regular),
+            .foregroundColor: NSColor(calibratedWhite: 0.56, alpha: 1),
+        ]
+        let line = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: attributes))
+        let width = CTLineGetTypographicBounds(line, nil, nil, nil)
+        context.saveGState()
+        context.textMatrix = .identity
+        context.textPosition = CGPoint(x: (paper.width - CGFloat(width)) / 2, y: 18)
+        CTLineDraw(line, context)
+        context.restoreGState()
     }
 
     // Use the actual print layout to keep sections and individual table rows together.
