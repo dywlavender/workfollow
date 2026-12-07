@@ -60,18 +60,21 @@ function startCollaboration(note: SharedNote) {
   let session: DocumentCollaborationSession | null = null
   session = createNoteCollaboration(note.id, null, {
     onStatus: (status) => {
-      if (props.note?.id !== note.id) return
+      if (props.note?.id !== note.id || collaborationSession.value !== session) return
       collaborationStatus.value = status
     },
     onSynced: () => {
-      if (props.note?.id !== note.id || !session) return
+      if (props.note?.id !== note.id || !session || collaborationSession.value !== session) return
       // The provider has merged the server snapshot. Only now is it safe to
       // mount the collaborative editor; mounting against a cold Y.Doc would
       // create Tiptap's default empty paragraph and persist it as real data.
       collaborationReady.value = true
       liveTitle.value = session.document.getText('title').toString()
     },
-    onError: (message) => handleCollaborationError(note, message),
+    onError: (message) => {
+      if (props.note?.id !== note.id || collaborationSession.value !== session) return
+      handleCollaborationError(note, message)
+    },
   })
   const fragment = session.document.getXmlFragment('default')
   const title = session.document.getText('title')
@@ -142,36 +145,76 @@ onBeforeUnmount(disposeCollaboration)
 </script>
 
 <template>
-  <section class="notes-column editor-column collaboration-reader">
-    <div v-if="!note" class="editor-empty"><IconEye :size="28" /><strong>选择一篇分享笔记</strong></div>
+  <section class="notes-column editor-column collaboration-reader is-native-collab-detail">
+    <div v-if="!note" class="editor-empty">
+      <span><IconEye :size="24" /></span>
+      <strong>选择一篇分享笔记</strong>
+      <p>从左侧选择他人分享给你的笔记查看或协同编辑。</p>
+    </div>
     <template v-else>
-      <header class="editor-header readonly-note-header">
-        <div>
-          <span>{{ note.sharedBy.nickname }} 分享给你</span>
-          <input v-if="canEdit" v-model="liveTitle" class="note-title-input" aria-label="笔记标题" maxlength="500" :disabled="!collaborationReady || collaborationStatus === 'connecting' || collaborationStatus === 'error'" @input="replaceTitle" @blur="replaceTitle" />
-          <h1 v-else>{{ liveTitle || note.title }}</h1>
+      <header class="note-native-topbar collab-native-topbar">
+        <div class="note-native-topbar-left">
+          <span class="collab-native-crumb">共享笔记</span>
+          <span class="note-native-collab-pill" :class="{ editable: canEdit }" :title="canEdit ? '对方授予了你协作编辑权限' : undefined">
+            <IconPencil v-if="canEdit" :size="12" />
+            <IconEye v-else :size="12" />
+            {{ canEdit ? '可编辑' : '只读' }}
+          </span>
         </div>
-        <div>
-          <span v-if="canEdit" class="task-collaboration-state" :class="collaborationStatus" role="status" :title="collaborationError || statusLabel">{{ statusLabel }}</span>
-          <span v-if="canEdit" class="task-editor-save-state" aria-live="polite">{{ formatLastSavedAt(note.updatedAt) }}</span>
-          <span class="readonly-badge" :title="canEdit ? '对方授予了你协作编辑权限' : undefined"><IconPencil v-if="canEdit" :size="13" /><IconEye v-else :size="13" />{{ canEdit ? '可编辑' : '只读' }}</span>
-          <button class="secondary-button" type="button" :disabled="copying" @click="emit('copy', note)"><IconCopy :size="14" />复制到我的笔记</button>
+        <div class="note-native-topbar-right">
+          <button class="note-native-icon-btn" type="button" title="复制到我的笔记" aria-label="复制到我的笔记" :disabled="copying" @click="emit('copy', note)">
+            <IconCopy :size="15" />
+          </button>
         </div>
       </header>
-      <ReadonlyAttachmentPanel label="文件附件" :attachments="visibleAttachments" />
       <RichTextDocument
         v-if="canEdit && collaborationSession && collaborationReady"
-        class="collaboration-document"
+        class="collaboration-document collab-native-doc"
         :document="collaborationSession.document"
         :editable="collaborationStatus !== 'connecting' && collaborationStatus !== 'error'"
         :seed-ready="true"
         :seed-document="false"
+        native-toolbar
+        docked-toolbar
         slash-menu
         :upload-image="uploadImage"
         :upload-file="uploadImage"
         :diagram-awareness="collaborationSession?.provider.awareness ?? null"
-      />
-      <RichTextDocument v-else class="collaboration-document" :model-value="note.contentJson" :editable="false" />
+      >
+        <template #before-editor>
+          <input
+            v-model="liveTitle"
+            class="note-native-title-input"
+            aria-label="笔记标题"
+            placeholder="无标题"
+            maxlength="500"
+            :disabled="!collaborationReady || collaborationStatus === 'connecting' || collaborationStatus === 'error'"
+            @input="replaceTitle"
+            @blur="replaceTitle"
+          />
+          <div class="note-native-meta-strip">
+            <span class="meta-author">{{ note.sharedBy.nickname }} 分享</span>
+            <span aria-live="polite">{{ formatLastSavedAt(note.updatedAt) }}</span>
+            <span class="note-native-sync-dot" :class="collaborationStatus" role="status" :title="collaborationError || statusLabel">{{ statusLabel }}</span>
+          </div>
+          <ReadonlyAttachmentPanel label="文件附件" :attachments="visibleAttachments" />
+        </template>
+      </RichTextDocument>
+      <template v-else>
+        <div v-if="canEdit" class="note-native-toolbar-slot" aria-hidden="true" />
+        <div class="collab-native-scroll">
+          <div class="collab-native-canvas">
+            <h1 class="note-native-doc-title">{{ liveTitle || note.title }}</h1>
+            <div class="note-native-meta-strip">
+              <span class="meta-author">{{ note.sharedBy.nickname }} 分享</span>
+              <span aria-live="polite">{{ formatLastSavedAt(note.updatedAt) }}</span>
+              <span v-if="canEdit" class="note-native-sync-dot" :class="collaborationStatus" role="status" :title="collaborationError || statusLabel">{{ statusLabel }}</span>
+            </div>
+            <ReadonlyAttachmentPanel label="文件附件" :attachments="visibleAttachments" />
+            <RichTextDocument class="collaboration-document collab-native-doc" :model-value="note.contentJson" :editable="false" />
+          </div>
+        </div>
+      </template>
     </template>
   </section>
 </template>

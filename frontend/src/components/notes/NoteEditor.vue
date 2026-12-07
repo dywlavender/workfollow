@@ -15,8 +15,6 @@ import {
   IconFolder,
   IconInbox,
   IconListCheck,
-  IconMaximize,
-  IconMinimize,
   IconNotebook,
   IconPlus,
   IconShare,
@@ -117,9 +115,7 @@ const taskInitialTitle = ref('')
 const taskActionMode = ref<'selection' | 'insert'>('selection')
 const pendingTaskContext = ref<{ from: number; to: number; position: number; blockId: string | null; excerpt: string } | null>(null)
 const taskFeedback = ref('')
-const immersiveOpen = ref(false)
-const immersiveClosing = ref(false)
-const immersiveTrigger = ref<HTMLButtonElement | null>(null)
+const scrollAreaRef = ref<HTMLElement | null>(null)
 const attachmentPanelOpen = ref(false)
 const fileUploadMode = ref<'embedded' | 'standalone' | 'excel'>('embedded')
 const embeddedFileAccept = '.png,.jpg,.jpeg,.webp,.pdf,.docx,.xlsx,.md,.txt'
@@ -156,7 +152,9 @@ const collaborationContentReady = ref(false)
 let localEditGeneration = 0
 let projectedEditGeneration = 0
 let projectionLifecycle = 0
+let collaborationLifecycle = 0
 let projectionFlushPromise: Promise<NoteEditorActionSnapshot> | null = null
+const editorMountKey = ref(0)
 const visibleAttachments = computed(() => filterStandaloneAttachments(
   props.attachments,
   editorContent.value ?? props.note?.contentJson,
@@ -177,6 +175,7 @@ let taskHydrateRequest = 0
 const OFFLINE_SEED_DELAY_MS = 10000
 let taskIdsKey = ''
 let taskBriefCache = new Map<string, TaskBrief>()
+const taskBriefVersion = ref(0)
 let titleObserverCleanup: (() => void) | undefined
 
 const bubbleMenuOptions = {
@@ -273,6 +272,7 @@ function createNoteEditor(document: Y.Doc) {
   instance.setEditable(collaborationContentReady.value)
   instance.storage.diagramBlock.openEditor = openDiagramEditor
   instance.storage.diagramBlock.editingPresence = diagramEditingPresence
+  editorMountKey.value += 1
   editor.value = instance
 }
 
@@ -399,49 +399,46 @@ async function initializeNoteBody(note: Note, session: DocumentCollaborationSess
   }
 }
 
-function scheduleOfflineNoteSeed(note: Note) {
+function scheduleOfflineNoteSeed(note: Note, expectedSession: DocumentCollaborationSession) {
   window.clearTimeout(collaborationSeedTimer)
   collaborationSeedTimer = window.setTimeout(() => {
     const session = collaborationSession.value
     if (
       props.note?.id === note.id
-      && session
+      && session === expectedSession
       && !session.provider.isSynced
       && (collaborationStatus.value === 'disconnected' || collaborationStatus.value === 'error')
     ) {
       void initializeNoteBody(note, session).then((ready) => {
-        if (ready && props.note?.id === note.id) {
-          mountNoteEditor(session.document)
-          if (editor.value) collapseAllEmptyParagraphs(editor.value)
-          titleHydrationComplete = true
-          collaborationContentReady.value = true
-          editor.value?.setEditable(true)
-        }
+        if (!ready || props.note?.id !== note.id || collaborationSession.value !== session) return
+        if (!mountNoteEditor(session.document)) return
+        if (editor.value) collapseAllEmptyParagraphs(editor.value)
+        titleHydrationComplete = true
+        collaborationContentReady.value = true
+        editor.value?.setEditable(true)
       })
     }
   }, OFFLINE_SEED_DELAY_MS)
 }
 
-function scheduleCollaborationConnectWatchdog(note: Note) {
+function scheduleCollaborationConnectWatchdog(note: Note, expectedSession: DocumentCollaborationSession) {
   window.clearTimeout(collaborationConnectTimer)
   collaborationConnectTimer = window.setTimeout(() => {
-    if (props.note?.id !== note.id || collaborationStatus.value !== 'connecting') return
-    const session = collaborationSession.value
-    if (session?.provider.isSynced) {
+    if (props.note?.id !== note.id || collaborationSession.value !== expectedSession || collaborationStatus.value !== 'connecting') return
+    if (expectedSession.provider.isSynced) {
       collaborationStatus.value = 'connected'
-      void initializeNoteBody(note, session).then((ready) => {
-        if (ready && props.note?.id === note.id) {
-          mountNoteEditor(session.document)
-          if (editor.value) collapseAllEmptyParagraphs(editor.value)
-          titleHydrationComplete = true
-          collaborationContentReady.value = true
-          editor.value?.setEditable(true)
-        }
+      void initializeNoteBody(note, expectedSession).then((ready) => {
+        if (!ready || props.note?.id !== note.id || collaborationSession.value !== expectedSession) return
+        if (!mountNoteEditor(expectedSession.document)) return
+        if (editor.value) collapseAllEmptyParagraphs(editor.value)
+        titleHydrationComplete = true
+        collaborationContentReady.value = true
+        editor.value?.setEditable(true)
       })
       return
     }
     collaborationStatus.value = 'error'
-    scheduleOfflineNoteSeed(note)
+    scheduleOfflineNoteSeed(note, expectedSession)
   // createNoteCollaboration deliberately waits for IndexedDB hydration (up
   // to 15s) before attaching the websocket. Do not report a connection error
   // before that barrier can finish on a cold browser profile.
@@ -449,6 +446,7 @@ function scheduleCollaborationConnectWatchdog(note: Note) {
 }
 
 function startNoteCollaboration(note: Note) {
+  if (collaborationSession.value) disposeNoteCollaboration()
   collaborationStatus.value = 'connecting'
   collaborationPendingChanges.value = 0
   localEditGeneration = 0
@@ -460,7 +458,7 @@ function startNoteCollaboration(note: Note) {
   let session: DocumentCollaborationSession | null = null
   session = createNoteCollaboration(note.id, null, {
     onStatus: (status) => {
-      if (props.note?.id !== note.id) return
+      if (props.note?.id !== note.id || collaborationSession.value !== session) return
       collaborationStatus.value = status
       if (status === 'connected') {
         window.clearTimeout(collaborationConnectTimer)
@@ -468,18 +466,18 @@ function startNoteCollaboration(note: Note) {
       }
       else if (status === 'disconnected' || (status === 'error' && !collaborationInitializationAuthFailed)) {
         window.clearTimeout(collaborationConnectTimer)
-        scheduleOfflineNoteSeed(note)
+        if (session) scheduleOfflineNoteSeed(note, session)
       }
     },
     onSynced: () => {
-      if (props.note?.id !== note.id || !session) return
+      if (props.note?.id !== note.id || !session || collaborationSession.value !== session) return
       window.clearTimeout(collaborationConnectTimer)
       collaborationStatus.value = 'connected'
       window.clearTimeout(collaborationSeedTimer)
       const currentSession = session
       void initializeNoteBody(note, currentSession).then((ready) => {
-        if (props.note?.id !== note.id || !ready) return
-        mountNoteEditor(currentSession.document)
+        if (props.note?.id !== note.id || collaborationSession.value !== currentSession || !ready) return
+        if (!mountNoteEditor(currentSession.document)) return
         if (editor.value) collapseAllEmptyParagraphs(editor.value)
         titleHydrationComplete = true
         collaborationContentReady.value = true
@@ -487,11 +485,12 @@ function startNoteCollaboration(note: Note) {
       })
     },
     onError: (message) => {
+      if (props.note?.id !== note.id || collaborationSession.value !== session) return
       collaborationInitializationAuthFailed = /认证|权限|登录|unauthor/i.test(message)
       if (collaborationInitializationAuthFailed) collaborationStatus.value = 'error'
     },
     onUnsyncedChanges: (count) => {
-      if (props.note?.id !== note.id) return
+      if (props.note?.id !== note.id || collaborationSession.value !== session) return
       collaborationPendingChanges.value = count
       if (count === 0) scheduleProjectionConfirmation()
     },
@@ -507,13 +506,13 @@ function startNoteCollaboration(note: Note) {
     if (props.note?.id !== note.id || collaborationSession.value !== session) return
     if (hasReliableLocalBody(session.document)) mountNoteEditor(session.document)
   })
-  scheduleCollaborationConnectWatchdog(note)
+  scheduleCollaborationConnectWatchdog(note, session)
 }
 
 function disposeNoteCollaboration() {
-  // Invalidate any projection poll that was started by the previous note.
-  // Its already-running HTTP request may still settle, but it must not keep
-  // polling or update state after this editor is torn down.
+  // Invalidate any pending collaboration bootstrap or projection poll from the
+  // previous note so rapid A -> B -> A switches cannot resurrect stale sessions.
+  collaborationLifecycle += 1
   projectionLifecycle += 1
   projectionFlushPromise = null
   window.clearTimeout(collaborationConnectTimer)
@@ -539,9 +538,12 @@ function disposeNoteCollaboration() {
 
 async function syncNoteCollaboration(note: Note | null) {
   disposeNoteCollaboration()
+  const lifecycle = collaborationLifecycle
   if (!note) return
   await nextTick()
-  if (props.note?.id === note.id) startNoteCollaboration(note)
+  if (lifecycle === collaborationLifecycle && props.note?.id === note.id) {
+    startNoteCollaboration(note)
+  }
 }
 
 function onTitleInput() {
@@ -643,7 +645,9 @@ watch(
     editorContent.value = props.note?.contentJson ?? null
     taskIdsKey = ''
     taskBriefCache = new Map()
+    taskBriefVersion.value += 1
     slash.close()
+    if (scrollAreaRef.value) scrollAreaRef.value.scrollTop = 0
     if (oldId !== props.note?.id) void syncNoteCollaboration(props.note)
   },
   { immediate: true },
@@ -825,46 +829,19 @@ function requestSaveAsTemplate() {
   })
 }
 
-function toggleImmersive() {
-  if (!props.note || immersiveClosing.value) return
-  moreOpen.value = false
-  immersiveOpen.value = !immersiveOpen.value
-}
-
-function finishImmersiveClose() {
-  if (!immersiveClosing.value) return
-  immersiveOpen.value = false
-  immersiveClosing.value = false
-  void nextTick(() => immersiveTrigger.value?.focus({ preventScroll: true }))
-}
-
-function handleImmersiveAnimationDone(event: AnimationEvent) {
-  if (event.target !== event.currentTarget || event.animationName !== 'note-editor-immersive-exit') return
-  finishImmersiveClose()
-}
-
-function closeImmersive() {
-  if (!immersiveOpen.value || immersiveClosing.value) return
-  immersiveClosing.value = true
-  if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) void nextTick(finishImmersiveClose)
-}
-
-function handleImmersiveKeydown(event: KeyboardEvent) {
-  if (!immersiveOpen.value || event.key !== 'Escape') return
-
-  // Let the currently open editor popover consume Escape first. A second
-  // Escape exits immersive editing, so nested interactions are not dismissed
-  // unexpectedly.
-  if (linkDialog.value || taskDialogOpen.value || taskSearchOpen.value) return
+function handleEscapeKeydown(event: KeyboardEvent) {
+  if (event.key !== 'Escape') return
+  if (readingSettingsOpen.value) {
+    readingSettingsOpen.value = false
+    return
+  }
+  if (folderMenuOpen.value) {
+    folderMenuOpen.value = false
+    return
+  }
   if (moreOpen.value) {
     moreOpen.value = false
-    return
   }
-  if (slash.open.value) {
-    slash.close()
-    return
-  }
-  closeImmersive()
 }
 
 function setLink() {
@@ -1031,6 +1008,7 @@ async function refreshTaskReferences() {
   if (!ids.length) {
     taskIdsKey = ''
     taskBriefCache = new Map()
+    taskBriefVersion.value += 1
     return
   }
   if (nextKey === taskIdsKey && taskBriefCache.size === ids.length) {
@@ -1042,6 +1020,7 @@ async function refreshTaskReferences() {
   const briefs = new Map((await fetchTaskBriefs(ids)).map((item) => [item.id, item]))
   if (requestId !== taskHydrateRequest) return
   taskBriefCache = briefs
+  taskBriefVersion.value += 1
   await renderTaskBriefs(currentEditor, briefs)
 }
 
@@ -1072,6 +1051,11 @@ function applyRealtimeTaskChange(change: NonNullable<typeof realtime.lastTaskCha
   const currentEditor = editor.value
   if (!currentEditor) return
   const brief = change.brief
+  const cached = taskBriefCache.get(change.taskId)
+  if (cached) {
+    taskBriefCache.set(change.taskId, { ...cached, title: brief.title, status: brief.status, deleted: brief.deleted })
+    taskBriefVersion.value += 1
+  }
   for (const element of currentEditor.view.dom.querySelectorAll<HTMLElement>('[data-task-link], [data-task-reference]')) {
     if (element.dataset.taskId !== change.taskId) continue
     if (brief.deleted) {
@@ -1296,6 +1280,7 @@ const noteMetaStats = computed(() => {
 
 const linkedTaskStats = computed(() => {
   void editorContent.value
+  void taskBriefVersion.value
   const briefs = [...taskBriefCache.values()].filter((item) => item.accessible && !item.deleted)
   const total = briefs.length
   const done = briefs.filter((item) => item.status === 'DONE').length
@@ -1311,7 +1296,6 @@ interface OutlineHeading {
 
 const outlineHeadings = ref<OutlineHeading[]>([])
 const activeOutlineIndex = ref(0)
-const scrollAreaRef = ref<HTMLElement | null>(null)
 
 function refreshOutline() {
   const currentEditor = editor.value
@@ -1333,6 +1317,23 @@ function refreshOutline() {
   })
   outlineHeadings.value = items
   if (activeOutlineIndex.value >= items.length) activeOutlineIndex.value = 0
+  syncActiveOutlineFromScroll()
+}
+
+function syncActiveOutlineFromScroll() {
+  const container = scrollAreaRef.value
+  const dom = editor.value?.view.dom
+  if (!container || !dom || !outlineHeadings.value.length) return
+  const headings = dom.querySelectorAll<HTMLElement>('h1, h2, h3, h4, h5, h6')
+  const focusLine = container.getBoundingClientRect().top + 96
+  let active = outlineHeadings.value[0]?.index ?? 0
+  for (const item of outlineHeadings.value) {
+    const el = headings[item.index]
+    if (!el) continue
+    if (el.getBoundingClientRect().top <= focusLine) active = item.index
+    else break
+  }
+  activeOutlineIndex.value = active
 }
 
 function scrollToOutlineHeading(item: OutlineHeading) {
@@ -1366,7 +1367,7 @@ const readingWidth = ref<ReadingWidth>(initialPrefs.width ?? 'standard')
 const readingSize = ref<ReadingSize>(initialPrefs.size ?? 'standard')
 const readingFont = ref<ReadingFont>(initialPrefs.font ?? 'system')
 const showFormatToolbar = ref<boolean>(initialPrefs.showToolbar ?? true)
-const showMiniOutline = ref<boolean>(initialPrefs.showOutline ?? true)
+const showMiniOutline = ref<boolean>(initialPrefs.showOutline ?? false)
 const readingSettingsOpen = ref(false)
 const readingSettingsHost = ref<HTMLElement | null>(null)
 useClickOutside(readingSettingsHost, readingSettingsOpen, () => { readingSettingsOpen.value = false })
@@ -1384,7 +1385,7 @@ watch([editor, editorContent], () => {
 }, { immediate: true })
 
 onMounted(() => {
-  window.addEventListener('keydown', handleImmersiveKeydown)
+  window.addEventListener('keydown', handleEscapeKeydown)
   window.setTimeout(() => { void focusSourceBlock() }, 900)
 })
 
@@ -1393,15 +1394,9 @@ onBeforeUnmount(() => {
   window.clearTimeout(contentSnapshotTimer)
   window.clearTimeout(slashDetectTimer)
   window.clearTimeout(taskHydrateTimer)
-  window.removeEventListener('keydown', handleImmersiveKeydown)
-  document.body.classList.remove('note-editor-immersive-open')
+  window.removeEventListener('keydown', handleEscapeKeydown)
   flushCollaboration()
   disposeNoteCollaboration()
-})
-
-watch(immersiveOpen, (open) => {
-  document.body.classList.toggle('note-editor-immersive-open', open)
-  if (open) void nextTick(() => editor.value?.commands.focus())
 })
 </script>
 
@@ -1409,15 +1404,9 @@ watch(immersiveOpen, (open) => {
   <section class="notes-column editor-column">
     <div
       class="note-editor-surface is-native-editor"
-      :class="{ 'note-editor-immersive': immersiveOpen, 'is-closing': immersiveClosing }"
       :data-reading-width="readingWidth"
       :data-reading-size="readingSize"
       :data-reading-font="readingFont"
-      :role="immersiveOpen ? 'dialog' : undefined"
-      :aria-modal="immersiveOpen ? 'true' : undefined"
-      :aria-label="immersiveOpen ? '沉浸式笔记编辑器' : undefined"
-      @animationend="handleImmersiveAnimationDone"
-      @animationcancel="handleImmersiveAnimationDone"
     >
     <div v-if="!note" class="editor-empty"><span><IconNotebook :size="28" /></span><strong>选择或创建一篇笔记</strong><p>正文、图片和附件会自动保存到本地。</p></div>
     <template v-else>
@@ -1485,27 +1474,6 @@ watch(immersiveOpen, (open) => {
             <IconStarFilled v-if="note.isFavorite" :size="15" />
             <IconStar v-else :size="15" />
           </button>
-          <button
-            v-if="collaboration"
-            type="button"
-            class="note-native-icon-btn"
-            aria-label="分享笔记"
-            title="分享给团队成员"
-            @click="emit('share')"
-          >
-            <IconShare :size="15" />
-          </button>
-          <button
-            v-if="collaboration"
-            type="button"
-            class="note-native-icon-btn"
-            :disabled="knowledgeState === 'update-pending'"
-            :aria-label="knowledgeActionLabel"
-            :title="knowledgeActionLabel"
-            @click="emit('publish')"
-          >
-            <IconBook :size="15" />
-          </button>
           <div ref="readingSettingsHost" class="note-native-reading-host" @click.stop>
             <button
               type="button"
@@ -1557,19 +1525,6 @@ watch(immersiveOpen, (open) => {
               </label>
             </section>
           </div>
-          <button
-            ref="immersiveTrigger"
-            type="button"
-            class="note-native-icon-btn"
-            :class="{ active: immersiveOpen }"
-            :aria-label="immersiveOpen ? '退出沉浸式编辑' : '进入沉浸式编辑'"
-            :aria-pressed="immersiveOpen"
-            :title="immersiveOpen ? '退出沉浸式编辑（Esc）' : '沉浸式编辑'"
-            @click="immersiveOpen ? closeImmersive() : toggleImmersive()"
-          >
-            <IconMinimize v-if="immersiveOpen" :size="15" />
-            <IconMaximize v-else :size="15" />
-          </button>
           <div ref="moreHost" class="note-more-host">
             <button type="button" class="note-native-icon-btn" aria-label="更多笔记操作" title="更多笔记操作" @click="moreOpen = !moreOpen; readingSettingsOpen = false"><IconDots :size="16" /></button>
             <section v-if="moreOpen" class="note-more-menu">
@@ -1587,16 +1542,18 @@ watch(immersiveOpen, (open) => {
         </div>
       </header>
 
-      <RichTextToolbar
-        v-if="editor && collaborationContentReady && showFormatToolbar"
-        :editor="editor"
-        attachment
-        diagram
-        native-style
-        @link="setLink"
-        @attachment="openFilePicker('embedded')"
-        @diagram="openDiagramEditor(null, (payload) => { editor?.chain().focus().insertContent(payload).run() })"
-      />
+      <div v-if="showFormatToolbar" class="note-native-toolbar-slot">
+        <RichTextToolbar
+          :editor="editor"
+          :disabled="!collaborationContentReady"
+          attachment
+          diagram
+          native-style
+          @link="setLink"
+          @attachment="openFilePicker('embedded')"
+          @diagram="openDiagramEditor(null, (payload) => { editor?.chain().focus().insertContent(payload).run() })"
+        />
+      </div>
       <input ref="fileInput" class="sr-only" type="file" multiple :accept="fileAccept" @change="handleFiles(($event.target as HTMLInputElement).files)" />
 
       <div class="note-native-scroll-shell">
@@ -1615,37 +1572,38 @@ watch(immersiveOpen, (open) => {
           </button>
         </nav>
 
-        <div ref="scrollAreaRef" class="note-native-scroll-area">
+        <div ref="scrollAreaRef" class="note-native-scroll-area" @scroll.passive="syncActiveOutlineFromScroll">
           <div class="note-native-canvas">
-            <div class="note-native-meta-strip">
-              <span aria-live="polite">{{ noteMetaStats }}</span>
-              <span v-if="collaborationSession" class="note-native-sync-dot" :class="collaborationStatus" role="status" :title="collaborationStatusLabel">{{ collaborationStatusLabel }}</span>
-            </div>
             <input
               v-model="title"
               class="note-title-input note-native-title-input"
               aria-label="笔记标题"
               placeholder="未命名笔记"
               maxlength="500"
-              :disabled="!collaborationContentReady"
+              :readonly="!collaborationContentReady"
               @input="onTitleInput"
               @blur="commitCollaborativeTitle"
             />
+            <div class="note-native-meta-strip">
+              <span aria-live="polite">{{ noteMetaStats }}</span>
+              <span v-if="collaborationSession" class="note-native-sync-dot" :class="collaborationStatus" role="status" :title="collaborationStatusLabel">{{ collaborationStatusLabel }}</span>
+            </div>
             <div class="selection-menu-host">
-              <BubbleMenu v-if="editor" :editor="editor" :tippy-options="bubbleMenuOptions" class="selection-menu">
+              <BubbleMenu v-if="editor" :key="`bubble-${editorMountKey}`" :editor="editor" :tippy-options="bubbleMenuOptions" class="selection-menu">
                 <button type="button" @mousedown.prevent @click="createTodoFromSelection">创建代办</button>
                 <button type="button" @mousedown.prevent @click="copySelection">复制</button>
               </BubbleMenu>
             </div>
             <RichTextDocument
               v-if="!editor"
+              :key="`fallback-${note.id}`"
               class="note-editor-collaboration-fallback"
               :model-value="editorContent ?? note.contentJson"
               :editable="false"
             />
-            <EditorContent v-else class="tiptap-editor" :editor="editor" />
+            <EditorContent v-else :key="`editor-${editorMountKey}`" class="tiptap-editor" :editor="editor" />
 
-            <section class="note-native-bottom-section">
+            <section v-if="visibleAttachments.length > 0" class="note-native-bottom-section">
               <div class="note-native-bottom-header">
                 <button type="button" class="note-native-bottom-toggle" :class="{ open: attachmentPanelOpen }" :aria-expanded="attachmentPanelOpen" aria-controls="note-file-attachments" @click="attachmentPanelOpen = !attachmentPanelOpen">
                   <IconChevronRight :size="13" />

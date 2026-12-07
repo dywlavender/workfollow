@@ -35,6 +35,10 @@ const props = withDefaults(defineProps<{
   uploadFile?: ((file: File) => Promise<{ id: string }>) | null
   /** 协同服务的 awareness（可编辑分享传入）；用于流程图编辑存在感。 */
   diagramAwareness?: AwarenessLike | null
+  /** 使用笔记原生单行居中格式栏风格。 */
+  nativeToolbar?: boolean
+  /** 将格式栏固定在顶部、正文与前后插槽置于内部滚动画布中（与个人笔记编辑栏一致）。 */
+  dockedToolbar?: boolean
 }>(), {
   document: null,
   modelValue: null,
@@ -48,6 +52,8 @@ const props = withDefaults(defineProps<{
   uploadImage: null,
   uploadFile: null,
   diagramAwareness: null,
+  nativeToolbar: false,
+  dockedToolbar: false,
 })
 
 const emit = defineEmits<{
@@ -416,9 +422,19 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div v-bind="$attrs" class="rich-text-document" :class="{ readonly: !editable }">
-    <RichTextToolbar v-if="editable && editor" :editor="editor" :diagram="Boolean(uploadFile || uploadImage)" @link="setLink" @diagram="openDiagramEditor({}, (payload) => { editor?.chain().focus().insertContent(payload).run() })" />
-    <EditorContent :editor="editor ?? undefined" />
+  <div v-bind="$attrs" class="rich-text-document" :class="{ readonly: !editable, 'is-docked-toolbar': dockedToolbar }">
+    <div v-if="editable && dockedToolbar" class="note-native-toolbar-slot">
+      <RichTextToolbar :editor="editor" :native-style="nativeToolbar" :diagram="Boolean(uploadFile || uploadImage)" @link="setLink" @diagram="openDiagramEditor({}, (payload) => { editor?.chain().focus().insertContent(payload).run() })" />
+    </div>
+    <RichTextToolbar v-else-if="editable && editor" :editor="editor" :native-style="nativeToolbar" :diagram="Boolean(uploadFile || uploadImage)" @link="setLink" @diagram="openDiagramEditor({}, (payload) => { editor?.chain().focus().insertContent(payload).run() })" />
+    <div v-if="dockedToolbar" class="collab-native-scroll">
+      <div class="collab-native-canvas">
+        <slot name="before-editor" />
+        <EditorContent :editor="editor ?? undefined" />
+        <slot name="after-editor" />
+      </div>
+    </div>
+    <EditorContent v-else :editor="editor ?? undefined" />
     <span v-if="diagramNotice" class="rich-text-diagram-notice" role="status">{{ diagramNotice }}</span>
     <EditorLinkDialog ref="linkDialog" :editor="() => editor" />
     <DrawioEditorModal ref="drawioModal" />

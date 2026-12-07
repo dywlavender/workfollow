@@ -127,6 +127,7 @@ export function createDocumentCollaboration(
       provider.flushPendingUpdates()
       provider.destroy()
       websocketProvider.destroy()
+      void persistence?.destroy().catch(() => undefined)
       document.destroy()
     },
   }

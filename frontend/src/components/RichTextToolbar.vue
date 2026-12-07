@@ -23,18 +23,19 @@ import {
   IconTrash,
   IconTypography,
 } from '@tabler/icons-vue'
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import EditorFontSizeSelect from '@/components/editor/EditorFontSizeSelect.vue'
 import { workFollowHighlightColors, workFollowTextColors } from '@/modules/editor/tiptap'
 import { tableColumnLimit } from '@/modules/editor/tableSizing'
 
 const props = withDefaults(defineProps<{
-  editor: Editor
+  editor: Editor | null
   attachment?: boolean
   diagram?: boolean
   nativeStyle?: boolean
-}>(), { attachment: false, diagram: false, nativeStyle: false })
+  disabled?: boolean
+}>(), { attachment: false, diagram: false, nativeStyle: false, disabled: false })
 
 const emit = defineEmits<{
   link: []
@@ -60,6 +61,7 @@ const selectedTableSize = computed(() => ({
 let editorResizeObserver: ResizeObserver | undefined
 
 const activeBlockLabel = computed(() => {
+  if (!props.editor || props.editor.isDestroyed) return '正文'
   if (props.editor.isActive('heading', { level: 1 })) return '标题 1'
   if (props.editor.isActive('heading', { level: 2 })) return '标题 2'
   if (props.editor.isActive('heading', { level: 3 })) return '标题 3'
@@ -67,6 +69,7 @@ const activeBlockLabel = computed(() => {
 })
 
 function setBlockType(kind: 'p' | 'h1' | 'h2' | 'h3') {
+  if (!props.editor) return
   const chain = props.editor.chain().focus()
   if (kind === 'p') chain.setParagraph().run()
   else if (kind === 'h1') chain.toggleHeading({ level: 1 }).run()
@@ -75,12 +78,14 @@ function setBlockType(kind: 'p' | 'h1' | 'h2' | 'h3') {
   blockMenuOpen.value = false
 }
 
-function setTextColor(editor: Editor, color: string | null) {
+function setTextColor(editor: Editor | null, color: string | null) {
+  if (!editor) return
   editor.chain().focus().setMark('textStyle', { color }).run()
   colorMenuOpen.value = null
 }
 
-function setHighlightColor(editor: Editor, color: string | null) {
+function setHighlightColor(editor: Editor | null, color: string | null) {
+  if (!editor) return
   const chain = editor.chain().focus()
   if (color) chain.setHighlight({ color }).run()
   else chain.unsetHighlight().run()
@@ -95,7 +100,9 @@ function closeAllMenus() {
 }
 
 function measureEditorWidth() {
-  const editorElement = props.editor.view.dom
+  if (!props.editor || props.editor.isDestroyed) return
+  const editorElement = props.editor.view?.dom
+  if (!editorElement) return
   const styles = window.getComputedStyle(editorElement)
   editorContentWidth.value = Math.max(
     0,
@@ -104,7 +111,11 @@ function measureEditorWidth() {
 }
 
 function refreshTableState() {
-  tableActive.value = props.editor.isActive('table')
+  if (!props.editor || props.editor.isDestroyed) {
+    tableActive.value = false
+    return
+  }
+  tableActive.value = Boolean(props.editor.isActive('table'))
 }
 
 function toggleTableMenu() {
@@ -118,52 +129,68 @@ function toggleTableMenu() {
 }
 
 function insertTable(rows: number, cols: number) {
-  props.editor.chain().focus().insertTable({ rows, cols, withHeaderRow: true }).run()
+  props.editor?.chain().focus().insertTable({ rows, cols, withHeaderRow: true }).run()
   tableMenuOpen.value = false
 }
 
 function runTableCommand(command: 'addRowAfter' | 'deleteRow' | 'addColumnAfter' | 'deleteColumn' | 'deleteTable') {
-  props.editor.chain().focus()[command]().run()
+  props.editor?.chain().focus()[command]().run()
 }
 
 function runInsert(kind: 'code' | 'mermaid' | 'table' | 'hr' | 'attachment' | 'diagram') {
   insertMenuOpen.value = false
-  if (kind === 'code') props.editor.chain().focus().toggleCodeBlock().run()
+  if (kind === 'code') props.editor?.chain().focus().toggleCodeBlock().run()
   else if (kind === 'mermaid') {
-    props.editor.chain().focus().insertContent({
+    props.editor?.chain().focus().insertContent({
       type: 'codeBlock',
       attrs: { language: 'mermaid' },
       content: [{ type: 'text', text: 'flowchart LR\n  A[开始] --> B[处理] --> C[完成]' }],
     }).run()
   }
-  else if (kind === 'table') props.editor.chain().focus().insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run()
-  else if (kind === 'hr') props.editor.chain().focus().setHorizontalRule().run()
+  else if (kind === 'table') props.editor?.chain().focus().insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run()
+  else if (kind === 'hr') props.editor?.chain().focus().setHorizontalRule().run()
   else if (kind === 'attachment') emit('attachment')
   else emit('diagram')
 }
 
-onMounted(() => {
-  document.addEventListener('click', closeAllMenus)
-  props.editor.on('transaction', refreshTableState)
+function bindEditor(nextEditor: Editor | null, prevEditor?: Editor | null) {
+  prevEditor?.off('transaction', refreshTableState)
+  editorResizeObserver?.disconnect()
+  editorResizeObserver = undefined
+  if (!nextEditor || nextEditor.isDestroyed) {
+    tableActive.value = false
+    return
+  }
+  nextEditor.on('transaction', refreshTableState)
   refreshTableState()
   void nextTick(() => {
+    if (props.editor !== nextEditor || nextEditor.isDestroyed || !nextEditor.view?.dom) return
     measureEditorWidth()
     editorResizeObserver = new ResizeObserver(measureEditorWidth)
-    editorResizeObserver.observe(props.editor.view.dom)
+    editorResizeObserver.observe(nextEditor.view.dom)
   })
+}
+
+watch(() => props.editor, (nextEditor, prevEditor) => {
+  bindEditor(nextEditor, prevEditor)
+})
+
+onMounted(() => {
+  document.addEventListener('click', closeAllMenus)
+  bindEditor(props.editor)
 })
 onBeforeUnmount(() => {
   document.removeEventListener('click', closeAllMenus)
-  props.editor.off('transaction', refreshTableState)
+  props.editor?.off('transaction', refreshTableState)
   editorResizeObserver?.disconnect()
 })
 </script>
 
 <template>
-  <div class="editor-toolbar" :class="{ 'is-native-toolbar': nativeStyle }" role="toolbar" aria-label="编辑工具栏">
+  <div class="editor-toolbar" :class="{ 'is-native-toolbar': nativeStyle, 'is-pending': !editor || disabled }" role="toolbar" aria-label="编辑工具栏">
     <template v-if="nativeStyle">
-      <button type="button" title="撤销" aria-label="撤销" :disabled="!editor.can().undo()" @mousedown.prevent @click="editor.chain().focus().undo().run()"><IconArrowBackUp :size="15" /></button>
-      <button type="button" title="重做" aria-label="重做" :disabled="!editor.can().redo()" @mousedown.prevent @click="editor.chain().focus().redo().run()"><IconArrowForwardUp :size="15" /></button>
+      <button type="button" title="撤销" aria-label="撤销" :disabled="!editor?.can().undo()" @mousedown.prevent @click="editor?.chain().focus().undo().run()"><IconArrowBackUp :size="15" /></button>
+      <button type="button" title="重做" aria-label="重做" :disabled="!editor?.can().redo()" @mousedown.prevent @click="editor?.chain().focus().redo().run()"><IconArrowForwardUp :size="15" /></button>
       <span class="native-tb-sep" aria-hidden="true" />
       <div class="native-tb-dropdown-host" @click.stop>
         <button type="button" class="native-tb-block-trigger" title="段落与标题" aria-haspopup="menu" :aria-expanded="blockMenuOpen" @mousedown.prevent @click="blockMenuOpen = !blockMenuOpen; colorMenuOpen = null; tableMenuOpen = false; insertMenuOpen = false">
@@ -181,15 +208,15 @@ onBeforeUnmount(() => {
       <span class="native-tb-sep" aria-hidden="true" />
     </template>
     <template v-else>
-      <button type="button" :class="{ active: editor.isActive('heading', { level: 2 }) }" title="标题" aria-label="二级标题" @mousedown.prevent @click="editor.chain().focus().toggleHeading({ level: 2 }).run()">H2</button>
-      <EditorFontSizeSelect :editor="editor" />
+      <button type="button" :class="{ active: editor?.isActive('heading', { level: 2 }) }" title="标题" aria-label="二级标题" @mousedown.prevent @click="editor?.chain().focus().toggleHeading({ level: 2 }).run()">H2</button>
+      <EditorFontSizeSelect v-if="editor" :editor="editor" />
     </template>
 
-    <button type="button" :class="{ active: editor.isActive('bold') }" title="粗体" aria-label="粗体" @mousedown.prevent @click="editor.chain().focus().toggleBold().run()"><strong>B</strong></button>
-    <button type="button" :class="{ active: editor.isActive('italic') }" title="斜体" aria-label="斜体" @mousedown.prevent @click="editor.chain().focus().toggleItalic().run()"><em>I</em></button>
-    <button type="button" :class="{ active: editor.isActive('underline') }" title="下划线" aria-label="下划线" @mousedown.prevent @click="editor.chain().focus().toggleUnderline().run()"><u>U</u></button>
-    <button v-if="nativeStyle" type="button" :class="{ active: editor.isActive('strike') }" title="删除线" aria-label="删除线" @mousedown.prevent @click="editor.chain().focus().toggleStrike().run()"><IconStrikethrough :size="15" /></button>
-    <button v-if="nativeStyle" type="button" title="代码块" aria-label="代码块" :class="{ active: editor.isActive('codeBlock') }" @mousedown.prevent @click="editor.chain().focus().toggleCodeBlock().run()"><IconCode :size="15" /></button>
+    <button type="button" :class="{ active: editor?.isActive('bold') }" title="粗体" aria-label="粗体" @mousedown.prevent @click="editor?.chain().focus().toggleBold().run()"><strong>B</strong></button>
+    <button type="button" :class="{ active: editor?.isActive('italic') }" title="斜体" aria-label="斜体" @mousedown.prevent @click="editor?.chain().focus().toggleItalic().run()"><em>I</em></button>
+    <button type="button" :class="{ active: editor?.isActive('underline') }" title="下划线" aria-label="下划线" @mousedown.prevent @click="editor?.chain().focus().toggleUnderline().run()"><u>U</u></button>
+    <button v-if="nativeStyle" type="button" :class="{ active: editor?.isActive('strike') }" title="删除线" aria-label="删除线" @mousedown.prevent @click="editor?.chain().focus().toggleStrike().run()"><IconStrikethrough :size="15" /></button>
+    <button v-if="nativeStyle" type="button" title="代码块" aria-label="代码块" :class="{ active: editor?.isActive('codeBlock') }" @mousedown.prevent @click="editor?.chain().focus().toggleCodeBlock().run()"><IconCode :size="15" /></button>
 
     <div class="note-color-host" @click.stop>
       <button type="button" class="note-color-trigger native-tb-color-btn" title="文字颜色" aria-label="文字颜色" @mousedown.prevent @click="colorMenuOpen = colorMenuOpen === 'text' ? null : 'text'; blockMenuOpen = false; tableMenuOpen = false; insertMenuOpen = false">
@@ -208,13 +235,13 @@ onBeforeUnmount(() => {
     </div>
 
     <span v-if="nativeStyle" class="native-tb-sep" aria-hidden="true" />
-    <button type="button" title="无序列表" aria-label="无序列表" :class="{ active: editor.isActive('bulletList') }" @mousedown.prevent @click="editor.chain().focus().toggleBulletList().run()"><IconList :size="15" /></button>
-    <button type="button" title="有序列表" aria-label="有序列表" :class="{ active: editor.isActive('orderedList') }" @mousedown.prevent @click="editor.chain().focus().toggleOrderedList().run()"><IconListNumbers :size="15" /></button>
-    <button type="button" title="代办列表" aria-label="代办列表" :class="{ active: editor.isActive('taskList') }" @mousedown.prevent @click="editor.chain().focus().toggleTaskList().run()"><IconListCheck :size="15" /></button>
+    <button type="button" title="无序列表" aria-label="无序列表" :class="{ active: editor?.isActive('bulletList') }" @mousedown.prevent @click="editor?.chain().focus().toggleBulletList().run()"><IconList :size="15" /></button>
+    <button type="button" title="有序列表" aria-label="有序列表" :class="{ active: editor?.isActive('orderedList') }" @mousedown.prevent @click="editor?.chain().focus().toggleOrderedList().run()"><IconListNumbers :size="15" /></button>
+    <button type="button" title="代办列表" aria-label="代办列表" :class="{ active: editor?.isActive('taskList') }" @mousedown.prevent @click="editor?.chain().focus().toggleTaskList().run()"><IconListCheck :size="15" /></button>
 
     <span v-if="nativeStyle" class="native-tb-sep" aria-hidden="true" />
-    <button type="button" title="引用" aria-label="引用" :class="{ active: editor.isActive('blockquote') }" @mousedown.prevent @click="editor.chain().focus().toggleBlockquote().run()"><IconQuote :size="15" /></button>
-    <button v-if="!nativeStyle" type="button" title="代码块" aria-label="代码块" :class="{ active: editor.isActive('codeBlock') }" @mousedown.prevent @click="editor.chain().focus().toggleCodeBlock().run()"><IconCode :size="15" /></button>
+    <button type="button" title="引用" aria-label="引用" :class="{ active: editor?.isActive('blockquote') }" @mousedown.prevent @click="editor?.chain().focus().toggleBlockquote().run()"><IconQuote :size="15" /></button>
+    <button v-if="!nativeStyle" type="button" title="代码块" aria-label="代码块" :class="{ active: editor?.isActive('codeBlock') }" @mousedown.prevent @click="editor?.chain().focus().toggleCodeBlock().run()"><IconCode :size="15" /></button>
     <div class="table-insert-host" @click.stop>
       <button type="button" :class="{ active: tableMenuOpen }" title="插入表格" aria-label="插入表格" aria-haspopup="dialog" :aria-expanded="tableMenuOpen" @mousedown.prevent @click="toggleTableMenu"><IconTable :size="15" /></button>
       <section v-if="tableMenuOpen" class="table-size-picker" role="dialog" aria-label="选择表格大小">

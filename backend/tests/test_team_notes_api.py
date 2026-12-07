@@ -165,3 +165,45 @@ def test_stale_concurrent_approval_creates_only_one_team_note(client: TestClient
         assert conflict.value.status_code == 409
 
     assert db.scalar(select(func.count(TeamNote.id)).where(TeamNote.source_submission_id == submission_id)) == 1
+
+
+def test_stale_returned_update_can_be_withdrawn_and_replaced(client: TestClient, db) -> None:
+    member = add_note_user(db, "40000000-0000-0000-0000-000000000022", "update-author")
+    team_id = client.post("/api/teams", json={"name": "更新冲突"}).json()["id"]
+    assert client.post(
+        f"/api/teams/{team_id}/members", json={"identifier": member.username, "role": "MEMBER"}
+    ).status_code == 201
+    member_client = login_note_user(client.app, member.username)
+    published = client.post("/api/team/knowledge", json={"title": "已发布 V1"}).json()
+    knowledge_url = f"/api/team/knowledge/{published['id']}"
+    draft = member_client.post(f"{knowledge_url}/update-draft").json()
+    submission = member_client.post(
+        f"/api/notes/{draft['id']}/submissions",
+        json={"type": "UPDATE", "targetTeamNoteId": published["id"]},
+    ).json()
+    submission_url = f"/api/note-submissions/{submission['id']}"
+    assert submission["baseTeamNoteVersionNo"] == 1
+    committed = client.put(f"{knowledge_url}/commit", json={"title": "已发布 V2", "baseVersion": 1})
+    assert committed.json()["versionNo"] == 2
+    assert client.post(f"{submission_url}/approve", json={}).status_code == 409
+    returned = client.post(f"{submission_url}/request-revision", json={"reason": "请基于新版重新提交"})
+    assert returned.json()["status"] == "NEEDS_REVISION"
+    assert client.post(f"{submission_url}/withdraw").status_code == 403
+
+    withdrawn = member_client.post(f"{submission_url}/withdraw")
+    assert withdrawn.json()["status"] == "WITHDRAWN"
+    assert withdrawn.json()["snapshotContentJson"] == submission["snapshotContentJson"]
+    detail = member_client.get(knowledge_url).json()
+    assert detail["myUpdateDraftNoteId"] is None
+    old_draft = member_client.get(f"/api/notes/{draft['id']}").json()
+    assert old_draft["isKnowledgeUpdateDraft"] is False
+    assert old_draft["title"] == draft["title"]
+    new_draft = member_client.post(f"{knowledge_url}/update-draft").json()
+    assert new_draft["id"] != draft["id"]
+    assert new_draft["copiedFromTeamNoteVersionNo"] == 2
+    replacement = member_client.post(
+        f"/api/notes/{new_draft['id']}/submissions",
+        json={"type": "UPDATE", "targetTeamNoteId": published["id"]},
+    )
+    assert replacement.status_code == 201, replacement.text
+    assert replacement.json()["baseTeamNoteVersionNo"] == 2

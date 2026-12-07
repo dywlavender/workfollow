@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { IconArchive, IconCopy, IconEye, IconHistory, IconLink, IconRefresh, IconSettings, IconTrash, IconX } from '@tabler/icons-vue'
+import { IconCheck, IconCopy, IconEye, IconHistory, IconLink, IconSettings, IconTrash, IconX } from '@tabler/icons-vue'
 import * as Y from 'yjs'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 
@@ -58,6 +58,9 @@ const visibleAttachments = computed(() => filterStandaloneAttachments(
   props.note?.attachments ?? [],
   contentJson.value,
 ))
+const knowledgeProvenance = computed(() =>
+  `${props.note?.category?.name ?? '未分类'} · ${props.note?.sourceAuthor?.nickname ?? '管理员'}贡献`,
+)
 
 const collaborationStatusLabel = computed(() => {
   if (!collaborationSession.value) return ''
@@ -178,24 +181,31 @@ function startCollaboration(note: TeamNote) {
   let session: DocumentCollaborationSession | null = null
   session = createKnowledgeDraftCollaboration(note.id, null, {
     onStatus: (status) => {
-      if (props.note?.id === note.id) collaborationStatus.value = status
+      if (props.note?.id !== note.id || collaborationSession.value !== session) return
+      collaborationStatus.value = status
       if (status === 'connected') window.clearTimeout(collaborationSeedTimer)
-      else if (status === 'disconnected' || (status === 'error' && !collaborationInitializationAuthFailed.value)) scheduleOfflineSeed(note)
+      else if (status === 'disconnected' || (status === 'error' && !collaborationInitializationAuthFailed.value)) {
+        if (session) scheduleOfflineSeed(note, session)
+      }
     },
     onSynced: () => {
-      if (props.note?.id !== note.id || !session) return
+      if (props.note?.id !== note.id || !session || collaborationSession.value !== session) return
+      const currentSession = session
       collaborationStatus.value = 'connected'
       window.clearTimeout(collaborationSeedTimer)
       void initializeCollaborativeField(
         `knowledge-draft:${note.id}`,
         'metadata',
-        (initial) => seedMetadataDocument(note, session!.document, initial),
+        (initial) => {
+          if (collaborationSession.value === currentSession) seedMetadataDocument(note, currentSession.document, initial)
+        },
       ).then(() => {
-        if (props.note?.id !== note.id || !session) return
-        inspectDraftVersion(note, session.document)
-        bindMetadata(session.document)
+        if (props.note?.id !== note.id || collaborationSession.value !== currentSession) return
+        inspectDraftVersion(note, currentSession.document)
+        bindMetadata(currentSession.document)
         collaborationContentReady.value = true
       }).catch((error) => {
+        if (props.note?.id !== note.id || collaborationSession.value !== currentSession) return
         collaborationContentReady.value = false
         if (error instanceof CollaborationInitializationError && error.kind === 'auth') collaborationInitializationAuthFailed.value = true
         collaborationStatus.value = 'error'
@@ -203,11 +213,12 @@ function startCollaboration(note: TeamNote) {
       })
     },
     onUnsyncedChanges: (count) => {
-      if (props.note?.id !== note.id) return
+      if (props.note?.id !== note.id || collaborationSession.value !== session) return
       collaborationPendingChanges.value = count
       if (count === 0) scheduleProjectionConfirmation()
     },
     onError: (message) => {
+      if (props.note?.id !== note.id || collaborationSession.value !== session) return
       collaborationInitializationAuthFailed.value = /认证|权限|登录|unauthor/i.test(message)
       collaborationStatus.value = 'error'
       collaborationError.value = message
@@ -216,26 +227,29 @@ function startCollaboration(note: TeamNote) {
   collaborationSession.value = session
 }
 
-function scheduleOfflineSeed(note: TeamNote) {
+function scheduleOfflineSeed(note: TeamNote, expectedSession: DocumentCollaborationSession) {
   window.clearTimeout(collaborationSeedTimer)
   collaborationSeedTimer = window.setTimeout(() => {
     const session = collaborationSession.value
     if (
       props.note?.id === note.id
-      && session
+      && session === expectedSession
       && !session.provider.isSynced
       && (collaborationStatus.value === 'disconnected' || collaborationStatus.value === 'error')
     ) {
       void initializeCollaborativeField(
         `knowledge-draft:${note.id}`,
         'metadata',
-        (initial) => seedMetadataDocument(note, session!.document, initial),
+        (initial) => {
+          if (collaborationSession.value === session) seedMetadataDocument(note, session.document, initial)
+        },
       ).then(() => {
-        if (props.note?.id !== note.id || !session) return
+        if (props.note?.id !== note.id || collaborationSession.value !== session) return
         inspectDraftVersion(note, session.document)
         bindMetadata(session.document)
         collaborationContentReady.value = true
       }).catch((error) => {
+        if (props.note?.id !== note.id || collaborationSession.value !== session) return
         collaborationStatus.value = 'error'
         collaborationError.value = error instanceof Error ? error.message : '协同元数据初始化失败'
       })
@@ -425,17 +439,143 @@ watch(() => props.note?.versionNo, (versionNo) => {
 </script>
 
 <template>
-  <section class="notes-column editor-column collaboration-reader knowledge-detail" @click="closeSettings">
-    <div v-if="!note" class="editor-empty"><IconEye :size="28" /><strong>选择一篇团队知识</strong></div>
+  <section class="notes-column editor-column collaboration-reader knowledge-detail is-native-collab-detail" @click="closeSettings">
+    <div v-if="!note" class="editor-empty">
+      <span><IconEye :size="24" /></span>
+      <strong>选择一篇团队知识</strong>
+      <p>从左侧团队知识库选择文档阅读，有权限的成员可直接在线协同维护。</p>
+    </div>
     <template v-else>
-      <header class="editor-header knowledge-header">
-        <div class="knowledge-title-block"><span>{{ note.category?.name ?? '未分类' }} · {{ note.sourceAuthor?.nickname ?? '管理员' }}贡献</span><input v-if="note.permissions.canEdit" v-model="title" aria-label="知识标题" :disabled="!collaborationContentReady || staleDraftVersion" @input="replaceTitle" @blur="replaceTitle" /><h1 v-else>{{ note.title }}</h1></div>
-        <div class="knowledge-actions"><span v-if="note.permissions.canEdit && collaborationSession" class="task-collaboration-state" :class="collaborationStatus" role="status" :title="collaborationError || collaborationStatusLabel">{{ collaborationStatusLabel }}</span><span v-if="staleDraftVersion" class="readonly-badge">草稿基于旧版本，请刷新后再编辑</span><span class="task-editor-save-state" aria-live="polite">{{ formatLastSavedAt(lastSavedAt) }}</span><span v-if="!note.permissions.canEdit" class="readonly-badge"><IconEye :size="13" />只读</span><span v-if="!note.permissions.canEdit && updateState === 'pending'" class="readonly-badge">更新审核中</span><span v-else-if="!note.permissions.canEdit && updateState === 'needs-revision'" class="readonly-badge">更新需修改</span><button class="secondary-button" type="button" @click="copyStableLink"><IconLink :size="14" />{{ linkCopied ? '已复制链接' : '复制链接' }}</button><button class="secondary-button" type="button" @click="emit('copy', note)"><IconCopy :size="14" />复制到我的笔记</button><button v-if="!note.permissions.canEdit" class="secondary-button" type="button" :disabled="updateState === 'pending'" @click="emit('updateRequest', note)">{{ updateState === 'draft' ? '继续编辑更新' : updateState === 'needs-revision' ? '继续修改更新' : updateState === 'pending' ? '更新审核中' : '复制并编辑更新' }}</button><button class="mini-action" type="button" title="版本历史" @click="emit('versions', note)"><IconHistory :size="16" /></button><div v-if="note.permissions.canEdit || note.permissions.canDelete" ref="settingsHost" class="knowledge-settings-host" @click.stop><button ref="settingsTrigger" class="mini-action" type="button" title="知识设置" aria-label="知识设置" :aria-expanded="settingsOpen" @click="toggleSettings"><IconSettings :size="16" /></button><Teleport to="body"><section v-if="settingsOpen" ref="settingsMenu" class="knowledge-settings-menu" role="dialog" aria-label="知识设置" :style="settingsMenuStyle ?? undefined" @click.stop><header><strong>知识设置</strong><button class="knowledge-settings-close" type="button" aria-label="关闭知识设置" @click="closeSettings"><IconX :size="15" /></button></header><div v-if="note.permissions.canEdit" class="knowledge-settings-fields"><label><span>知识分类</span><select v-model="categoryId" :disabled="!collaborationContentReady || staleDraftVersion" @change="onCategoryChange"><option value="">未分类</option><option v-for="category in categories" :key="category.id" :value="category.id">{{ category.name }}</option></select></label><label><span>团队标签</span><input v-model="tags" :disabled="!collaborationContentReady || staleDraftVersion" placeholder="输入标签，空格分隔" @input="onTagsInput" /></label></div><div v-if="note.permissions.canEdit" class="knowledge-settings-actions"><button class="primary-button" type="button" :disabled="saving || !title.trim() || !collaborationContentReady || !collaborationBodyReady || staleDraftVersion" @click="saveFromSettings">保存修改</button><button class="secondary-button" type="button" @click="archiveOrRestoreFromSettings"><IconArchive v-if="note.status === 'PUBLISHED'" :size="14" /><IconRefresh v-else :size="14" />{{ note.status === 'PUBLISHED' ? '归档知识' : '恢复发布' }}</button></div><button v-if="note.permissions.canDelete" class="knowledge-settings-delete" type="button" @click="deleteFromSettings"><IconTrash :size="14" />彻底删除</button></section></Teleport></div></div>
+      <header class="note-native-topbar collab-native-topbar">
+        <div class="note-native-topbar-left">
+          <span class="collab-native-crumb" :title="knowledgeProvenance">{{ note.category?.name ?? '未分类' }}</span>
+          <span class="note-native-collab-pill">V{{ note.versionNo }}</span>
+          <span v-if="!note.permissions.canEdit" class="note-native-collab-pill"><IconEye :size="12" />只读</span>
+          <span v-if="!note.permissions.canEdit && updateState === 'pending'" class="note-native-collab-pill editable">更新审核中</span>
+          <span v-else-if="!note.permissions.canEdit && updateState === 'needs-revision'" class="note-native-collab-pill">更新需修改</span>
+          <span v-if="staleDraftVersion" class="note-native-collab-pill">草稿基于旧版本，请刷新</span>
+        </div>
+        <div class="note-native-topbar-right">
+          <button v-if="!note.permissions.canEdit" class="collab-native-ghost-btn" type="button" :disabled="updateState === 'pending'" @click="emit('updateRequest', note)">
+            <span>{{ updateState === 'draft' ? '继续编辑更新' : updateState === 'needs-revision' ? '继续修改更新' : updateState === 'pending' ? '更新审核中' : '复制并编辑更新' }}</span>
+          </button>
+          <button class="note-native-icon-btn" :class="{ active: linkCopied }" type="button" :title="linkCopied ? '已复制链接' : '复制链接'" :aria-label="linkCopied ? '已复制链接' : '复制链接'" @click="copyStableLink">
+            <IconCheck v-if="linkCopied" :size="15" />
+            <IconLink v-else :size="15" />
+          </button>
+          <button class="note-native-icon-btn" type="button" title="复制到我的笔记" aria-label="复制到我的笔记" @click="emit('copy', note)"><IconCopy :size="15" /></button>
+          <button class="note-native-icon-btn" type="button" title="版本历史" aria-label="版本历史" @click="emit('versions', note)"><IconHistory :size="15" /></button>
+          <div v-if="note.permissions.canEdit || note.permissions.canDelete" ref="settingsHost" class="knowledge-settings-host" @click.stop>
+            <button ref="settingsTrigger" class="note-native-icon-btn" :class="{ active: settingsOpen }" type="button" title="知识设置" aria-label="知识设置" :aria-expanded="settingsOpen" @click="toggleSettings"><IconSettings :size="15" /></button>
+            <Teleport to="body">
+              <section v-if="settingsOpen" ref="settingsMenu" class="knowledge-settings-menu" role="dialog" aria-label="知识设置" :style="settingsMenuStyle ?? undefined" @click.stop>
+                <header>
+                  <strong>知识设置</strong>
+                  <button class="knowledge-settings-close" type="button" aria-label="关闭知识设置" @click="closeSettings"><IconX :size="15" /></button>
+                </header>
+                <div v-if="note.permissions.canEdit" class="knowledge-settings-fields">
+                  <label>
+                    <span>知识分类</span>
+                    <select v-model="categoryId" :disabled="!collaborationContentReady || staleDraftVersion" @change="onCategoryChange">
+                      <option value="">未分类</option>
+                      <option v-for="category in categories" :key="category.id" :value="category.id">{{ category.name }}</option>
+                    </select>
+                  </label>
+                  <label>
+                    <span>团队标签</span>
+                    <input v-model="tags" :disabled="!collaborationContentReady || staleDraftVersion" placeholder="输入标签，空格分隔" @input="onTagsInput" />
+                  </label>
+                </div>
+                <div v-if="note.permissions.canEdit" class="knowledge-settings-actions">
+                  <button class="primary-button" type="button" :disabled="saving || !title.trim() || !collaborationContentReady || !collaborationBodyReady || staleDraftVersion" @click="saveFromSettings">保存修改</button>
+                </div>
+                <button v-if="note.permissions.canDelete" class="knowledge-settings-delete" type="button" @click="deleteFromSettings"><IconTrash :size="14" />彻底删除</button>
+              </section>
+            </Teleport>
+          </div>
+        </div>
       </header>
-      <ReadonlyAttachmentPanel label="文件附件" :attachments="visibleAttachments" />
-      <RichTextDocument v-if="note.permissions.canEdit && collaborationSession && collaborationContentReady" ref="documentRef" v-model="contentJson" :document="collaborationSession.document" :initial-content="note.contentJson" :collaboration-document-name="`knowledge-draft:${note.id}`" class="collaboration-document" :editable="!staleDraftVersion" :seed-ready="collaborationContentReady" @ready="collaborationBodyReady = true" @initialization-error="collaborationBodyReady = false; collaborationStatus = 'error'; collaborationError = $event" @update:plain-text="plainText = $event" />
-      <RichTextDocument v-else ref="documentRef" v-model="contentJson" class="collaboration-document" :editable="false" />
-      <footer class="knowledge-provenance"><span>稳定链接：/knowledge/{{ note.id }}</span><span v-if="note.sourceAuthor">贡献者：{{ note.sourceAuthor.nickname }}</span></footer>
+
+      <RichTextDocument
+        v-if="note.permissions.canEdit && collaborationSession && collaborationContentReady"
+        ref="documentRef"
+        v-model="contentJson"
+        :document="collaborationSession.document"
+        :initial-content="note.contentJson"
+        :collaboration-document-name="`knowledge-draft:${note.id}`"
+        class="collaboration-document collab-native-doc"
+        :editable="!staleDraftVersion"
+        :seed-ready="collaborationContentReady"
+        native-toolbar
+        docked-toolbar
+        @ready="collaborationBodyReady = true"
+        @initialization-error="collaborationBodyReady = false; collaborationStatus = 'error'; collaborationError = $event"
+        @update:plain-text="plainText = $event"
+      >
+        <template #before-editor>
+          <input
+            v-model="title"
+            class="note-native-title-input"
+            aria-label="知识标题"
+            placeholder="无标题知识"
+            :disabled="!collaborationContentReady || staleDraftVersion"
+            @input="replaceTitle"
+            @blur="replaceTitle"
+          />
+          <div class="note-native-meta-strip">
+            <span v-if="note.sourceAuthor" class="meta-author">{{ note.sourceAuthor.nickname }}</span>
+            <span class="knowledge-saved-time" aria-live="polite">{{ formatLastSavedAt(lastSavedAt) }}</span>
+            <span v-if="collaborationSession" class="note-native-sync-dot" :class="collaborationStatus" role="status" :title="collaborationError || collaborationStatusLabel">{{ collaborationStatusLabel }}</span>
+          </div>
+          <div v-if="note.tags.length" class="collab-native-tags">
+            <span v-for="tag in note.tags" :key="tag" class="collab-native-tag">#{{ tag }}</span>
+          </div>
+          <ReadonlyAttachmentPanel label="文件附件" :attachments="visibleAttachments" />
+        </template>
+        <template #after-editor>
+          <footer class="collab-native-provenance">
+            <span>/knowledge/{{ note.id }}</span>
+          </footer>
+        </template>
+      </RichTextDocument>
+
+      <template v-else>
+        <div v-if="note.permissions.canEdit" class="note-native-toolbar-slot" aria-hidden="true" />
+        <div class="collab-native-scroll">
+          <div class="collab-native-canvas">
+            <h1 class="note-native-doc-title">{{ note.title }}</h1>
+            <div class="note-native-meta-strip">
+              <span v-if="note.sourceAuthor" class="meta-author">{{ note.sourceAuthor.nickname }}</span>
+              <span class="knowledge-saved-time" aria-live="polite">{{ formatLastSavedAt(lastSavedAt) }}</span>
+              <span v-if="note.permissions.canEdit && collaborationSession" class="note-native-sync-dot" :class="collaborationStatus" role="status" :title="collaborationError || collaborationStatusLabel">{{ collaborationStatusLabel }}</span>
+            </div>
+            <div v-if="note.tags.length" class="collab-native-tags">
+              <span v-for="tag in note.tags" :key="tag" class="collab-native-tag">#{{ tag }}</span>
+            </div>
+            <ReadonlyAttachmentPanel label="文件附件" :attachments="visibleAttachments" />
+            <RichTextDocument ref="documentRef" v-model="contentJson" class="collaboration-document collab-native-doc" :editable="false" />
+            <footer class="collab-native-provenance">
+              <span>/knowledge/{{ note.id }}</span>
+            </footer>
+          </div>
+        </div>
+      </template>
     </template>
   </section>
 </template>
+
+<style scoped>
+.knowledge-provenance-category {
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 1150px) {
+  .knowledge-saved-time {
+    position: absolute;
+    inline-size: 1px;
+    block-size: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+}
+</style>

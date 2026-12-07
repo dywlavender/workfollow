@@ -5,13 +5,12 @@ import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vu
 
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
 import InputDialog from '@/components/InputDialog.vue'
-import CollaborativeNoteList from '@/components/notes/CollaborativeNoteList.vue'
 import FolderDialog from '@/components/notes/FolderDialog.vue'
 import KnowledgeDetail from '@/components/notes/KnowledgeDetail.vue'
+import KnowledgeVersionHistory from '@/components/notes/KnowledgeVersionHistory.vue'
 import MarkdownImportDialog from '@/components/notes/MarkdownImportDialog.vue'
 import NoteEditor from '@/components/notes/NoteEditor.vue'
-import NoteList from '@/components/notes/NoteList.vue'
-import NoteNavigation, { type NoteView } from '@/components/notes/NoteNavigation.vue'
+import NoteNavigation, { type NoteView, type TeamSection } from '@/components/notes/NoteNavigation.vue'
 import SearchResults from '@/components/notes/SearchResults.vue'
 import NoteTemplateDialog from '@/components/notes/NoteTemplateDialog.vue'
 import NoteTemplateEditorDialog from '@/components/notes/NoteTemplateEditorDialog.vue'
@@ -21,10 +20,9 @@ import PublishToKnowledgeDialog from '@/components/notes/PublishToKnowledgeDialo
 import ShareNotePopover from '@/components/notes/ShareNotePopover.vue'
 import SharedNoteDetail from '@/components/notes/SharedNoteDetail.vue'
 import SubmissionWorkspace from '@/components/notes/SubmissionWorkspace.vue'
-import { useDialogEscape } from '@/composables/useDialogEscape'
 import {
   approveSubmission, archiveKnowledge, copyKnowledge, copyNote, copySharedNote, deleteAttachment, deleteFolder, deleteKnowledge, deleteKnowledgeCategory, deleteNote,
-  fetchAttachments, fetchFolders, fetchKnowledge, fetchKnowledgeCategories, fetchKnowledgeNote, fetchKnowledgeVersions, fetchNote,
+  fetchAttachments, fetchFolders, fetchKnowledge, fetchKnowledgeCategories, fetchKnowledgeNote, fetchNote,
   deleteNoteTemplate, fetchMySubmissions, fetchNoteNavigationCounts, fetchNoteShares, fetchNotes, fetchNoteTemplates, fetchRelatedKnowledge,
   fetchReviewSubmissions, fetchSearch, fetchSharedNote, fetchSharedNotes, fetchNotesSharedByMe, fetchTeamMembers, importMarkdownNote, postFolder, postKnowledge, postNote,
   postKnowledgeCategory,
@@ -33,7 +31,7 @@ import {
   uploadAttachment, withdrawSubmission,
   type Attachment, type Folder, type KnowledgeCategory, type Note, type NoteListItem, type NoteNavigationCounts, type NoteShare, type NoteSharePermission, type SearchItem,
   type NoteTemplate, type SharedByMeNote, type SharedNote, type SubmissionPayload, type SubmissionReviewPayload, type TeamMember, type TeamNote,
-  type TeamNoteListItem, type TeamNoteSubmission, type TeamNoteVersion,
+  type TeamNoteListItem, type TeamNoteSubmission,
 } from '@/services/api'
 import { useAuthStore } from '@/stores/auth'
 import { useFeedbackStore } from '@/stores/feedback'
@@ -66,8 +64,11 @@ const members = ref<TeamMember[]>([])
 const shareMembers = ref<TeamMember[]>([])
 const submissions = ref<TeamNoteSubmission[]>([])
 const mySubmissions = ref<TeamNoteSubmission[]>([])
+const reviewSubmissions = ref<TeamNoteSubmission[]>([])
+const sectionLoading = ref<Partial<Record<TeamSection, boolean>>>({})
+const loadedTeamSections = new Set<TeamSection>()
 const relatedKnowledge = ref<TeamNote[]>([])
-const versions = ref<TeamNoteVersion[]>([])
+const historyNote = ref<{ id: string; title: string } | null>(null)
 const selectedFolderId = ref<string | null>(null)
 const selectedCategoryId = ref<string | null>(null)
 const selectedNote = ref<Note | null>(null)
@@ -167,8 +168,8 @@ const publishDialogOpen = ref(false)
 const publishType = ref<'CREATE' | 'UPDATE'>('CREATE')
 const publishTargetId = ref<string | null>(null)
 const publishTargetLocked = ref(false)
-const versionsOpen = ref(false)
-useDialogEscape(() => versionsOpen.value, () => { versionsOpen.value = false })
+const reviewRefresh = ref(0)
+const reviewFailure = ref<{ submissionId: string; message: string } | null>(null)
 const categoryDialogOpen = ref(false)
 const knowledgeCreateDialogOpen = ref(false)
 const categoryDialogMode = ref<'create' | 'rename'>('create')
@@ -401,7 +402,7 @@ function removeKnowledgeListItem(noteId: string) {
 }
 
 function replaceSubmission(item: TeamNoteSubmission) {
-  for (const list of [submissions, mySubmissions]) {
+  for (const list of [submissions, mySubmissions, reviewSubmissions]) {
     const index = list.value.findIndex((current) => current.id === item.id)
     if (index >= 0) list.value[index] = item
   }
@@ -409,7 +410,7 @@ function replaceSubmission(item: TeamNoteSubmission) {
 }
 
 function removeSubmission(itemId: string) {
-  for (const list of [submissions, mySubmissions]) {
+  for (const list of [submissions, mySubmissions, reviewSubmissions]) {
     const index = list.value.findIndex((item) => item.id === itemId)
     if (index >= 0) list.value.splice(index, 1)
   }
@@ -542,17 +543,53 @@ async function loadCollaboration() {
   members.value = loadedMembers
 }
 
+async function ensureTeamSectionLoaded(section: TeamSection) {
+  if (!hasTeam.value || sectionLoading.value[section]) return
+  if (loadedTeamSections.has(section)) return
+  sectionLoading.value = { ...sectionLoading.value, [section]: true }
+  try {
+    if (section === 'knowledge') {
+      await loadCollaboration()
+      loadedTeamSections.add('knowledge')
+      loadedTeamSections.add('submissions')
+    } else if (section === 'shared') {
+      sharedNotes.value = await fetchSharedNotes()
+      loadedTeamSections.add('shared')
+    } else if (section === 'sharedByMe') {
+      sharedByMeNotes.value = await fetchNotesSharedByMe()
+      loadedTeamSections.add('sharedByMe')
+    } else if (section === 'submissions' && selectedTeamId.value) {
+      mySubmissions.value = await fetchMySubmissions(selectedTeamId.value)
+      loadedTeamSections.add('submissions')
+    } else if (section === 'review' && selectedTeamId.value && canReview.value) {
+      const [loadedReview, loadedCategories] = await Promise.all([
+        fetchReviewSubmissions(selectedTeamId.value),
+        fetchKnowledgeCategories(selectedTeamId.value).catch(() => []),
+      ])
+      reviewSubmissions.value = loadedReview
+      if (loadedCategories.length || !categories.value.length) categories.value = loadedCategories
+      loadedTeamSections.add('review')
+    }
+  } catch (cause: any) {
+    fail(cause, '团队内容读取失败。')
+  } finally {
+    sectionLoading.value = { ...sectionLoading.value, [section]: false }
+  }
+}
+
 async function performLoadView() {
   viewLoading.value = true
   try {
     if (personalView.value) await loadPersonal()
     else if (currentView.value === 'shared') {
       sharedNotes.value = await fetchSharedNotes(search.value.trim() || undefined)
+      loadedTeamSections.add('shared')
       const requested = typeof route.query.shared === 'string' ? route.query.shared : selectedShared.value?.id
       // 深链或已有选中才打开，否则空态（同待办视图）。
       selectedShared.value = visibleSharedNotes.value.find((item) => item.id === requested) ?? null
     } else if (currentView.value === 'sharedByMe') {
       sharedByMeNotes.value = await fetchNotesSharedByMe()
+      loadedTeamSections.add('sharedByMe')
       const requested = typeof route.query.note === 'string' ? route.query.note : selectedNote.value?.id
       const summary = sharedByMeNotes.value.find((item) => item.id === requested) ?? null
       if (summary && summary.id !== selectedNote.value?.id) await selectPersonal(summary)
@@ -563,6 +600,8 @@ async function performLoadView() {
       }
     } else if (currentView.value === 'knowledge') {
       await loadCollaboration()
+      loadedTeamSections.add('knowledge')
+      loadedTeamSections.add('submissions')
       const requested = typeof route.query.knowledge === 'string' ? route.query.knowledge : selectedKnowledge.value?.id
       const summary = visibleKnowledge.value.find((item) => item.id === requested) ?? null
       if (summary && summary.id !== selectedKnowledge.value?.id) await selectKnowledge(summary)
@@ -570,11 +609,27 @@ async function performLoadView() {
     } else {
       if (!hasTeam.value || !selectedTeamId.value) {
         submissions.value = []
+        mySubmissions.value = []
+        reviewSubmissions.value = []
+        categories.value = []
         selectedSubmission.value = null
         relatedKnowledge.value = []
         return
       }
-      submissions.value = currentView.value === 'review' ? await fetchReviewSubmissions(selectedTeamId.value) : await fetchMySubmissions(selectedTeamId.value)
+      const teamId = selectedTeamId.value
+      const [loadedSubmissions, loadedCategories] = await Promise.all([
+        currentView.value === 'review' ? fetchReviewSubmissions(teamId) : fetchMySubmissions(teamId),
+        currentView.value === 'review' ? fetchKnowledgeCategories(teamId).catch(() => []) : Promise.resolve(null),
+      ])
+      submissions.value = loadedSubmissions
+      if (currentView.value === 'review') {
+        reviewSubmissions.value = loadedSubmissions
+        loadedTeamSections.add('review')
+      } else {
+        mySubmissions.value = loadedSubmissions
+        loadedTeamSections.add('submissions')
+      }
+      if (loadedCategories !== null) categories.value = loadedCategories
       const requestedSubmission = typeof route.query.submission === 'string' ? route.query.submission : selectedSubmission.value?.id
       const nextSubmission = submissions.value.find((item) => item.id === requestedSubmission) ?? null
       const submissionChanged = nextSubmission?.id !== selectedSubmission.value?.id
@@ -584,7 +639,7 @@ async function performLoadView() {
           ? fetchRelatedKnowledge(nextSubmission.id)
           : Promise.resolve([] as TeamNote[])
         await Promise.all([
-          ensureSubmissionTarget(nextSubmission),
+          currentView.value === 'review' ? Promise.resolve() : ensureSubmissionTarget(nextSubmission),
           relatedRequest.then((loadedRelated) => { relatedKnowledge.value = loadedRelated }),
         ])
       }
@@ -695,17 +750,52 @@ function flushEditorsForNavigation(): boolean {
   return true
 }
 
-async function selectCollaborationItem(item: SharedNote | TeamNoteListItem) {
-  if ('sharedBy' in item) selectedShared.value = item
-  else await selectKnowledge(item)
+async function selectPersonalFromNav(item: NoteListItem) {
+  if (!personalView.value) {
+    await router.push({ path: '/notes', query: { view: 'all', note: item.id } })
+    return
+  }
+  await selectPersonal(item)
 }
 
-function selectShared(item: SharedNote | TeamNoteListItem) {
+async function selectSharedByMeFromNav(item: SharedByMeNote) {
+  if (currentView.value !== 'sharedByMe') {
+    await router.push({ path: '/notes', query: { view: 'sharedByMe', note: item.id } })
+    return
+  }
+  await selectPersonal(item)
+}
+
+async function selectCollaborationItem(item: SharedNote | TeamNoteListItem) {
+  if ('sharedBy' in item) {
+    await selectShared(item)
+    return
+  }
+  if (currentView.value !== 'knowledge') {
+    await router.push({ path: '/notes', query: { view: 'knowledge', knowledge: item.id } })
+    return
+  }
+  await selectKnowledge(item)
+}
+
+async function selectShared(item: SharedNote | TeamNoteListItem) {
   if (!('sharedBy' in item)) return
   selectedShared.value = item
+  if (currentView.value !== 'shared') {
+    await router.push({ path: '/notes', query: { view: 'shared', shared: item.id } })
+    return
+  }
   // A list row may carry an older permission after the owner changes sharing
   // settings. Refresh only the selected note instead of reloading the list.
   void refreshSharedNoteById(item.id)
+}
+
+async function selectSubmissionFromNav(item: TeamNoteSubmission, mode: 'submissions' | 'review') {
+  if (currentView.value !== mode) {
+    await router.push({ path: '/notes', query: { view: mode, submission: item.id } })
+    return
+  }
+  await selectSubmission(item)
 }
 
 async function refreshKnowledgeDetail(noteId: string) {
@@ -793,11 +883,12 @@ async function openShareDialog() {
 }
 async function selectSubmission(item: TeamNoteSubmission) {
   selectedSubmission.value = item
+  reviewFailure.value = null
   const relatedRequest = currentView.value === 'review'
     ? fetchRelatedKnowledge(item.id)
     : Promise.resolve([] as TeamNote[])
   await Promise.all([
-    ensureSubmissionTarget(item),
+    currentView.value === 'review' ? Promise.resolve() : ensureSubmissionTarget(item),
     relatedRequest.then((loadedRelated) => { relatedKnowledge.value = loadedRelated }),
   ])
 }
@@ -1175,23 +1266,68 @@ async function confirmDeleteKnowledge() {
     busy.value = false
   }
 }
-async function showVersions(note: TeamNote) { versions.value = await fetchKnowledgeVersions(note.id, selectedTeamId.value); versionsOpen.value = true }
+function showVersions(note: TeamNote) { historyNote.value = { id: note.id, title: note.title } }
 
-async function withdraw(item: TeamNoteSubmission) { replaceSubmission(await withdrawSubmission(item.id)); await refreshNoteMeta() }
+async function withdraw(item: TeamNoteSubmission) {
+  if (busy.value) return
+  busy.value = true
+  try {
+    replaceSubmission(await withdrawSubmission(item.id))
+    await refreshNoteMeta()
+  } catch (cause: any) {
+    fail(cause, '撤回投稿失败。')
+  } finally {
+    busy.value = false
+  }
+}
 async function resubmit(item: TeamNoteSubmission) {
   replaceSubmission(await resubmitSubmission(item.id, { type: item.submissionType, targetTeamNoteId: item.targetTeamNoteId, categoryId: item.proposedCategoryId, tags: item.proposedTagsJson, message: item.submissionMessage }))
   await refreshNoteMeta()
 }
-async function approve(item: TeamNoteSubmission, payload: SubmissionReviewPayload) {
-  const approved = await approveSubmission(item.id, payload)
-  upsertKnowledgeDetail(approved)
-  upsertKnowledgeListItem(approved)
-  removeSubmission(item.id)
-  await refreshNoteMeta()
-  await refreshKnowledgeCategories()
+async function applyReviewDecision(item: TeamNoteSubmission, decision: () => Promise<void>) {
+  if (busy.value) return
+  busy.value = true
+  reviewFailure.value = null
+  try {
+    await decision()
+  } catch (cause: any) {
+    const message = cause?.response?.data?.detail
+    reviewFailure.value = {
+      submissionId: item.id,
+      message: typeof message === 'string' ? message : '提交审核决定失败，请重试。',
+    }
+    if (cause?.response?.status === 409) {
+      feedback.error(reviewFailure.value.message)
+      reviewRefresh.value++
+      await loadView()
+    }
+  } finally {
+    busy.value = false
+  }
 }
-async function revision(item: TeamNoteSubmission, reason: string) { replaceSubmission(await requestSubmissionRevision(item.id, reason)); await refreshNoteMeta() }
-async function reject(item: TeamNoteSubmission, reason: string) { replaceSubmission(await rejectSubmission(item.id, reason)); await refreshNoteMeta() }
+
+async function approve(item: TeamNoteSubmission, payload: SubmissionReviewPayload) {
+  await applyReviewDecision(item, async () => {
+    const approved = await approveSubmission(item.id, payload)
+    upsertKnowledgeDetail(approved)
+    upsertKnowledgeListItem(approved)
+    removeSubmission(item.id)
+    await refreshNoteMeta()
+    await refreshKnowledgeCategories()
+  })
+}
+async function revision(item: TeamNoteSubmission, reason: string) {
+  await applyReviewDecision(item, async () => {
+    replaceSubmission(await requestSubmissionRevision(item.id, reason))
+    await refreshNoteMeta()
+  })
+}
+async function reject(item: TeamNoteSubmission, reason: string) {
+  await applyReviewDecision(item, async () => {
+    replaceSubmission(await rejectSubmission(item.id, reason))
+    await refreshNoteMeta()
+  })
+}
 async function openSource(noteId: string) {
   await router.push({ path: '/notes', query: { view: 'all', note: noteId } })
 }
@@ -1313,6 +1449,12 @@ async function finishOnboarding() {
 }
 
 watch(() => workspace.currentTeamId, () => {
+  loadedTeamSections.clear()
+  categories.value = []
+  knowledge.value = []
+  archivedKnowledge.value = []
+  mySubmissions.value = []
+  reviewSubmissions.value = []
   void refreshNoteMeta()
 })
 
@@ -1347,6 +1489,11 @@ onMounted(async () => {
         .then((loadedMembers) => { members.value = loadedMembers })
         .catch(() => undefined)
       : Promise.resolve(),
+    !personalView.value
+      ? consumePrefetchedNotesList()
+        .then((loadedNotes) => { if (!notes.value.length) notes.value = loadedNotes })
+        .catch(() => undefined)
+      : Promise.resolve(),
   ]
   await Promise.all([loadView(), ...metadataRequests])
 })
@@ -1361,48 +1508,134 @@ onBeforeRouteLeave(() => flushEditorsForNavigation())
       <div><span class="eyebrow">FIRST RUN</span><strong>欢迎来到备忘录</strong><p>先阅读这份使用指南，再开始安排你的工作。</p></div>
       <button class="primary-button" type="button" @click="finishOnboarding">开始使用</button>
     </section>
-    <div class="notes-workspace card" :class="{ 'is-merged': personalView }" :aria-busy="viewLoading">
-      <NoteNavigation :view="currentView" :folders="folders" :selected-folder-id="selectedFolderId" :all-count="navigationCounts.all" :unfiled-count="navigationCounts.unfiled" :favorite-count="navigationCounts.favorites" :folder-counts="navigationCounts.folders" :shared-count="navigationCounts.shared" :shared-by-me-count="navigationCounts.sharedByMe" :knowledge-count="navigationCounts.knowledge" :submissions-count="navigationCounts.submissionsTotal" :submissions-pending-count="navigationCounts.submissionsPending" :review-pending-count="navigationCounts.reviewPending" :has-team="hasTeam" :can-review="canReview" :categories="categories" :selected-category-id="selectedCategoryId" :personal="personalView" :notes="notes" :selected-note-id="selectedNote?.id ?? null" :search="search" :loading="viewLoading" @view="activateView" @folder="selectFolder" @category="selectCategory" @create-category="openCreateCategory" @rename-category="openRenameCategory" @remove-category="requestDeleteCategory" @create-folder="createFolder" @rename-folder="renameFolder" @remove-folder="removeFolder" @open-search="openGlobalSearch" @select-note="selectPersonal" @create-note="createBlankNote" @open-templates="openTemplates" @open-import="openMarkdownImport" @update-search="updateSearch" @remove-note="requestDeleteNote" />
-      <template v-if="personalView || currentView === 'sharedByMe'">
-        <NoteList v-if="currentView === 'sharedByMe'" :notes="sharedByMeNotes" :selected-id="selectedNote?.id ?? null" :search="search" heading="我分享的" :loading="viewLoading" :empty-state="{ title: '还没有分享出去的笔记', description: '打开一篇笔记，点右上角 ⋯ → 分享，勾选团队成员即可；取消分享也在同一个弹窗里。', actions: false }" @select="selectPersonal" @create="createBlankNote" @templates="openTemplates" @import="openMarkdownImport" @search="updateSearch" @remove="requestDeleteNote" />
-        <NoteEditor
-          ref="noteEditor"
-          :key="selectedNote?.id ?? 'empty-note'"
-          :note="selectedNote"
-          :folders="folders"
-          :attachments="attachments"
-          :upload-file="handleUpload"
-          :collaboration="hasTeam"
-          :knowledge-state="selectedKnowledgeState"
-          :knowledge-target-title="selectedKnowledgeForNote?.title ?? null"
-          :task-members="members"
-          :task-team-id="selectedTeamId ?? null"
-          :current-user-id="auth.user?.id"
-          :can-assign-tasks="canReview"
-          :focus-block-id="typeof route.query.block === 'string' ? route.query.block : null"
-          @move-folder="moveSelectedNote"
-          @delete-attachment="requestDeleteAttachment"
-          @open-task="openTask"
-          @share="openShareDialog"
-          @publish="openPublish()"
-          @favorite="toggleFavorite"
-          @duplicate="duplicatePersonal"
-          @export="exportPersonal"
-          @change="applyCollaborativeNoteChange"
-          @save-as-template="prepareSaveAsTemplate"
-          @remove="selectedNote && requestDeleteNote(selectedNote)"
-        />
-      </template>
-      <template v-else-if="currentView === 'shared'">
-        <CollaborativeNoteList title="分享给我的" :items="visibleSharedNotes" :selected-id="selectedShared?.id ?? null" :search="search" :loading="viewLoading" @select="selectShared" @search="updateSearch" />
-
-        <SharedNoteDetail :note="selectedShared" :copying="busy" @copy="copyShared" @refresh="refreshSelectedShared" />
-      </template>
-      <template v-else-if="currentView === 'knowledge'">
-        <CollaborativeNoteList title="团队知识库" :items="visibleKnowledge" :selected-id="selectedKnowledge?.id ?? null" :search="search" :loading="viewLoading" :can-create="canReview" :can-manage-archived="canReview" :status-filter="knowledgeStatusFilter" @select="selectCollaborationItem" @search="updateSearch" @create="knowledgeCreateDialogOpen = true" @status-filter="selectKnowledgeStatus" />
-        <KnowledgeDetail ref="knowledgeDetail" :note="selectedKnowledge" :categories="categories" :saving="busy" :update-state="selectedKnowledgeUpdateState" @commit="saveKnowledge" @copy="copyTeamKnowledge" @archive="requestArchiveKnowledge" @restore="setArchived($event, false)" @delete="requestDeleteKnowledge" @update-request="requestKnowledgeUpdate" @versions="showVersions" />
-      </template>
-      <SubmissionWorkspace v-else :mode="currentView === 'review' ? 'review' : 'mine'" :submissions="submissions" :selected="selectedSubmission" :related="relatedKnowledge" :knowledge="knowledgeDetails" :categories="categories" :busy="busy" @select="selectSubmission" @withdraw="withdraw" @resubmit="resubmit" @open-source="openSource" @open-knowledge="openKnowledge" @approve="approve" @revision="revision" @reject="reject" />
+    <div class="notes-workspace card is-merged" :aria-busy="viewLoading">
+      <NoteNavigation
+        :view="currentView"
+        :folders="folders"
+        :selected-folder-id="selectedFolderId"
+        :all-count="navigationCounts.all"
+        :unfiled-count="navigationCounts.unfiled"
+        :favorite-count="navigationCounts.favorites"
+        :folder-counts="navigationCounts.folders"
+        :shared-count="navigationCounts.shared"
+        :shared-by-me-count="navigationCounts.sharedByMe"
+        :knowledge-count="navigationCounts.knowledge"
+        :submissions-count="navigationCounts.submissionsTotal"
+        :submissions-pending-count="navigationCounts.submissionsPending"
+        :review-pending-count="navigationCounts.reviewPending"
+        :has-team="hasTeam"
+        :can-review="canReview"
+        :categories="categories"
+        :selected-category-id="selectedCategoryId"
+        :personal="personalView"
+        :notes="notes"
+        :selected-note-id="selectedNote?.id ?? null"
+        :shared-notes="visibleSharedNotes"
+        :selected-shared-id="selectedShared?.id ?? null"
+        :shared-by-me-notes="sharedByMeNotes"
+        :knowledge-items="visibleKnowledge"
+        :selected-knowledge-id="selectedKnowledge?.id ?? null"
+        :knowledge-status-filter="knowledgeStatusFilter"
+        :submissions="submissions"
+        :my-submissions="mySubmissions"
+        :review-submissions="reviewSubmissions"
+        :selected-submission-id="selectedSubmission?.id ?? null"
+        :search="search"
+        :loading="viewLoading"
+        :section-loading="sectionLoading"
+        @view="activateView"
+        @expand-team="ensureTeamSectionLoaded"
+        @folder="selectFolder"
+        @category="selectCategory"
+        @create-category="openCreateCategory"
+        @rename-category="openRenameCategory"
+        @remove-category="requestDeleteCategory"
+        @create-folder="createFolder"
+        @rename-folder="renameFolder"
+        @remove-folder="removeFolder"
+        @open-search="openGlobalSearch"
+        @select-note="selectPersonalFromNav"
+        @select-shared="selectShared"
+        @select-shared-by-me="selectSharedByMeFromNav"
+        @select-knowledge="selectCollaborationItem"
+        @create-knowledge="knowledgeCreateDialogOpen = true"
+        @knowledge-status-filter="selectKnowledgeStatus"
+        @select-submission="selectSubmissionFromNav"
+        @create-note="createBlankNote"
+        @open-templates="openTemplates"
+        @open-import="openMarkdownImport"
+        @update-search="updateSearch"
+        @remove-note="requestDeleteNote"
+      />
+      <NoteEditor
+        v-if="personalView || currentView === 'sharedByMe'"
+        ref="noteEditor"
+        :key="selectedNote?.id ?? 'empty-note'"
+        :note="selectedNote"
+        :folders="folders"
+        :attachments="attachments"
+        :upload-file="handleUpload"
+        :collaboration="hasTeam"
+        :knowledge-state="selectedKnowledgeState"
+        :knowledge-target-title="selectedKnowledgeForNote?.title ?? null"
+        :task-members="members"
+        :task-team-id="selectedTeamId ?? null"
+        :current-user-id="auth.user?.id"
+        :can-assign-tasks="canReview"
+        :focus-block-id="typeof route.query.block === 'string' ? route.query.block : null"
+        @move-folder="moveSelectedNote"
+        @delete-attachment="requestDeleteAttachment"
+        @open-task="openTask"
+        @share="openShareDialog"
+        @publish="openPublish()"
+        @favorite="toggleFavorite"
+        @duplicate="duplicatePersonal"
+        @export="exportPersonal"
+        @change="applyCollaborativeNoteChange"
+        @save-as-template="prepareSaveAsTemplate"
+        @remove="selectedNote && requestDeleteNote(selectedNote)"
+      />
+      <SharedNoteDetail
+        v-else-if="currentView === 'shared'"
+        :note="selectedShared"
+        :copying="busy"
+        @copy="copyShared"
+        @refresh="refreshSelectedShared"
+      />
+      <KnowledgeDetail
+        v-else-if="currentView === 'knowledge'"
+        ref="knowledgeDetail"
+        :note="selectedKnowledge"
+        :categories="categories"
+        :saving="busy"
+        :update-state="selectedKnowledgeUpdateState"
+        @commit="saveKnowledge"
+        @copy="copyTeamKnowledge"
+        @delete="requestDeleteKnowledge"
+        @update-request="requestKnowledgeUpdate"
+        @versions="showVersions"
+      />
+      <SubmissionWorkspace
+        v-else
+        hide-index
+        :mode="currentView === 'review' ? 'review' : 'mine'"
+        :submissions="submissions"
+        :selected="selectedSubmission"
+        :related="relatedKnowledge"
+        :knowledge="knowledgeDetails"
+        :categories="categories"
+        :busy="busy"
+        :review-refresh="reviewRefresh"
+        :review-error="reviewFailure && reviewFailure.submissionId === selectedSubmission?.id ? reviewFailure.message : undefined"
+        @select="selectSubmission"
+        @withdraw="withdraw"
+        @resubmit="resubmit"
+        @open-source="openSource"
+        @open-knowledge="openKnowledge"
+        @approve="approve"
+        @revision="revision"
+        @reject="reject"
+      />
     </div>
 
     <ShareNotePopover :open="shareDialogOpen" :members="shareMembers.length ? shareMembers : members" :shares="shares" :model-value="shares.map((item) => item.sharedWithUserId)" :current-user-id="auth.user?.id ?? ''" :saving="busy" @close="shareDialogOpen = false" @save="saveShares" @change-permission="changeSharePermission" />
@@ -1415,10 +1648,9 @@ onBeforeRouteLeave(() => flushEditorsForNavigation())
     <FolderDialog :open="folderDialogOpen" :mode="folderDialogMode" :initial-name="folderDialogName" :parent-name="folderDialogParentName" @close="folderDialogOpen = false" @submit="submitFolder" @confirm="confirmRemoveFolder" />
     <InputDialog :open="categoryDialogOpen" :title="categoryDialogMode === 'create' ? '新建知识分类' : '重命名知识分类'" label="分类名称" placeholder="例如：技术、流程、规范" :initial-value="categoryDialogName" :confirm-label="categoryDialogMode === 'create' ? '创建' : '保存'" @close="categoryDialogOpen = false" @submit="saveCategory" />
     <InputDialog :open="knowledgeCreateDialogOpen" title="新建团队知识" label="知识标题" placeholder="输入清晰、可检索的标题" confirm-label="创建并编辑" @close="knowledgeCreateDialogOpen = false" @submit="createKnowledge" />
-    <ConfirmDialog :open="archiveConfirmOpen" title="归档团队知识" :message="archiveConfirmTarget ? `确认归档“${archiveConfirmTarget.title}”吗？归档后团队成员将无法在知识库中查看，正文、附件和版本历史都会保留，可在“已归档”中恢复。` : ''" confirm-label="归档" :danger="true" @close="archiveConfirmOpen = false" @confirm="confirmArchiveKnowledge" />
     <ConfirmDialog :open="knowledgeDeleteConfirmOpen" title="彻底删除团队知识" :message="knowledgeDeleteTarget ? `确认彻底删除“${knowledgeDeleteTarget.title}”吗？正文、版本历史和团队附件授权将永久移除，已经复制到个人笔记的副本不受影响。仍有待处理的更新申请时无法删除。` : ''" confirm-label="彻底删除" :danger="true" @close="knowledgeDeleteConfirmOpen = false" @confirm="confirmDeleteKnowledge" />
     <ConfirmDialog :open="confirmDialogOpen" title="确认删除" :message="confirmDialogKind === 'template' ? '删除模板不会删除已经通过该模板创建的笔记。' : confirmDialogKind === 'category' ? '删除分类后，分类下的知识会保留并变为未分类。' : '删除后无法继续通过分享访问，已发布团队知识不受影响。'" :danger="true" confirm-label="删除" @close="confirmDialogOpen = false" @confirm="confirmDelete" />
     <Teleport to="body"><div v-if="globalSearchOpen" class="dialog-backdrop global-search-backdrop" @mousedown.self="closeGlobalSearch"><section class="global-search-dialog" role="dialog" aria-modal="true" aria-labelledby="global-search-title" @keydown.esc="closeGlobalSearch"><header><div><span class="eyebrow">SEARCH</span><h2 id="global-search-title">全局搜索</h2><p>搜索个人笔记、分享内容和团队知识</p></div><button type="button" aria-label="关闭全局搜索" @click="closeGlobalSearch"><IconX :size="18" /></button></header><label class="notes-global-search global-search-input"><IconSearch :size="17" aria-hidden="true" /><input ref="globalSearchInput" :value="globalSearchQuery" autofocus placeholder="输入标题或正文…" @input="updateGlobalSearch(($event.target as HTMLInputElement).value)" /><button v-if="globalSearchQuery" type="button" aria-label="清空搜索" @click="updateGlobalSearch('')"><IconX :size="15" /></button></label><p v-if="globalSearchError" class="global-search-error" role="alert">{{ globalSearchError }}</p><SearchResults :items="globalSearchItems" :query="globalSearchQuery" :loading="globalSearchLoading" @select="selectSearchResult" /></section></div></Teleport>
-    <Teleport to="body"><div v-if="versionsOpen" class="dialog-backdrop" @mousedown.self="versionsOpen = false"><section class="note-collab-dialog version-dialog" role="dialog" aria-modal="true" aria-labelledby="version-dialog-title"><header><div><span class="eyebrow">HISTORY</span><h2 id="version-dialog-title">知识版本</h2></div><button type="button" aria-label="关闭知识版本" @click="versionsOpen = false"><IconX :size="18" /></button></header><div class="version-list"><article v-for="item in versions" :key="item.id"><strong>V{{ item.versionNo }} · {{ item.changeType }}</strong><span>{{ new Date(item.createdAt).toLocaleString('zh-CN') }}</span></article></div></section></div></Teleport>
+    <KnowledgeVersionHistory :note="historyNote" :team-id="selectedTeamId" @close="historyNote = null" />
   </div>
 </template>

@@ -442,8 +442,8 @@
   --note-native-star-active: #e09a2b;
   --note-native-outline-bg: rgb(255 255 255 / .94);
   --note-native-outline-shadow: 0 12px 32px rgb(15 23 42 / .11), 0 2px 8px rgb(15 23 42 / .05);
-  --note-native-reading-width: 760px;
-  --note-native-reading-width-wide: 1040px;
+  --note-native-reading-width: 960px;
+  --note-native-reading-width-wide: 1200px;
   --note-native-title-size: 30px;
   --note-native-body-size: 15px;
   --note-native-body-size-compact: 14px;

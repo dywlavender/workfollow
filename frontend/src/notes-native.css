@@ -21,7 +21,8 @@ html[data-atmosphere="on"] .notes-workspace > .folder-column.note-navigation.is-
 
 .note-native-top {
   flex: 0 0 auto;
-  padding: var(--space-2) 10px var(--space-0);
+  padding: var(--space-2) 10px;
+  border-bottom: 1px solid color-mix(in srgb, var(--color-border-subtle) 80%, transparent);
 }
 
 .note-native-search-row {
@@ -534,6 +535,8 @@ html[data-atmosphere="on"] .note-editor-surface.is-native-editor {
 }
 
 .note-native-topbar {
+  position: relative;
+  z-index: var(--layer-popover);
   flex: 0 0 auto;
   height: 43px;
   display: flex;
@@ -716,6 +719,15 @@ html[data-atmosphere="on"] .note-editor-surface.is-native-editor {
   overflow: visible;
 }
 
+@media (max-width: 1280px) {
+  .note-editor-surface.is-native-editor .editor-toolbar.is-native-toolbar {
+    flex-wrap: wrap;
+    height: auto;
+    padding: 4px 12px;
+    row-gap: 4px;
+  }
+}
+
 .editor-toolbar.is-native-toolbar .native-tb-sep {
   width: 1px;
   height: 13px;
@@ -796,6 +808,7 @@ html[data-atmosphere="on"] .note-editor-surface.is-native-editor {
 
 /* ---------- Centered Reading Canvas + Meta Stats + Title + Outline ---------- */
 .note-native-scroll-shell {
+  --note-native-canvas-top-padding: 26px;
   position: relative;
   flex: 1 1 auto;
   min-height: 0;
@@ -816,7 +829,7 @@ html[data-atmosphere="on"] .note-editor-surface.is-native-editor {
   width: 100%;
   max-width: var(--note-native-reading-width);
   margin: var(--space-0) auto;
-  padding: 26px 48px 92px;
+  padding: var(--note-native-canvas-top-padding) 48px 92px;
 }
 
 .note-native-meta-strip {
@@ -961,12 +974,14 @@ html[data-atmosphere="on"] .note-editor-surface.is-native-editor {
 
 /* ---------- Right-edge Yuque-style Floating Mini Outline ---------- */
 .note-native-outline {
+  /* Leave the metadata and collaboration status above the floating outline. */
+  --note-native-outline-top: calc(var(--note-native-canvas-top-padding) + 2.5rem);
   position: absolute;
-  top: 22px;
+  top: var(--note-native-outline-top);
   right: 10px;
   z-index: var(--layer-local-overlay);
   width: 190px;
-  max-height: calc(100% - 48px);
+  max-height: calc(100% - var(--note-native-outline-top) - var(--space-4));
   overflow-y: auto;
   padding: 6px;
   border-radius: var(--radius-lg);
@@ -1460,8 +1475,1238 @@ html[data-atmosphere="on"] .note-editor-surface.is-native-editor {
   font-family: var(--type-family-code);
 }
 
+/* Atmosphere glass parity for native popovers */
+html[data-atmosphere="on"] .note-native-popover-menu,
+html[data-atmosphere="on"] .note-native-reading-panel {
+  background: var(--workspace-glass-menu);
+  -webkit-backdrop-filter: blur(var(--glass-blur-menu)) saturate(var(--glass-saturation-menu));
+  backdrop-filter: blur(var(--glass-blur-menu)) saturate(var(--glass-saturation-menu));
+}
+
 /* Immersive mode adjustments */
+.note-editor-immersive.is-native-editor .note-native-scroll-shell {
+  --note-native-canvas-top-padding: 36px;
+}
+
 .note-editor-immersive.is-native-editor .note-native-canvas {
   max-width: 860px;
-  padding: 36px 56px 110px;
+  padding: var(--note-native-canvas-top-padding) 56px 110px;
+}
+
+/* ---------- Unified 2-Pane Team & Collaboration Sidebar & Detail ---------- */
+.note-native-collab-section.is-collab-active {
+  margin-top: var(--space-0);
+  padding-top: var(--space-0);
+  border-top: 0;
+}
+
+.note-native-collab-panel {
+  margin-top: var(--space-2);
+  padding-top: var(--space-2);
+  border-top: 1px solid color-mix(in srgb, var(--color-border-subtle) 85%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.note-native-collab-panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-1);
+  padding: var(--space-0) 6px;
+}
+
+.note-native-collab-panel-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-caption);
+  font-weight: var(--font-weight-semibold);
+}
+
+.note-native-collab-panel-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
+.note-native-collab-pending {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: var(--space-0) 7px;
+  border-radius: var(--radius-full);
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+  font-size: var(--font-size-micro);
+  font-weight: var(--font-weight-medium);
+}
+
+.note-native-collab-status-segment {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 2px;
+  margin: var(--space-0) 4px 2px;
+  padding: 2px;
+  border-radius: var(--radius-md);
+  background: var(--note-native-search-bg);
+}
+
+.note-native-collab-status-segment button {
+  height: 24px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-caption);
+  font-weight: var(--font-weight-medium);
+  cursor: pointer;
+  transition: background-color var(--motion-duration-instant) var(--motion-ease),
+    color var(--motion-duration-instant) var(--motion-ease);
+}
+
+.note-native-collab-status-segment button.active {
+  background: var(--color-bg-surface);
+  color: var(--color-accent);
+  box-shadow: var(--shadow-xs);
+}
+
+.note-native-collab-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.note-native-collab-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  border-radius: var(--radius-sm);
+  transition: background-color var(--motion-duration-instant) var(--motion-ease);
+}
+
+.note-native-collab-item:hover {
+  background: var(--color-bg-hover);
+}
+
+.note-native-collab-item.active {
+  background: color-mix(in srgb, var(--color-accent) 11%, transparent);
+}
+
+.note-native-collab-item-btn {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 3px;
+  padding: 7px 8px;
+  border: 0;
+  background: transparent;
+  color: var(--color-text-primary);
+  text-align: left;
+  cursor: pointer;
+}
+
+.note-native-collab-item-title {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--font-size-body-sm);
+  font-weight: var(--font-weight-medium);
+  color: var(--color-text-primary);
+}
+
+.note-native-collab-item.active .note-native-collab-item-title {
+  color: var(--color-accent);
+}
+
+.note-native-collab-item-meta {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  color: var(--color-text-tertiary);
+  font-size: var(--font-size-micro);
+}
+
+.note-native-collab-item-meta > span:not(.submission-status):not(.note-native-collab-pill) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.note-native-collab-item-meta > em {
+  margin-left: auto;
+  flex: 0 0 auto;
+  font-style: normal;
+  font-variant-numeric: tabular-nums;
+}
+
+.note-native-collab-item-meta .submission-status {
+  padding: 1px 6px;
+  font-size: var(--font-size-micro);
+  line-height: var(--line-height-snug);
+}
+
+.note-native-collab-pill {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  border-radius: var(--radius-xs);
+  background: var(--note-native-search-bg);
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-micro);
+}
+
+.note-native-collab-pill.editable {
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+}
+
+.note-native-collab-item-delete {
+  flex: 0 0 auto;
+  margin-right: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--color-text-tertiary);
+  opacity: 0;
+  cursor: pointer;
+  transition: opacity var(--motion-duration-instant) var(--motion-ease),
+    color var(--motion-duration-instant) var(--motion-ease);
+}
+
+.note-native-collab-item:hover .note-native-collab-item-delete,
+.note-native-collab-item:focus-within .note-native-collab-item-delete {
+  opacity: 1;
+}
+
+.note-native-collab-item-delete:hover {
+  color: var(--color-danger);
+}
+
+.note-native-collab-empty {
+  margin: var(--space-0);
+  padding: 18px 10px;
+  color: var(--color-text-tertiary);
+  font-size: var(--font-size-caption);
+  line-height: var(--line-height-normal);
+  text-align: center;
+}
+
+/* Single-pane SubmissionWorkspace inside unified 2-pane Notes workspace */
+.notes-workspace.is-merged > .submission-workspace.is-single-pane {
+  grid-column: 2;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.notes-workspace.is-merged > .collaboration-reader,
+.notes-workspace.is-merged > .submission-workspace.is-single-pane > .submission-detail {
+  background: var(--note-native-paper);
+}
+
+html[data-atmosphere="on"] .notes-workspace.is-merged > .collaboration-reader,
+html[data-atmosphere="on"] .notes-workspace.is-merged > .submission-workspace.is-single-pane > .submission-detail {
+  background: var(--workspace-glass-editor);
+}
+
+/* Compact knowledge category filter inside the sidebar panel */
+.note-native-category-filter {
+  margin: 2px 2px 4px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid color-mix(in srgb, var(--color-border-subtle) 75%, transparent);
+}
+
+.note-native-category-filter .knowledge-category-list {
+  padding-top: var(--space-0);
+  gap: 1px;
+}
+
+.note-native-category-filter .knowledge-category-item {
+  min-height: 27px;
+  font-size: var(--font-size-caption);
+  padding: var(--space-0) 6px;
+}
+
+/* ---------- Unified Native Right-Pane Collaboration Details ---------- */
+.is-native-collab-detail {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.collab-native-topbar {
+  gap: 10px;
+}
+
+.collab-native-crumb {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-label);
+  font-weight: var(--font-weight-medium);
+}
+
+.collab-native-saved {
+  flex: 0 0 auto;
+  color: var(--color-text-tertiary);
+  font-size: var(--font-size-caption);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.collab-native-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: var(--space-0) 9px;
+  border: 1px solid color-mix(in srgb, var(--color-border) 85%, transparent);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-caption);
+  font-weight: var(--font-weight-medium);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--motion-duration-instant) var(--motion-ease),
+    border-color var(--motion-duration-instant) var(--motion-ease),
+    color var(--motion-duration-instant) var(--motion-ease);
+}
+
+.collab-native-btn:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--color-accent) 40%, transparent);
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+}
+
+.collab-native-btn:disabled {
+  opacity: .45;
+  cursor: default;
+}
+
+.collab-native-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-gutter: stable;
+}
+
+.collab-native-canvas {
+  width: 100%;
+  max-width: var(--note-native-reading-width);
+  margin: var(--space-0) auto;
+  padding: 26px 44px 72px;
+}
+
+.collab-native-canvas.is-wide-canvas {
+  max-width: 1120px;
+}
+
+.note-native-doc-title {
+  margin: var(--space-0) var(--space-0) 18px;
+  color: var(--color-text-primary);
+  font-size: var(--note-native-title-size);
+  font-weight: var(--font-weight-bold);
+  line-height: var(--line-height-tight);
+  letter-spacing: var(--tracking-tight);
+  word-break: break-word;
+}
+
+.is-native-collab-detail .note-native-title-input {
+  display: block;
+  width: 100%;
+  border: 0;
+  padding: var(--space-0);
+  margin: var(--space-0) var(--space-0) 18px;
+  background: transparent;
+  color: var(--color-text-primary);
+  font-size: var(--note-native-title-size);
+  font-weight: var(--font-weight-bold);
+  line-height: var(--line-height-tight);
+  letter-spacing: var(--tracking-tight);
+  outline: none;
+  box-shadow: none;
+}
+
+.is-native-collab-detail .note-native-title-input::placeholder {
+  color: var(--color-text-tertiary);
+}
+
+.collab-native-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: -8px var(--space-0) 16px;
+}
+
+.collab-native-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: var(--space-0) 8px;
+  border-radius: var(--radius-full);
+  background: var(--note-native-search-bg);
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-caption);
+}
+
+.is-native-collab-detail .readonly-attachment-panel {
+  margin: var(--space-0) var(--space-0) 16px;
+  padding: 8px 12px;
+  border: 1px solid color-mix(in srgb, var(--color-border-subtle) 85%, transparent);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-subtle);
+}
+
+.collab-native-ghost-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: var(--space-0) 9px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+  font-size: var(--font-size-caption);
+  font-weight: var(--font-weight-medium);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--motion-duration-instant) var(--motion-ease),
+    color var(--motion-duration-instant) var(--motion-ease);
+}
+
+.collab-native-ghost-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--color-accent) 16%, transparent);
+}
+
+.collab-native-ghost-btn:disabled {
+  opacity: .45;
+  cursor: default;
+}
+
+/* Native prose & toolbar styling inside collaboration RichTextDocument */
+.is-native-collab-detail .collab-native-doc {
+  border: 0;
+  border-radius: var(--radius-none);
+  background: transparent;
+  margin: var(--space-0);
+  overflow: visible;
+}
+
+.is-native-collab-detail .collab-native-doc.is-docked-toolbar {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.is-native-collab-detail .collab-native-doc.readonly {
+  padding: var(--space-0);
+}
+
+.is-native-collab-detail .collab-native-doc .editor-toolbar.is-native-toolbar {
+  position: relative;
+  z-index: var(--layer-local-overlay);
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: nowrap;
+  gap: 2px;
+  height: 36px;
+  min-height: 36px;
+  margin: var(--space-0);
+  padding: var(--space-0) 14px;
+  border: 0;
+  border-bottom: 1px solid color-mix(in srgb, var(--color-border-subtle) 75%, transparent);
+  border-radius: var(--radius-none);
+  background: transparent;
+  overflow: visible;
+}
+
+@media (max-width: 1280px) {
+  .is-native-collab-detail .collab-native-doc .editor-toolbar.is-native-toolbar {
+    flex-wrap: wrap;
+    height: auto;
+    padding: 4px 12px;
+    row-gap: 4px;
+  }
+}
+
+.is-native-collab-detail .collab-native-doc .editor-toolbar.is-native-toolbar button {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+  min-width: 26px;
+  width: auto;
+  height: 26px;
+  padding: var(--space-0) 5px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-label);
+  white-space: nowrap;
+  transition: background-color var(--motion-duration-instant) var(--motion-ease),
+    color var(--motion-duration-instant) var(--motion-ease);
+}
+
+.is-native-collab-detail .collab-native-doc .editor-toolbar.is-native-toolbar button:hover:not(:disabled) {
+  background: var(--color-bg-hover);
+  color: var(--color-text-primary);
+}
+
+.is-native-collab-detail .collab-native-doc .editor-toolbar.is-native-toolbar button.active {
+  background: color-mix(in srgb, var(--color-accent) 11%, transparent);
+  color: var(--color-accent);
+}
+
+.is-native-collab-detail .collab-native-doc .editor-toolbar.is-native-toolbar button:disabled {
+  opacity: .34;
+  cursor: default;
+}
+
+.is-native-collab-detail .collab-native-doc .editor-toolbar.is-native-toolbar .native-tb-block-trigger,
+.is-native-collab-detail .collab-native-doc .editor-toolbar.is-native-toolbar .native-tb-insert-trigger {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 4px;
+  width: auto;
+  height: 26px;
+  padding: var(--space-0) 8px;
+  font-weight: var(--font-weight-medium);
+  white-space: nowrap;
+}
+
+.is-native-collab-detail .collab-native-doc .editor-toolbar.is-native-toolbar .native-tb-color-btn {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  padding: var(--space-0) 5px;
+}
+
+.is-native-collab-detail .collab-native-doc .tiptap {
+  max-width: none;
+  min-height: 300px;
+  padding: var(--space-0);
+  margin: var(--space-0);
+  font-size: var(--note-native-body-size);
+  line-height: var(--note-native-body-line-height);
+  color: var(--color-text-primary);
+}
+
+.collab-native-provenance {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  margin-top: 40px;
+  padding-top: 12px;
+  border-top: 1px solid color-mix(in srgb, var(--color-border-subtle) 85%, transparent);
+  color: var(--color-text-tertiary);
+  font-size: var(--font-size-caption);
+}
+
+/* Submission detail structured cards & sticky footer */
+.collab-native-callout {
+  margin-bottom: 16px;
+  padding: 9px 14px;
+  border: 0;
+  border-inline-start: 2.5px solid var(--color-border);
+  border-radius: var(--radius-none) var(--radius-md) var(--radius-md) var(--radius-none);
+  background: var(--color-bg-subtle);
+  font-size: var(--font-size-label);
+}
+
+.collab-native-callout strong {
+  display: block;
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-caption);
+  font-weight: var(--font-weight-semibold);
+}
+
+.collab-native-callout p {
+  margin: 3px var(--space-0) var(--space-0);
+  color: var(--color-text-primary);
+  line-height: var(--line-height-normal);
+}
+
+.collab-native-callout.is-review-note {
+  border-inline-start-color: var(--color-warning);
+  background: var(--review-comment-bg);
+}
+
+.collab-native-target-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 14px;
+  padding: 9px 12px;
+  border: 1px solid color-mix(in srgb, var(--color-border-subtle) 85%, transparent);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-subtle);
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-caption);
+}
+
+.collab-native-target-bar button {
+  border: 0;
+  padding: var(--space-0);
+  background: transparent;
+  color: var(--color-accent);
+  font-weight: var(--font-weight-medium);
+  cursor: pointer;
+}
+
+.collab-native-target-bar small {
+  margin-left: auto;
+  color: var(--color-text-tertiary);
+}
+
+.collab-native-review-meta {
+  display: grid;
+  grid-template-columns: minmax(180px, 1.4fr) minmax(130px, .8fr) minmax(180px, 1fr);
+  gap: 10px;
+  margin-bottom: 16px;
+  padding: 12px 14px;
+  border: 1px solid color-mix(in srgb, var(--color-border-subtle) 85%, transparent);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-subtle);
+}
+
+.collab-native-review-meta label {
+  display: grid;
+  gap: 5px;
+  color: var(--color-text-tertiary);
+  font-size: var(--font-size-caption);
+  font-weight: var(--font-weight-medium);
+}
+
+.collab-native-review-meta input,
+.collab-native-review-meta select {
+  min-width: 0;
+  min-height: 32px;
+  padding: var(--space-0) 9px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background: var(--color-bg-surface);
+  color: var(--color-text-primary);
+  font-size: var(--font-size-label);
+}
+
+.collab-native-comparison {
+  padding: var(--space-0);
+  margin-bottom: 18px;
+  gap: 14px;
+}
+
+.collab-native-comparison article {
+  border-radius: var(--radius-md);
+}
+
+.collab-native-comparison .collab-native-doc .tiptap {
+  padding: 14px 16px 24px;
+}
+
+.collab-native-related {
+  margin-top: 28px;
+  padding: 12px 14px;
+  border: 1px solid color-mix(in srgb, var(--color-border-subtle) 85%, transparent);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-subtle);
+}
+
+.collab-native-related strong {
+  display: block;
+  margin-bottom: 8px;
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-caption);
+}
+
+.collab-native-related-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.collab-native-related-list button {
+  height: 28px;
+  padding: var(--space-0) 10px;
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-full);
+  background: var(--color-bg-surface);
+  color: var(--color-accent);
+  font-size: var(--font-size-caption);
+  cursor: pointer;
+}
+
+.collab-native-related-list button:hover {
+  border-color: color-mix(in srgb, var(--color-accent) 45%, transparent);
+  background: var(--color-accent-soft);
+}
+
+.collab-native-footer {
+  padding: 10px 24px;
+  background: var(--note-native-paper);
+}
+
+html[data-atmosphere="on"] .collab-native-footer {
+  background: var(--workspace-glass-detail);
+}
+
+/* ---------- Unified Single-Tree Sidebar (Personal + Team Directly Visible) ---------- */
+.note-unified-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.note-unified-group.is-team-group {
+  margin-top: var(--space-3);
+  padding-top: var(--space-2);
+  border-top: 1px solid color-mix(in srgb, var(--color-border-subtle) 85%, transparent);
+}
+
+.note-unified-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-1);
+  height: 24px;
+  padding: var(--space-0) 4px;
+}
+
+.note-unified-group-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: var(--space-0) 4px;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--color-text-tertiary);
+  font-size: var(--font-size-caption);
+  font-weight: var(--font-weight-semibold);
+  cursor: pointer;
+}
+
+.note-unified-group-toggle:hover {
+  color: var(--color-text-secondary);
+}
+
+.note-unified-group-toggle svg {
+  transition: transform var(--motion-duration-fast) var(--motion-ease);
+}
+
+.note-unified-group-toggle svg.open {
+  transform: rotate(90deg);
+}
+
+.note-unified-group-toggle em {
+  font-style: normal;
+  font-weight: var(--font-weight-regular);
+  font-variant-numeric: tabular-nums;
+  opacity: .78;
+}
+
+.note-unified-group-label {
+  padding-left: 6px;
+  color: var(--color-text-tertiary);
+  font-size: var(--font-size-caption);
+  font-weight: var(--font-weight-semibold);
+}
+
+.note-unified-group-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.note-unified-group-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--color-text-tertiary);
+  opacity: .6;
+  cursor: pointer;
+  transition: opacity var(--motion-duration-instant) var(--motion-ease),
+    background-color var(--motion-duration-instant) var(--motion-ease),
+    color var(--motion-duration-instant) var(--motion-ease);
+}
+
+.note-unified-group-head:hover .note-unified-group-action,
+.note-unified-group-head:focus-within .note-unified-group-action {
+  opacity: 1;
+}
+
+.note-unified-group-action:hover {
+  background: var(--color-bg-hover);
+  color: var(--color-text-primary);
+}
+
+.note-unified-accordion {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.note-unified-entry {
+  display: flex;
+  flex-direction: column;
+}
+
+.note-unified-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  height: 30px;
+  padding: var(--space-0) 4px var(--space-0) 2px;
+  border-radius: var(--radius-sm);
+  transition: background-color var(--motion-duration-instant) var(--motion-ease);
+}
+
+.note-unified-row:hover {
+  background: var(--color-bg-hover);
+}
+
+.note-unified-entry.active > .note-unified-row {
+  background: color-mix(in srgb, var(--color-accent) 9%, transparent);
+}
+
+.note-unified-row:hover .note-native-folder-actions,
+.note-unified-row:focus-within .note-native-folder-actions {
+  display: inline-flex;
+}
+
+.note-unified-row:has(.note-native-folder-actions):hover .note-native-count,
+.note-unified-row:has(.note-native-folder-actions):focus-within .note-native-count {
+  display: none;
+}
+
+.note-unified-row-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: var(--space-0) 4px var(--space-0) 2px;
+  border: 0;
+  background: transparent;
+  color: var(--color-text-primary);
+  font-size: var(--font-size-body-sm);
+  font-weight: var(--font-weight-regular);
+  text-align: left;
+  cursor: pointer;
+}
+
+.note-unified-entry.active > .note-unified-row .note-unified-row-main {
+  font-weight: var(--font-weight-medium);
+  color: var(--color-accent);
+}
+
+.note-unified-row-main svg {
+  flex: 0 0 auto;
+  color: var(--color-text-tertiary);
+}
+
+.note-unified-entry.active > .note-unified-row .note-unified-row-main svg {
+  color: var(--color-accent);
+}
+
+.note-unified-row-main > span {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.note-native-count.is-accent {
+  padding: 1px 6px;
+  border-radius: var(--radius-full);
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+  font-weight: var(--font-weight-medium);
+}
+
+.note-unified-children {
+  margin: 2px var(--space-0) 4px 10px;
+  padding-left: 8px;
+  border-left: 1px solid color-mix(in srgb, var(--color-border-subtle) 85%, transparent);
+}
+
+.note-unified-inline-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 4px;
+  padding: 2px 4px;
+}
+
+.note-unified-inline-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.note-unified-inline-tabs button {
+  position: relative;
+  height: 22px;
+  padding: var(--space-0) 2px;
+  border: 0;
+  background: transparent;
+  color: var(--color-text-tertiary);
+  font-size: var(--font-size-caption);
+  font-weight: var(--font-weight-regular);
+  cursor: pointer;
+}
+
+.note-unified-inline-tabs button:hover {
+  color: var(--color-text-primary);
+}
+
+.note-unified-inline-tabs button.active {
+  color: var(--color-accent);
+  font-weight: var(--font-weight-semibold);
+}
+
+.note-native-filter-reset {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 8px 6px;
+  color: var(--color-text-tertiary);
+  font-size: var(--font-size-caption);
+}
+
+.note-native-filter-reset button {
+  border: 0;
+  padding: var(--space-0);
+  background: transparent;
+  color: var(--color-accent);
+  font-size: var(--font-size-caption);
+  cursor: pointer;
+}
+
+.note-native-filter-reset button:hover {
+  text-decoration: underline;
+}
+
+/* =====================================================================
+   Unified Detail Pane Layout — Quiet Paper & Floating Capsule
+   Applies to: 我的笔记 / 共享笔记 / 团队知识 / 投稿审核
+   Structure: topbar → [floating toolbar] → canvas(title → meta → body) → [footer]
+   ===================================================================== */
+.editor-column {
+  --pane-gutter: 36px;
+  --pane-top: 20px;
+  --pane-bottom: 56px;
+  --pane-topbar-h: 36px;
+  --pane-hairline: color-mix(in srgb, var(--color-border-subtle) 55%, transparent);
+}
+
+/* ---- Topbar: borderless, whisper-quiet, subtle brighten on hover ---- */
+.editor-column .note-native-topbar {
+  height: var(--pane-topbar-h);
+  padding: 0 12px;
+  border-bottom: 0;
+  background: transparent;
+}
+
+.editor-column .note-native-topbar-left { gap: 6px; }
+.editor-column .note-native-topbar-right { gap: 2px; }
+
+.editor-column .collab-native-crumb,
+.editor-column .note-native-breadcrumb-btn {
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-label);
+  font-weight: var(--font-weight-regular);
+}
+
+.editor-column .note-native-icon-btn {
+  width: 26px;
+  height: 26px;
+  border-radius: var(--radius-sm);
+  color: var(--color-text-tertiary);
+}
+
+.editor-column .note-native-icon-btn:hover:not(:disabled) {
+  background: var(--color-bg-hover);
+  color: var(--color-text-primary);
+}
+
+/* Quiet-by-default topbar icons (never jarring 0 -> 1 pop-in) */
+@media (hover: hover) {
+  .editor-column .note-native-topbar-right .note-native-icon-btn,
+  .editor-column .note-native-history-nav {
+    opacity: .52;
+    transition: opacity var(--motion-duration-fast) var(--motion-ease),
+      background-color var(--motion-duration-instant) var(--motion-ease),
+      color var(--motion-duration-instant) var(--motion-ease);
+  }
+
+  .editor-column .note-native-topbar:hover .note-native-topbar-right .note-native-icon-btn,
+  .editor-column .note-native-topbar:focus-within .note-native-topbar-right .note-native-icon-btn,
+  .editor-column .note-native-topbar:hover .note-native-history-nav,
+  .editor-column .note-native-topbar:focus-within .note-native-history-nav,
+  .editor-column .note-native-topbar-right .note-native-icon-btn.active,
+  .editor-column .note-native-topbar-right .note-native-icon-btn.is-starred {
+    opacity: 1;
+  }
+}
+
+/* Unified micro-badges in every topbar */
+.note-native-topbar .note-native-collab-pill,
+.note-native-topbar .note-native-knowledge-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 19px;
+  padding: 0 7px;
+  border-radius: var(--radius-full);
+  background: color-mix(in srgb, var(--color-text-primary) 5%, transparent);
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-caption);
+  font-weight: var(--font-weight-medium);
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.note-native-topbar .note-native-collab-pill.editable,
+.note-native-topbar .note-native-knowledge-badge {
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+}
+
+/* ---- Fixed-height toolbar slot (prevents vertical jump on note switch) ---- */
+.note-native-toolbar-slot {
+  flex: 0 0 auto;
+  height: 36px;
+  display: flex;
+  align-items: center;
+  border-bottom: 1px solid var(--pane-hairline);
+}
+
+/* ---- Clean canvas-aligned format toolbar (personal + collaborative) ---- */
+.note-editor-surface.is-native-editor .editor-toolbar.is-native-toolbar,
+.is-native-collab-detail .collab-native-doc .editor-toolbar.is-native-toolbar {
+  width: 100%;
+  max-width: var(--note-native-reading-width);
+  height: 100%;
+  min-height: 0;
+  margin: 0 auto;
+  padding: 0 var(--pane-gutter);
+  justify-content: flex-start;
+  gap: 2px;
+  border: 0;
+  border-radius: var(--radius-none);
+  background: transparent;
+  box-shadow: none;
+}
+
+.note-editor-surface.is-native-editor[data-reading-width="wide"] .editor-toolbar.is-native-toolbar {
+  max-width: var(--note-native-reading-width-wide);
+}
+
+.note-editor-surface.is-native-editor[data-reading-width="full"] .editor-toolbar.is-native-toolbar {
+  max-width: none;
+}
+
+.note-editor-surface.is-native-editor .editor-toolbar.is-native-toolbar.is-pending,
+.is-native-collab-detail .collab-native-doc .editor-toolbar.is-native-toolbar.is-pending {
+  pointer-events: none;
+  opacity: .65;
+}
+
+.note-editor-surface.is-native-editor .editor-toolbar.is-native-toolbar button,
+.is-native-collab-detail .collab-native-doc .editor-toolbar.is-native-toolbar button {
+  min-width: 24px;
+  height: 24px;
+  padding: 0 4px;
+  border-radius: var(--radius-sm);
+  color: var(--color-text-tertiary);
+}
+
+.note-editor-surface.is-native-editor .editor-toolbar.is-native-toolbar button:hover:not(:disabled),
+.is-native-collab-detail .collab-native-doc .editor-toolbar.is-native-toolbar button:hover:not(:disabled) {
+  color: var(--color-text-primary);
+}
+
+.editor-toolbar.is-native-toolbar .native-tb-sep {
+  height: 12px;
+  margin: 0 3px;
+  opacity: .6;
+}
+
+/* ---- Canvas: identical, focused reading rhythm ---- */
+.note-native-canvas,
+.collab-native-canvas {
+  padding: var(--pane-top) var(--pane-gutter) var(--pane-bottom);
+}
+
+/* Zero-shift fallback while Tiptap editor initializes */
+.note-editor-surface.is-native-editor .note-editor-collaboration-fallback {
+  border: 0;
+  border-radius: var(--radius-none);
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  overflow: visible;
+  scrollbar-gutter: auto;
+}
+.note-editor-surface.is-native-editor .note-editor-collaboration-fallback.readonly .tiptap,
+.note-editor-surface.is-native-editor .note-editor-collaboration-fallback .tiptap {
+  max-width: none;
+  min-height: 360px;
+  margin: 0;
+  padding: 0;
+  font-size: var(--note-native-body-size);
+  line-height: var(--note-native-body-line-height);
+  color: var(--color-text-primary);
+}
+
+/* Title */
+.note-editor-surface.is-native-editor .note-native-title-input,
+.is-native-collab-detail .note-native-title-input,
+.editor-column .note-native-doc-title {
+  margin: 0 0 8px;
+  font-size: var(--font-size-display-sm);
+  font-weight: var(--font-weight-bold);
+  line-height: 1.25;
+  letter-spacing: -0.025em;
+}
+
+/* Meta row directly under title — clean whitespace, no extra divider */
+.editor-column .note-native-meta-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  min-height: 18px;
+  margin: 0 0 20px;
+  padding: 0;
+  border-bottom: 0;
+  color: var(--color-text-tertiary);
+  font-size: var(--font-size-caption);
+}
+
+.editor-column .note-native-meta-strip > span + span:not(.note-native-sync-dot)::before {
+  content: '';
+  display: inline-block;
+  width: 3px;
+  height: 3px;
+  margin-right: 10px;
+  border-radius: var(--radius-circle);
+  background: currentColor;
+  opacity: .45;
+  vertical-align: middle;
+}
+
+.editor-column .meta-author {
+  color: var(--color-text-secondary);
+  font-weight: var(--font-weight-medium);
+}
+
+.editor-column .note-native-sync-dot {
+  height: auto;
+  padding: 0;
+  border-radius: var(--radius-none);
+  background: transparent;
+}
+
+/* Tags */
+.editor-column .collab-native-tags {
+  margin: -8px 0 14px;
+}
+
+.editor-column .collab-native-tag {
+  height: 19px;
+  padding: 0 7px;
+  background: color-mix(in srgb, var(--color-text-primary) 5%, transparent);
+}
+
+/* Attachments: borderless soft surface */
+.is-native-collab-detail .readonly-attachment-panel {
+  margin: 0 0 14px;
+  padding: 8px 12px;
+  border: 0;
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--color-text-primary) 3%, transparent);
+}
+
+/* Bottom attachments & provenance: whisper-quiet until hovered */
+.editor-column .note-native-bottom-section,
+.editor-column .collab-native-provenance {
+  margin-top: 28px;
+  padding-top: 10px;
+  border-top: 1px solid var(--pane-hairline);
+  opacity: .68;
+  transition: opacity var(--motion-duration-fast) var(--motion-ease);
+}
+
+.editor-column .note-native-bottom-section:hover,
+.editor-column .note-native-bottom-section:focus-within,
+.editor-column .collab-native-provenance:hover {
+  opacity: 1;
+}
+
+/* Callouts */
+.editor-column .collab-native-callout {
+  margin-bottom: 12px;
+  border: 0;
+  border-radius: var(--radius-md);
+}
+
+/* ---- Footer action bar ---- */
+.editor-column .submission-actions-footer {
+  gap: 8px;
+  padding: 8px var(--pane-gutter);
+  border-top: 1px solid var(--pane-hairline);
+  background: var(--note-native-paper);
+}
+
+html[data-atmosphere="on"] .editor-column .submission-actions-footer {
+  background: var(--workspace-glass-detail);
+}
+
+@media (max-width: 1100px) {
+  .editor-column { --pane-gutter: 24px; --pane-top: 16px; }
+}
+
+@media (max-width: 780px) {
+  .editor-column { --pane-gutter: 16px; --pane-top: 14px; }
 }

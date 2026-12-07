@@ -995,15 +995,29 @@ def count_submissions(
 def withdraw_submission(db: Session, submission: TeamNoteSubmission, applicant_id: str) -> TeamNoteSubmission:
     if submission.applicant_id != applicant_id:
         raise HTTPException(status_code=403, detail="只能撤回自己的投稿")
-    if submission.status != TeamNoteSubmissionStatus.PENDING:
-        raise HTTPException(status_code=409, detail="只有待审核投稿可以撤回")
+    previous_status = submission.status
+    withdrawable = [TeamNoteSubmissionStatus.PENDING]
+    if submission.submission_type == TeamNoteSubmissionType.UPDATE:
+        # A returned update can still refer to an obsolete published version.
+        # Withdrawing it frees the target for a new draft without changing the old snapshot.
+        withdrawable.append(TeamNoteSubmissionStatus.NEEDS_REVISION)
+    if previous_status not in withdrawable:
+        raise HTTPException(status_code=409, detail="该投稿当前不可撤回")
     result = db.execute(update(TeamNoteSubmission).where(
         TeamNoteSubmission.id == submission.id,
-        TeamNoteSubmission.status == TeamNoteSubmissionStatus.PENDING,
+        TeamNoteSubmission.status == previous_status,
     ).values(status=TeamNoteSubmissionStatus.WITHDRAWN, updated_at=local_now()))
     if result.rowcount != 1:
         db.rollback()
         raise HTTPException(status_code=409, detail="投稿状态已变化")
+    if previous_status == TeamNoteSubmissionStatus.NEEDS_REVISION:
+        source = db.get(Note, submission.source_note_id)
+        if (
+            source is not None
+            and source.owner_id == applicant_id
+            and source.copied_from_team_note_id == submission.target_team_note_id
+        ):
+            source.is_knowledge_update_draft = False
     db.commit()
     return get_submission_or_404(db, submission.team_id, submission.id)
 
