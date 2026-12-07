@@ -517,7 +517,11 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
 :is(.format-bubble,.table-tools,.note-batch-tools) {
   display: flex; flex-wrap: wrap; align-items: center; gap: 2px; padding: 4px 5px; border-radius: 10px;
 }
-.format-bubble { position: static; visibility: hidden; }
+.format-bubble {
+  position: static; visibility: hidden;
+  width: max-content; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none;
+}
+.format-bubble::-webkit-scrollbar { display: none; }
 .format-bubble[data-code="true"] :is(.bubble-sep,[data-mark]) { display: none; }
 :is(.format-bubble,.table-tools,.note-batch-tools,.image-tools) .icon {
   flex: none; width: 26px; min-width: 26px; height: 26px; min-height: 26px; padding: 0; border-radius: 6px;
@@ -1174,3 +1178,9 @@ body[data-source="true"] { grid-template-columns: minmax(0, 1fr); grid-template-
 .bookmark-choice button { border-radius: 999px; }
 .bookmark-choice .primary { height: 23px; min-height: 23px; padding: 2px 8px; background: var(--panel-hover); color: var(--accent); }
 .bubble-ai { min-height: 26px; padding: 2px 6px; border-radius: 6px; background: var(--panel-hover); color: var(--accent); }
+.format-bubble .bubble-ai { flex: none; }
+@media (max-width: 340px) {
+  .format-bubble { gap: 1px; padding-inline: 3px; }
+  .format-bubble .icon { width: 24px; min-width: 24px; }
+  .format-bubble .bubble-sep { margin-inline: 1px; }
+}

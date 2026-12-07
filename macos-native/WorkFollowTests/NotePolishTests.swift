@@ -415,6 +415,25 @@ final class NotePolishTests: XCTestCase {
         try await assertJS(editor, "document.querySelector('.note-body .note-code code').textContent === 'let score = 1' && document.querySelector('.note-body').editor.view.hasFocus()")
     }
 
+    func testNarrowSelectionToolbarKeepsLinkOnSameRow() async throws {
+        let (editor, window) = try await interactiveEditor("return [p('Drag through ordinary note text here.')];")
+        defer { window.close() }
+        let bubble = "document.querySelector('[data-tippy-root] .tippy-box[data-state=visible] .format-bubble')"
+        window.setContentSize(NSSize(width: 300, height: editor.frame.height))
+        try await assertJS(editor, "window.innerWidth === 300")
+        try await dragText(editor, selector: ".note-body > p", window: window)
+        try await assertJS(editor, """
+            const panel = \(bubble);
+            const buttons = [...panel.querySelectorAll('button')].filter(button => button.offsetWidth > 0);
+            const link = panel.querySelector('[data-mark=link]');
+            const bounds = panel.getBoundingClientRect();
+            const top = link.getBoundingClientRect().top;
+            return buttons.includes(link) && buttons.every(button => Math.abs(button.getBoundingClientRect().top - top) < 1)
+              && bounds.left >= 0 && link.getBoundingClientRect().right <= bounds.right && bounds.right <= innerWidth;
+            """)
+        try await captureEditor(editor, "00-narrow-selection")
+    }
+
     func testNativeMouseSelectionShowsOnlyUsefulCommands() async throws {
         let (editor, window) = try await interactiveEditor("""
             return [p('Drag through ordinary note text here.'), {type:'codeBlock',

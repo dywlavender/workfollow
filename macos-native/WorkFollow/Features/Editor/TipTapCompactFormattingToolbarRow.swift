@@ -16,6 +16,7 @@ struct TipTapCompactFormattingToolbarRow: View {
 
     private enum Panel { case paragraph, ink, highlight, alignment, indent, insert }
     private let scrollSpace = "editor-format-toolbar"
+    private static let paragraphMenuWidth: CGFloat = 114
     private static let insertWidth: CGFloat = 56
     private static let insertInset: CGFloat = 6
     private static let insertPanelWidth: CGFloat = 276
@@ -95,7 +96,7 @@ struct TipTapCompactFormattingToolbarRow: View {
     // Group 2: Paragraph & Heading hierarchy (fixed width prevents horizontal jitter).
     private var paragraphMenu: some View {
         let current = Self.paragraphTitle(for: state.paragraph)
-        return BusinessMenu(title: "段落样式", isPresented: binding(.paragraph)) {
+        return BusinessMenu(width: Self.paragraphMenuWidth, title: "段落样式", isPresented: binding(.paragraph)) {
             ForEach(Self.primaryParagraphStyles) { item in
                 paragraphOption(item, selected: item.id == state.paragraph)
             }
@@ -301,7 +302,9 @@ struct TipTapCompactFormattingToolbarRow: View {
     }
 
     private func paragraphOption(_ item: Item, selected: Bool) -> some View {
-        BusinessMenuOption(item.title, selected: selected, symbol: item.symbol) { perform(.paragraph(item.id)) }
+        BusinessMenuOption(item.title, selected: selected, symbol: item.symbol, compact: true) {
+            perform(.paragraph(item.id))
+        }
             .workflowActionAnchor("editor.format.option." + item.id)
     }
 

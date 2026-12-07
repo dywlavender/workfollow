@@ -254,17 +254,19 @@ struct BusinessMenuOption: View {
     var tintsWhenSelected = true
     /// 是否显示右侧勾选。任务详情的优先级菜单靠「实心旗」表达当前值，没有勾选列。
     var showsCheckmark = true
+    var compact: Bool
     let action: () -> Void
     @Environment(\.businessMenuContext) private var context
     @Environment(\.businessMenuMeasuring) private var measuring
     @State private var identity = UUID()
     init(_ title: String, selected: Bool = false, symbol: String? = nil, color: Color? = nil,
          destructive: Bool = false, indent: Int = 0,
-         tintsWhenSelected: Bool = true, showsCheckmark: Bool = true,
+         tintsWhenSelected: Bool = true, showsCheckmark: Bool = true, compact: Bool = false,
          action: @escaping () -> Void) {
         self.title = title; self.selected = selected; self.symbol = symbol; self.color = color
         self.destructive = destructive; self.indent = indent
         self.tintsWhenSelected = tintsWhenSelected; self.showsCheckmark = showsCheckmark
+        self.compact = compact
         self.action = action
     }
     var body: some View {
@@ -289,7 +291,7 @@ struct BusinessMenuOption: View {
     private var optionLabel: some View {
         let iconColor = destructive ? WFColors.danger : (color ?? (selected && tintsWhenSelected ? WFColors.accent : WFColors.secondaryText))
         let textColor = destructive ? WFColors.danger : (selected && tintsWhenSelected ? WFColors.accent : WFColors.text)
-        return HStack(spacing: 7) {
+        return HStack(spacing: compact ? 5 : 7) {
             if let symbol {
                 Image(systemName: symbol)
                     .font(.system(size: PopupMetrics.menuIconSize))
@@ -299,10 +301,10 @@ struct BusinessMenuOption: View {
             Text(title)
                 .lineLimit(1)
                 .truncationMode(.middle)
-                .fixedSize(horizontal: measuring, vertical: false)
+                .fixedSize(horizontal: measuring || compact, vertical: false)
                 .layoutPriority(1)
             if selected && showsCheckmark {
-                Spacer(minLength: 8)
+                Spacer(minLength: compact ? 0 : 8)
                 Image(systemName: "checkmark").font(.system(size: 11.5, weight: .semibold))
                     .frame(width: 14)
             }

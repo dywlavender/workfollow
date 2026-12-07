@@ -26,13 +26,20 @@ final class TipTapTaskFormattingToolbarTests: XCTestCase {
 
         try await fixture.click("editor.format.paragraph")
         let paragraphPanel = try await fixture.panel("段落样式")
-        XCTAssertEqual(paragraphPanel.frame.width, PopupMetrics.menuWidthTight, accuracy: 0.5)
+        XCTAssertEqual(paragraphPanel.frame.width, 114, accuracy: 0.5)
         XCTAssertNotNil(fixture.anchors.visible("editor.format.option.h6"))
         try await fixture.click("editor.format.option.h2")
         try await wait("点击样式后正文应聚焦，并回传标题 2") {
             editor.hasEditorFocus && formatting.snapshot.paragraph == "h2"
         }
         XCTAssertEqual(try fixture.frame("editor.format.bold").minX, before.minX, accuracy: 0.5)
+
+        try await fixture.click("editor.format.paragraph")
+        let headingPanel = try await fixture.panel("段落样式")
+        XCTAssertEqual(headingPanel.frame.width, 114, accuracy: 0.5)
+        try capture(try XCTUnwrap(headingPanel.contentView), name: "paragraph-menu-selected")
+        try InspectorPanelTestSupport.sendEscape(to: fixture.window)
+        try await wait("段落菜单应收起") { !headingPanel.isVisible }
 
         try await fixture.click("editor.format.bold")
         try await wait("插入点上的粗体状态未回传") { formatting.snapshot.active.contains("bold") }
