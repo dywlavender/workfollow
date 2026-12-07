@@ -11,6 +11,22 @@ struct NoteHistorySheet: View {
     }
 
     let noteID: UUID
+    var availableWidth: CGFloat? = nil
+
+    private var sheetWidth: CGFloat {
+        availableWidth.map { min(770, max(300, $0 - 24)) } ?? 770
+    }
+
+    private var compact: Bool { sheetWidth < 660 }
+
+    private var displayPicker: some View {
+        Picker("版本查看方式", selection: $display) {
+            ForEach(Display.allCases, id: \.self) { mode in Text(mode.rawValue).tag(mode) }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .fixedSize()
+    }
     @EnvironmentObject private var environment: AppEnvironment
     @Environment(\.dismiss) private var dismiss
     @State private var revisions: [NoteRevision] = []
@@ -22,13 +38,14 @@ struct NoteHistorySheet: View {
     @State private var loaded = false
     @State private var display = Display.page
     @State private var differences: [NoteHistoryDifference]?
+    @State private var copiedMarkdown = false
 
     private var selected: NoteRevision? { revisions.first { $0.id == selection } }
 
     var body: some View {
         VStack(spacing: 0) {
             ZStack {
-                HStack {
+                HStack(spacing: 8) {
                     Text("版本历史").font(WFType.detailTitle)
                     Spacer()
                     Button("保存快照") {
@@ -40,18 +57,25 @@ struct NoteHistorySheet: View {
                     }
                     .controlSize(.small)
                     .disabled(busy)
-                }
-                if !revisions.isEmpty {
-                    Picker("版本查看方式", selection: $display) {
-                        ForEach(Display.allCases, id: \.self) { mode in Text(mode.rawValue).tag(mode) }
+                    Button { dismiss() } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(WFColors.secondaryText)
+                            .frame(width: 24, height: 24)
+                            .background(WFColors.quickAddIdleFill, in: Circle())
+                            .contentShape(Circle())
                     }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .fixedSize()
+                    .buttonStyle(.plain)
+                    .hoverTip("关闭")
+                    .accessibilityLabel("关闭")
                 }
+                if !compact && !revisions.isEmpty { displayPicker }
             }
             .padding(.horizontal, 18)
             .frame(height: 48)
+            if compact && !revisions.isEmpty {
+                displayPicker.padding(.bottom, 8)
+            }
             Divider()
             if let error {
                 Label(error, systemImage: "exclamationmark.circle")
@@ -66,7 +90,8 @@ struct NoteHistorySheet: View {
                 ContentUnavailableView("还没有版本", systemImage: "clock")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                HStack(spacing: 0) {
+                let layout = compact ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
+                layout {
                     List(selection: $selection) {
                         ForEach(Array(revisions.enumerated()), id: \.element.id) { index, revision in
                             timelineRow(revision, index: index).tag(revision.id)
@@ -81,7 +106,7 @@ struct NoteHistorySheet: View {
                     .listStyle(.plain)
                     .scrollContentBackground(.hidden)
                     .tint(WFColors.accent.opacity(0.18))
-                    .frame(width: 228)
+                    .frame(width: compact ? nil : 228, height: compact ? 112 : nil)
                     Divider()
                     ZStack {
                         if let preview, let previewNote {
@@ -103,20 +128,25 @@ struct NoteHistorySheet: View {
                 Button("关闭", role: .cancel) { dismiss() }
                 Spacer()
                 if let selected {
-                    Button("复制正文 Markdown") {
+                    Button(copiedMarkdown ? "已复制 ✓" : compact ? "复制正文" : "复制正文 Markdown") {
                         perform {
                             guard let preview else { throw TipTapNoteWebView.Failure.notOpen }
                             let token = try await preview.prepareExport(for: selected.id)
                             _ = try await preview.call("command", ["name": "copyMarkdown", "token": token])
+                            copiedMarkdown = true
+                            _Concurrency.Task { @MainActor in
+                                try? await _Concurrency.Task.sleep(for: .milliseconds(1500))
+                                copiedMarkdown = false
+                            }
                         }
                     }
-                    Button("另存为新笔记") {
+                    Button(compact ? "另存笔记" : "另存为新笔记") {
                         perform {
                             try await environment.copyNoteVersion(selected)
                             dismiss()
                         }
                     }
-                    Button("恢复此版本") {
+                    Button(compact ? "恢复版本" : "恢复此版本") {
                         perform {
                             try await environment.restoreNoteVersion(selected)
                             dismiss()
@@ -126,7 +156,9 @@ struct NoteHistorySheet: View {
                 }
             }.padding(14).disabled(busy)
         }
-        .frame(minWidth: 770, minHeight: 490)
+        .frame(width: sheetWidth)
+        .frame(minHeight: 490)
+        .workfollowPopupSurface()
         .task {
             preview = environment.makeTipTapNoteEditor(commandState: TipTapNoteCommandState())
             defer { loaded = true }
@@ -143,9 +175,26 @@ struct NoteHistorySheet: View {
             if differences.isEmpty {
                 ContentUnavailableView("与当前版本正文一致", systemImage: "text.document")
             } else {
+                let addedCount = differences.reduce(0) { $0 + $1.inserted.count }
+                let removedCount = differences.reduce(0) { $0 + $1.removed.count }
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 14) {
-                        Text("与当前版本比较").font(WFType.caption).foregroundStyle(WFColors.secondaryText)
+                        HStack(spacing: 8) {
+                            Text("与当前版本比较").font(WFType.caption).foregroundStyle(WFColors.secondaryText)
+                            Spacer()
+                            if addedCount > 0 {
+                                Text("+" + String(addedCount) + " 段")
+                                    .font(WFType.captionStrong)
+                                    .foregroundStyle(.green)
+                                    .monospacedDigit()
+                            }
+                            if removedCount > 0 {
+                                Text("−" + String(removedCount) + " 段")
+                                    .font(WFType.captionStrong)
+                                    .foregroundStyle(.red)
+                                    .monospacedDigit()
+                            }
+                        }
                         ForEach(differences) { change in
                             VStack(spacing: 2) {
                                 ForEach(Array(change.removed.enumerated()), id: \.offset) { index, text in

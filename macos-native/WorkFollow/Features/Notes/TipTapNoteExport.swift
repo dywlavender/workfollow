@@ -33,28 +33,6 @@ enum TipTapNoteExportFormat: String, CaseIterable {
 }
 
 @MainActor
-struct TipTapNoteExportMenu: View {
-    @EnvironmentObject private var environment: AppEnvironment
-    let note: Note
-    let editor: TipTapNoteWebView
-
-    var body: some View {
-        Menu {
-            ForEach(TipTapNoteExportFormat.allCases, id: \.self) { format in
-                Button(format.menuTitle) { environment.exportTipTapNote(note, as: format, from: editor) }
-            }
-        } label: {
-            Image(systemName: "square.and.arrow.up").foregroundStyle(WFColors.secondaryText)
-        }
-        .menuIndicator(.hidden)
-        .fixedSize()
-        .hoverTip("导出笔记")
-        .accessibilityLabel("导出笔记")
-        .accessibilityIdentifier("note.export")
-    }
-}
-
-@MainActor
 enum TipTapNoteExport {
     case markdown(String)
     case richFragment(String)

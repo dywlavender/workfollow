@@ -123,6 +123,7 @@ final class NotePolishTests: XCTestCase {
             return e.commands.insertContent(' @明天');
             """)
         try await assertJS(editor, "document.querySelector('.wiki-option')?.textContent.includes('明天') === true")
+        try await assertJS(editor, "document.querySelector('.wiki-suggestions[data-kind=date]').offsetWidth === 232")
         _ = try await editor.evaluateJavaScript("document.querySelector('.wiki-option').click()")
         try await assertJS(editor, "document.querySelector('.note-date-chip')?.textContent.includes('明天') === true")
         let day = try await editor.evaluateJavaScript("document.querySelector('.note-date-chip').dataset.noteDate") as? String
@@ -135,6 +136,10 @@ final class NotePolishTests: XCTestCase {
         try await wait("没有收到笔记标签候选") {
             try await editor.evaluateJavaScript("document.querySelector('.wiki-option')?.textContent.includes('新建标签') === true") as? Bool == true
         }
+        try await assertJS(editor, """
+            const width = document.querySelector('.wiki-suggestions[data-kind=tag]').offsetWidth;
+            return width >= 200 && width <= 280;
+            """)
         _ = try await editor.evaluateJavaScript("document.querySelector('.wiki-option').click()")
         try await wait("内联标签没有同步") { environment.notesWorkspace.note(noteID)?.tags == ["评审"] }
         try await assertJS(editor, """
@@ -221,7 +226,7 @@ final class NotePolishTests: XCTestCase {
         defer { window.close() }
         let outline = try NotesDirectoryTestSupport.outline(in: outlineHost)
         XCTAssertEqual(outline.numberOfRows, 1)
-        XCTAssertGreaterThanOrEqual(outline.rect(ofRow: 0).height, 62)
+        XCTAssertGreaterThanOrEqual(outline.rect(ofRow: 0).height, 58)
         let card = try XCTUnwrap(outline.view(atColumn: 0, row: 0, makeIfNecessary: true))
         let labels = card.subviews.compactMap { ($0 as? NSTextField)?.stringValue }
         XCTAssertTrue(labels.contains("验收"))

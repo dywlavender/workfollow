@@ -42,7 +42,7 @@ struct NotesWorkspaceView: View {
                 if !immersive && (wide || !detailOnly || note == nil) {
                     NotesFolderTreeListView(notes: notes, query: $query, detailOnly: $detailOnly,
                                             trash: trash, selectedNoteID: note?.id, selectedNoteFolder: note?.folder,
-                                            floatingNoteIDs: floatingNotes.openNoteIDs)
+                                            floatingNoteIDs: floatingNotes.openNoteIDs, workspaceWidth: geometry.size.width)
                         .frame(width: wide ? width : nil)
                         .frame(maxWidth: wide ? nil : .infinity)
                     if wide { listDivider(width: width, maximum: maximum) }
@@ -50,6 +50,9 @@ struct NotesWorkspaceView: View {
                 if immersive || wide || (detailOnly && note != nil) { inspector(note, compact: !wide && !immersive) }
             }
             .coordinateSpace(name: PlanningCoordinateSpace.name)
+            .sheet(item: $environment.noteHistoryRequest) { request in
+                NoteHistorySheet(noteID: request.id, availableWidth: geometry.size.width).environmentObject(environment)
+            }
         }
         .workfollowPageSurface()
         .onChange(of: navigation.destination) { _, _ in detailOnly = false; query = "" }
@@ -65,12 +68,10 @@ struct NotesWorkspaceView: View {
             recordVisibleNoteVisit(note)
             revealSearch()
         }
-        .sheet(item: $environment.noteHistoryRequest) { request in
-            NoteHistorySheet(noteID: request.id).environmentObject(environment)
-        }
         .workfollowAlert(
             "永久删除笔记？",
             isPresented: Binding(get: { purgeID != nil }, set: { if !$0 { purgeID = nil } }),
+            width: 316,
             actions: [.cancel(), .destructive("删除") {
                 if let id = purgeID { notes.purge(id) }
                 purgeID = nil
@@ -167,7 +168,7 @@ struct NotesWorkspaceView: View {
                         .accessibilityLabel("下一篇笔记")
                     }
                     .fixedSize()
-                    BusinessMenu(width: PopupMetrics.menuWidthCompact, title: "移动到文件夹") {
+                    BusinessMenu(title: "移动到文件夹") {
                         BusinessMenuOption(NoteFolderTree.unfiledName,
                                            selected: note.folder == NoteFolderTree.unfiledName,
                                            symbol: "tray") {
@@ -175,9 +176,10 @@ struct NotesWorkspaceView: View {
                         }
                         if !notes.folderNodes.isEmpty { Divider() }
                         ForEach(notes.folderNodes) { folder in
-                            BusinessMenuOption(String(repeating: "  ", count: min(folder.depth, 5)) + folder.name,
+                            BusinessMenuOption(folder.name,
                                                selected: note.folder == folder.name,
-                                               symbol: "folder") {
+                                               symbol: "folder",
+                                               indent: folder.depth) {
                                 notes.moveNoteToFolder(note.id, named: folder.name)
                                 notes.expandAncestors(ofFolderNamed: folder.name)
                             }
@@ -284,7 +286,7 @@ struct NotesWorkspaceView: View {
                             BusinessMenuOption("版本历史…", symbol: "clock.arrow.circlepath") { environment.showNoteHistory(note.id) }
                             BusinessMenuOption("保存快照", symbol: "bookmark") { environment.saveManualNoteSnapshot(note.id) }
                             Divider()
-                            BusinessMenuOption("移到垃圾桶", symbol: "trash", color: .red) {
+                            BusinessMenuOption("移到垃圾桶", symbol: "trash", destructive: true) {
                                 environment.trashTipTapNote(note.id); detailOnly = false
                             }
                         } label: {
@@ -331,7 +333,6 @@ struct NotesWorkspaceView: View {
             if formatToolbarVisible && !environment.notesImmersive && !trash && !mirrored && !sourceModeActive {
                 TipTapCompactFormattingToolbarRow(formatting: host.formatting, documentID: note.id,
                     perform: { host.performFormatting($0, for: note.id) })
-                    .id(note.id)
             }
             HStack(spacing: 0) {
                 TipTapNoteEditor(webView: host, note: note, outline: outlineMode != .off && !trash,

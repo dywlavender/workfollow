@@ -179,49 +179,6 @@ struct AppKitScheduleChip: NSViewRepresentable {
     }
 }
 
-/// 字面文字按钮的 AppKit 版本（底栏「A」格式入口等）。
-///
-/// 组件对应：滴答 `TTTaskDetailBottomActionView.mdEditButton`（字面 "A" 的 NSButton）。
-struct AppKitTextButton: NSViewRepresentable {
-    let title: String
-    let pointSize: CGFloat
-    let tint: NSColor
-    let accessibilityLabel: String
-    let action: () -> Void
-
-    func makeCoordinator() -> Coordinator { Coordinator(action: action) }
-
-    func makeNSView(context: Context) -> NSButton {
-        // 字面图标也吃同一层悬停底色；提示由调用方的 `.hoverTip` 给出。
-        let button = HoverButton()
-        button.isBordered = false
-        button.bezelStyle = .regularSquare
-        button.imagePosition = .noImage
-        button.focusRingType = .none
-        button.target = context.coordinator
-        button.action = #selector(Coordinator.fire)
-        return button
-    }
-
-    func updateNSView(_ button: NSButton, context: Context) {
-        context.coordinator.action = action
-        button.attributedTitle = NSAttributedString(string: title, attributes: [
-            .font: NSFont.systemFont(ofSize: pointSize, weight: .medium),
-            .foregroundColor: tint,
-        ])
-        // 调用方用 `.hoverTip` 给出即时名称；系统 toolTip 的 1 秒延迟不再叠加。
-        button.toolTip = nil
-        button.setAccessibilityLabel(accessibilityLabel)
-        button.setAccessibilityRole(.button)
-    }
-
-    final class Coordinator: NSObject {
-        var action: () -> Void
-        init(action: @escaping () -> Void) { self.action = action }
-        @objc func fire() { action() }
-    }
-}
-
 extension NSColor {
     /// 顶栏图标常用色：正文墨色、次级墨色、强调色、危险色。
     static var inspectorPrimary: NSColor { .labelColor }

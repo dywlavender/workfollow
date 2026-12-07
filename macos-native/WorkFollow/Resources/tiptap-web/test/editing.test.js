@@ -3,19 +3,20 @@ import assert from 'node:assert/strict';
 import { Schema } from '@tiptap/pm/model';
 import { EditorState, TextSelection } from '@tiptap/pm/state';
 import { history, undo } from '@tiptap/pm/history';
-import { adjustBlockIndent, clearFormatting, convertBlock, currentBlock, currentParagraphStyle, findMatches, indentableBackspaceOrEnter, indentCode, moveParagraph, noteRuleEnter, pasteMatchingStyle, setParagraphStyle } from '../src/editing.js';
+import { adjustBlockIndent, clearFormatting, convertBlock, currentBlock, currentParagraphStyle, editorIndent, findMatches, indentableBackspaceOrEnter, indentCode, moveParagraph, noteRuleEnter, pasteMatchingStyle, setParagraphStyle } from '../src/editing.js';
 import { applyBlockBatch, moveSelectedBlocks, multiBlockPlugin, selectBlocks } from '../src/multi-select.js';
 import { reattachSourceMetadata } from '../src/source-mode.js';
 
 const attrs = { id: { default: null }, bg: { default: null } };
+const listAttrs = { ...attrs, nativeIndent: { default: null } };
 const textBlockAttrs = { ...attrs, nativeIndent: { default: null }, align: { default: null } };
 const schema = new Schema({
   nodes: {
     doc: { content: 'noteTitle block+' }, noteTitle: { content: 'inline*', attrs },
     paragraph: { content: 'inline*', group: 'block', attrs: textBlockAttrs }, heading: { content: 'inline*', group: 'block', attrs: { ...textBlockAttrs, level: { default: 1 } } },
-    bulletList: { content: 'listItem+', group: 'block', attrs }, listItem: { content: 'paragraph block*' },
-    orderedList: { content: 'listItem+', group: 'block', attrs },
-    taskList: { content: 'taskItem+', group: 'block', attrs },
+    bulletList: { content: 'listItem+', group: 'block', attrs: listAttrs }, listItem: { content: 'paragraph block*' },
+    orderedList: { content: 'listItem+', group: 'block', attrs: listAttrs },
+    taskList: { content: 'taskItem+', group: 'block', attrs: listAttrs },
     taskItem: { content: 'paragraph block*', attrs: { checked: { default: false } } },
     codeBlock: { content: 'text*', group: 'block', code: true, marks: '', attrs },
     callout: { content: 'block+', group: 'block', attrs: { ...attrs, kind: { default: 'note' } } },
@@ -174,7 +175,7 @@ test('each list conversion keeps the block link target and background through se
     const restored = schema.nodeFromJSON(view.state.doc.toJSON());
     restored.check();
     assert.equal(restored.lastChild.type.name, format);
-    assert.deepEqual({ ...restored.lastChild.attrs }, { id: 'block', bg: 'blue' });
+    assert.deepEqual({ ...restored.lastChild.attrs }, { id: 'block', bg: 'blue', nativeIndent: null });
   }
 });
 
@@ -220,4 +221,42 @@ test('block indent adjusts paragraphs across selection, clamps range, and outden
   assert.equal(indentableBackspaceOrEnter(onEmpty, { key: 'Enter', preventDefault() { prevented = true; } }), true);
   assert.equal(prevented, true);
   assert.equal(onEmpty.state.doc.child(1).attrs.nativeIndent, null);
+});
+
+test('list indent shifts whole list on first item, nests second item, and outdents cleanly', () => {
+  for (const listType of ['orderedList', 'bulletList']) {
+    const first = schema.node('listItem', null, paragraph('第一条'));
+    const second = schema.node('listItem', null, paragraph('第二条'));
+    const list = schema.node(listType, null, [first, second]);
+    const view = viewOf(body(list), title.nodeSize + 3);
+    assert.equal(editorIndent(view, 1), true);
+    assert.equal(view.state.doc.child(1).type.name, listType);
+    assert.equal(view.state.doc.child(1).attrs.nativeIndent, 1);
+
+    // Second item still nests into a sub-list via sinkListItem.
+    const secondPos = title.nodeSize + 1 + first.nodeSize + 2;
+    view.state = view.state.apply(view.state.tr.setSelection(TextSelection.create(view.state.doc, secondPos)));
+    assert.equal(editorIndent(view, 1), true);
+    assert.equal(view.state.doc.child(1).childCount, 1);
+    assert.equal(view.state.doc.child(1).child(0).lastChild.type.name, listType);
+
+    // Outdenting nested item un-nests it first without losing outer list indent.
+    assert.equal(editorIndent(view, -1), true);
+    assert.equal(view.state.doc.child(1).childCount, 2);
+    assert.equal(view.state.doc.child(1).attrs.nativeIndent, 1);
+
+    // Outdenting top-level item reduces outer list indent before lifting out of the list.
+    assert.equal(editorIndent(view, -1), true);
+    assert.equal(view.state.doc.child(1).type.name, listType);
+    assert.equal(view.state.doc.child(1).attrs.nativeIndent, null);
+
+    // Backspace at start of indented first item outdents the list first.
+    view.state = view.state.apply(view.state.tr.setSelection(TextSelection.create(view.state.doc, title.nodeSize + 3)));
+    assert.equal(editorIndent(view, 1), true);
+    let prevented = false;
+    assert.equal(indentableBackspaceOrEnter(view, { key: 'Backspace', preventDefault() { prevented = true; } }), true);
+    assert.equal(prevented, true);
+    assert.equal(view.state.doc.child(1).type.name, listType);
+    assert.equal(view.state.doc.child(1).attrs.nativeIndent, null);
+  }
 });

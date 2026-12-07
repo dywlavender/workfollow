@@ -102,6 +102,11 @@ enum SheetDialogMetrics {
     static let wideWidth: CGFloat = 640
     /// 按屏幕高度收紧：留出标题栏与 Dock 的余量，避免底部按钮落到屏幕外。
     static let heightLimit: CGFloat = 640
+
+    static func fittingWidth(_ preferred: CGFloat, available: CGFloat?) -> CGFloat {
+        guard let available, available > 0 else { return preferred }
+        return min(preferred, max(1, available - 24))
+    }
 }
 
 /// 设置类面板：改动即时生效，底部只有一个「完成」。

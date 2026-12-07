@@ -18,13 +18,13 @@ struct AIChatWorkspaceView: View {
                 if wide { history.frame(width: 224).workfollowPageSurface(); Divider() }
                 conversation(showHistoryButton: !wide)
             }
-        }.accessibilityIdentifier("ai.chat.page").workflowActionAnchor("ai.chat.page")
             .sheet(isPresented: $scheduledTasksPresented) {
                 AIScheduledTasksView(store: environment.aiScheduledJobs, runner: environment.aiScheduler,
                     runNow: { try environment.runAIScheduledJob($0) }, openResult: { environment.openAIScheduledResult($0) },
-                    close: { scheduledTasksPresented = false })
+                    close: { scheduledTasksPresented = false }, availableWidth: geometry.size.width)
                     .disabled(!environment.canSeedWelcomeGuide)
             }
+        }.accessibilityIdentifier("ai.chat.page").workflowActionAnchor("ai.chat.page")
     }
 
     private var history: some View {

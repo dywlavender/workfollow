@@ -40,6 +40,27 @@ final class TaskTemplateGalleryRenderTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: searchRender.screenshot.path))
     }
 
+    func testNoteTemplateGalleryUsesTwoColumnsInNarrowWorkspace() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("note-template-gallery-\(UUID())", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let builtIns = Array(BuiltInNoteTemplates.all.prefix(3))
+        var cards: [UUID: CGRect] = [:]
+        let gallery = TaskTemplateGalleryView(templateStore: TemplateStore(directory: directory),
+            apply: { _ in nil }, title: "笔记模板", kind: .note, builtIns: builtIns,
+            availableWidth: 560, onDismiss: {})
+            .onPreferenceChange(TaskTemplateGalleryFramesKey.self) { cards = $0 }
+        let window = makeGalleryWindow(rootView: gallery)
+        defer { window.close() }
+        settle(window) { cards.count == 3 }
+
+        XCTAssertLessThanOrEqual(try XCTUnwrap(window.contentView).fittingSize.width, 560)
+        let frames = try builtIns.map { try XCTUnwrap(cards[$0.id]) }.sorted { $0.minY < $1.minY }
+        XCTAssertEqual(frames.count, 3)
+        XCTAssertEqual(frames[0].minY, frames[1].minY, accuracy: 1)
+        XCTAssertGreaterThan(frames[2].minY, frames[0].minY)
+    }
+
     func testClickingWholeCardAppliesOnceAndCallsSuccessCallbacksOnce() throws {
         let workspace = TaskWorkspaceModel(seedDemoData: false)
         let storeDirectory = FileManager.default.temporaryDirectory

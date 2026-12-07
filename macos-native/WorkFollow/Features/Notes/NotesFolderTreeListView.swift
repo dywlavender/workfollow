@@ -10,6 +10,7 @@ struct NotesFolderTreeListView: View {
     var selectedNoteID: UUID?
     var selectedNoteFolder: String?
     var floatingNoteIDs: Set<UUID> = []
+    var workspaceWidth: CGFloat? = nil
     @EnvironmentObject private var environment: AppEnvironment
     @Environment(\.workfollowBackgroundTheme) private var backgroundTheme
     @Environment(\.workfollowMaterial) private var material
@@ -161,6 +162,7 @@ struct NotesFolderTreeListView: View {
             textField: dialog?.placeholder.map {
                 WorkfollowDialogTextField(placeholder: $0, text: $dialogText)
             },
+            width: dialog?.placeholder == nil && (dialog?.message?.count ?? 0) <= 24 ? 316 : nil,
             actions: dialogActions)
         .sheet(isPresented: $showNoteTemplatePicker) {
             TaskTemplateGalleryView(
@@ -169,6 +171,7 @@ struct NotesFolderTreeListView: View {
                 title: "笔记模板",
                 kind: .note,
                 builtIns: BuiltInNoteTemplates.all,
+                availableWidth: workspaceWidth,
                 onDismiss: { showNoteTemplatePicker = false; templateTargetFolder = nil },
                 onApplied: { _ in detailOnly = true })
         }
@@ -177,10 +180,14 @@ struct NotesFolderTreeListView: View {
                 folderName: node.name,
                 initialIcon: node.icon,
                 initialColorHex: node.nameColorHex,
-                onSave: { icon, colorHex in
+                onSave: { name, icon, colorHex in
+                    if name != node.name, !notes.renameFolder(node.name, to: name) {
+                        return false
+                    }
                     notes.setFolderIcon(icon, for: node.id)
                     notes.setFolderNameColor(colorHex, for: node.id)
                     editingFolder = nil
+                    return true
                 },
                 onCancel: { editingFolder = nil })
         }
@@ -660,15 +667,6 @@ struct NotesFolderTreeListView: View {
             Button("移到根目录") { notes.moveFolder(id: folder.id, under: nil) }
         }
         Button("编辑文件夹…") { editingFolder = folder }
-        Button("重命名文件夹…") {
-            present(DialogRequest(title: "重命名文件夹", placeholder: "文件夹名称",
-                                  initialText: folder.name, confirm: "保存") { value in
-                guard !value.isEmpty, value != folder.name else { return }
-                if !notes.renameFolder(folder.name, to: value) {
-                    presentNotice("名称为空或已存在")
-                }
-            })
-        }
         Button("删除文件夹…") {
             present(DialogRequest(
                 title: "删除文件夹“\(folder.name)”？",
@@ -834,7 +832,7 @@ struct NotesFolderTreeListView: View {
                 .monospacedDigit()
                 .lineLimit(1)
             Spacer(minLength: 4)
-            BusinessMenu(width: PopupMetrics.menuWidthCompact, title: "移动到文件夹") {
+            BusinessMenu(title: "移动到文件夹") {
                 moveFolderMenuOptions(for: ids, currentFolder: nil)
             } label: {
                 Image(systemName: "folder")
@@ -861,7 +859,7 @@ struct NotesFolderTreeListView: View {
             .accessibilityLabel(allStarred ? "取消全部收藏" : "全部收藏")
 
             if !allTags.isEmpty {
-                BusinessMenu(width: PopupMetrics.menuWidthCompact, title: "批量标签") {
+                BusinessMenu(title: "批量标签") {
                     batchTagMenuOptions(for: ids, selectedNotes: selectedNotes, allTags: allTags)
                 } label: {
                     Image(systemName: "tag")
@@ -916,9 +914,10 @@ struct NotesFolderTreeListView: View {
         }
         if !notes.folderNodes.isEmpty { Divider() }
         ForEach(notes.folderNodes) { folder in
-            BusinessMenuOption(String(repeating: "  ", count: min(folder.depth, 5)) + folder.name,
+            BusinessMenuOption(folder.name,
                                selected: currentFolder == folder.name,
-                               symbol: "folder") {
+                               symbol: "folder",
+                               indent: folder.depth) {
                 moveNotes(ids, to: folder.name)
             }
         }
@@ -969,7 +968,7 @@ struct NotesFolderTreeListView: View {
         Divider()
         BusinessMenuOption("取消多选", symbol: "xmark.circle") { multiSelectedNoteIDs = [] }
         Divider()
-        BusinessMenuOption("移到垃圾桶（\(ids.count) 篇）", symbol: "trash", color: .red) {
+        BusinessMenuOption("移到垃圾桶（\(ids.count) 篇）", symbol: "trash", destructive: true) {
             trashNotes(ids)
         }
     }
@@ -1001,7 +1000,7 @@ struct NotesFolderTreeListView: View {
             BusinessMenuOption("创建纯文本副本", symbol: "doc.plaintext") { _ = notes.createPlainTextCopy(note.id) }
         }
         Divider()
-        BusinessMenuOption("移到垃圾桶", symbol: "trash", color: .red) { environment.trashTipTapNote(note.id) }
+        BusinessMenuOption("移到垃圾桶", symbol: "trash", destructive: true) { environment.trashTipTapNote(note.id) }
     }
 
     private func moveNotes(_ ids: Set<UUID>, to folder: String) {

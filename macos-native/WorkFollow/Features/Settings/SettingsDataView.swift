@@ -260,6 +260,7 @@ struct SettingsDataView: View {
     @State private var importBusy = false
     @State private var confirmReplaceImport = false
     @State private var showingRestoreSheet = false
+    @State private var restoreHostWidth: CGFloat?
     @State private var restoreCandidate: SnapshotRestoreEntry?
     @State private var showFileDetails = false
 
@@ -343,8 +344,9 @@ struct SettingsDataView: View {
                 }
             }
         }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { restoreHostWidth = $0 }
         .sheet(isPresented: $showingRestoreSheet) {
-            RestoreBackupSheet(dataDirectory: dataDirectory, onChoose: choose,
+            RestoreBackupSheet(dataDirectory: dataDirectory, availableWidth: restoreHostWidth, onChoose: choose,
                                onClose: { showingRestoreSheet = false })
         }
         .workfollowAlert(
@@ -766,14 +768,16 @@ struct SettingsDataView: View {
 /// 不依赖父页面在呈现前写入的 `@State`，避免 sheet 捕获旧数组显示为空。
 private struct RestoreBackupSheet: View {
     let dataDirectory: URL
+    let availableWidth: CGFloat?
     let onChoose: (SettingsDataView.SnapshotRestoreEntry) -> Void
     let onClose: () -> Void
     @State private var entries: [SettingsDataView.SnapshotRestoreEntry]
 
-    init(dataDirectory: URL,
+    init(dataDirectory: URL, availableWidth: CGFloat? = nil,
          onChoose: @escaping (SettingsDataView.SnapshotRestoreEntry) -> Void,
          onClose: @escaping () -> Void) {
         self.dataDirectory = dataDirectory
+        self.availableWidth = availableWidth
         self.onChoose = onChoose
         self.onClose = onClose
         _entries = State(initialValue: Self.loadEntries(in: dataDirectory))
@@ -816,7 +820,8 @@ private struct RestoreBackupSheet: View {
             .compactScrollbars()
             DialogCloseFooter(title: "关闭", onClose: onClose)
         }
-        .frame(width: SheetDialogMetrics.compactWidth, height: 380)
+        .frame(width: SheetDialogMetrics.fittingWidth(SheetDialogMetrics.compactWidth, available: availableWidth),
+               height: 380)
         .workfollowPopupSurface()
         .onAppear { entries = Self.loadEntries(in: dataDirectory) }
     }
@@ -844,6 +849,7 @@ private struct RestoreBackupSheet: View {
                     }
                     .buttonStyle(.plain)
                     .popupMenuRowBackground(cornerRadius: WFMetrics.corner)
+                    .help(entry.name)
                 }
             }
         }

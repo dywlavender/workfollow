@@ -106,31 +106,6 @@ enum NoteOutlineMode: String, CaseIterable {
     }
 }
 
-struct NoteOutlineMenu: View {
-    @Binding var mode: NoteOutlineMode
-
-    var body: some View {
-        BusinessMenu(width: PopupMetrics.menuWidthCompact, title: "大纲显示") {
-            ForEach(NoteOutlineMode.allCases, id: \.self) { item in
-                BusinessMenuOption(item.label, selected: mode == item, symbol: item.symbol) {
-                    mode = item
-                }
-            }
-        } label: {
-            Image(systemName: "list.bullet.indent")
-                .font(.system(size: 13.5, weight: .regular))
-                .foregroundStyle(mode == .fixed ? WFColors.accent : WFColors.secondaryText)
-                .frame(width: 28, height: 28)
-                .contentShape(Rectangle())
-                .rowHoverBackground(selected: mode == .fixed, cornerRadius: 7)
-        }
-        .fixedSize()
-        .hoverTip("大纲（\(mode.label)）")
-        .accessibilityLabel("大纲")
-        .accessibilityIdentifier("note.outline")
-    }
-}
-
 enum TipTapNoteSurface: String {
     case main, floating
 }
@@ -150,25 +125,6 @@ struct TipTapNoteEditor: NSViewRepresentable {
         view.display(note, dark: colorScheme == .dark, outline: outline,
                      themed: backgroundTheme.isThemed, readingStyle: readingStyle,
                      readOnlyOverride: readOnlyOverride)
-    }
-}
-
-struct TipTapNoteSourceButton: View {
-    let editor: TipTapNoteWebView
-    let active: Bool
-
-    var body: some View {
-        let label = active ? "返回笔记编辑" : "Markdown 源码"
-        Button { editor.performEditorCommand("source") } label: {
-            Image(systemName: "chevron.left.forwardslash.chevron.right")
-                .foregroundStyle(active ? WFColors.accent : WFColors.secondaryText)
-                .frame(width: 24, height: 24)
-                .background(active ? WFColors.selection : Color.clear, in: RoundedRectangle(cornerRadius: 6))
-        }
-        .hoverTip(label)
-        .accessibilityLabel(label)
-        .accessibilityAddTraits(active ? .isSelected : [])
-        .accessibilityIdentifier("note.markdownSource")
     }
 }
 

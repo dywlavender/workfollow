@@ -25,7 +25,9 @@ final class TipTapTaskFormattingToolbarTests: XCTestCase {
         let before = try fixture.frame("editor.format.bold")
 
         try await fixture.click("editor.format.paragraph")
-        _ = try await fixture.panel("段落样式")
+        let paragraphPanel = try await fixture.panel("段落样式")
+        XCTAssertEqual(paragraphPanel.frame.width, PopupMetrics.menuWidthTight, accuracy: 0.5)
+        XCTAssertNotNil(fixture.anchors.visible("editor.format.option.h6"))
         try await fixture.click("editor.format.option.h2")
         try await wait("点击样式后正文应聚焦，并回传标题 2") {
             editor.hasEditorFocus && formatting.snapshot.paragraph == "h2"
@@ -234,6 +236,24 @@ final class TipTapTaskFormattingToolbarTests: XCTestCase {
                            accuracy: 0.5, "宽笔记窗口应直接展示全部 5 组样式按钮：\(item)")
         }
         try capture(host, name: "note-toolbar-wide-light", top: 110)
+        try await anchors.click("editor.format.insert")
+        try await wait("插入菜单应显示 Mermaid 图表和三栏布局") {
+            anchors.visible("editor.format.option.mermaid") != nil
+                && anchors.visible("editor.format.option.threeColumns") != nil
+        }
+        for (id, title) in [("mermaid", "Mermaid 图表"), ("threeColumns", "三栏布局")] {
+            let option = try XCTUnwrap(anchors.visible("editor.format.option." + id))
+            let titleWidth = (title as NSString).size(withAttributes: [
+                .font: NSFont.systemFont(ofSize: 12, weight: .semibold)
+            ]).width
+            let iconSpacingAndInsets: CGFloat = 24 + 8 + 12
+            XCTAssertGreaterThanOrEqual(option.bounds.intersection(option.visibleRect).width,
+                                        ceil(titleWidth) + iconSpacingAndInsets, title)
+        }
+        let menu = try XCTUnwrap(anchors.visible("editor.format.option.mermaid")?.window?.contentView)
+        try capture(menu, name: "note-insert-menu-light")
+        try await anchors.click("editor.format.insert")
+        try await wait("插入菜单应收起") { anchors.visible("editor.format.option.mermaid") == nil }
         try await anchors.click("editor.format.underline")
         try await wait("笔记样式栏中的下划线应作用于所选正文") {
             try await editor.evaluateJavaScript("document.querySelector('.note-body p u')?.textContent === '笔记正文'") as? Bool == true

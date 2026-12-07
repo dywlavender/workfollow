@@ -123,6 +123,9 @@ struct SummaryWorkspaceView: View {
                     configuration.frame(width: inspectorWidth)
                 }
             }
+            .sheet(item: $preview) { draft in
+                previewSheet(draft, width: SheetDialogMetrics.fittingWidth(700, available: geometry.size.width))
+            }
         }
         .workfollowPageSurface()
         .onAppear { reloadDocument(); loadJournal() }
@@ -177,7 +180,6 @@ struct SummaryWorkspaceView: View {
             copied = false
             copyFeedbackTask?.cancel()
         }
-        .sheet(item: $preview) { draft in previewSheet(draft) }
         .sheet(isPresented: $showsSources) {
             VStack(spacing: 0) {
                 DialogHeader(title: "任务与结转")
@@ -579,7 +581,7 @@ struct SummaryWorkspaceView: View {
         .background { WorkfollowReadingSurface() }
     }
 
-    private func previewSheet(_ draft: DraftPreview) -> some View {
+    private func previewSheet(_ draft: DraftPreview, width: CGFloat) -> some View {
         let original = document
         let review = SummaryDraftReview(original: original, candidate: draft.document)
         return VStack(spacing: 0) {
@@ -590,7 +592,7 @@ struct SummaryWorkspaceView: View {
                     Text("选择要采用的段落，未选内容保留原文。任务依据可从“任务与结转”核对。")
                         .font(WFType.supporting).foregroundStyle(WFColors.secondaryText)
                     Spacer()
-                    Button("全选改动") { selectedDraftSections = review.changedIDs }.buttonStyle(.borderless)
+                    Button("全选改动") { selectedDraftSections = review.changedIDs }.buttonStyle(.borderless).fixedSize()
                 }
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
@@ -600,7 +602,9 @@ struct SummaryWorkspaceView: View {
                                     Toggle(section.title, isOn: Binding(get: { selectedDraftSections.contains(section.id) }, set: { selected in
                                         if selected { selectedDraftSections.insert(section.id) } else { selectedDraftSections.remove(section.id) }
                                     })).toggleStyle(.checkbox).font(WFType.section)
-                                    HStack(alignment: .top, spacing: 16) {
+                                    let columns = width < 600 ? AnyLayout(VStackLayout(alignment: .leading, spacing: 12))
+                                        : AnyLayout(HStackLayout(alignment: .top, spacing: 16))
+                                    columns {
                                         previewColumn("原文", blocks: section.before)
                                         previewColumn("草稿", blocks: section.after)
                                     }
@@ -633,7 +637,7 @@ struct SummaryWorkspaceView: View {
                         } catch { showEditorIssue(error.localizedDescription) }
                     }
                 }) { Text("\(selectedDraftSections.count) 处改动") }
-        }.workfollowPopupSurface().frame(width: 700, height: 590)
+        }.workfollowPopupSurface().frame(width: width, height: 590)
             .onAppear { selectedDraftSections = review.changedIDs }
     }
 

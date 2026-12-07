@@ -131,7 +131,7 @@ struct SettingsAIModelsView: View {
         let matches = available.filter { search.wrappedValue.isEmpty || ($0.menuTitle + " " + $0.modelID).localizedStandardContains(search.wrappedValue) }
         return VStack(alignment: .leading, spacing: 2) {
             WFFormRow(title, showsDivider: speech) {
-                BusinessMenu(width: 360, title: modelTitle, search: available.count > 8 ? search : nil) {
+                BusinessMenu(widthRange: (available.count > 8 ? 240 : 180)...360, title: modelTitle, search: available.count > 8 ? search : nil) {
                     if !speech {
                         BusinessMenuOption("跟随 Pi 默认模型", selected: saved.isEmpty) { store.configuration.minutesModel = "" }
                         if !matches.isEmpty { Divider() }
@@ -140,7 +140,7 @@ struct SettingsAIModelsView: View {
                         BusinessMenuOption(model.menuTitle, selected: current?.id == model.id) {
                             if speech { store.configuration.transcriptionModel = model.id }
                             else { store.configuration.minutesModel = model.id }
-                        }
+                        }.help(model.menuTitle)
                     }
                     if matches.isEmpty { Text(available.isEmpty ? "暂无适用模型，请刷新列表" : "没有匹配的模型").font(WFType.supporting).padding(10) }
                 } label: {

@@ -340,7 +340,7 @@ struct NavigationColumnView: View {
                 ForEach(visibleSmartLists) { destination in
                     if SmartListVisibility.isConfigurable(destination) {
                         destinationRow(destination)
-                            .businessContextMenu(width: PopupMetrics.menuWidthNarrow) {
+                            .businessContextMenu {
                                 visibilityMenu(for: destination)
                             }
                     } else {

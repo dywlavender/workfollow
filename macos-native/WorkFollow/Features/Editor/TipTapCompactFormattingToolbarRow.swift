@@ -18,9 +18,11 @@ struct TipTapCompactFormattingToolbarRow: View {
     private let scrollSpace = "editor-format-toolbar"
     private static let insertWidth: CGFloat = 56
     private static let insertInset: CGFloat = 6
+    private static let insertPanelWidth: CGFloat = 276
+    private static let insertLeadingColumnWidth: CGFloat = 144
 
     private var state: TipTapFormattingSnapshot {
-        formatting.documentID == documentID ? formatting.snapshot : .init()
+        formatting.documentID == documentID ? formatting.snapshot : .transitional
     }
 
     var body: some View {
@@ -68,6 +70,7 @@ struct TipTapCompactFormattingToolbarRow: View {
         .overlay(alignment: .bottom) {
             Rectangle().fill(WFColors.border).frame(height: 1).allowsHitTesting(false)
         }
+        .onChange(of: documentID) { _, _ in if panel != nil { panel = nil } }
         .onChange(of: panel != nil) { _, open in perform(.panel(open)) }
         .onDisappear { if panel != nil { perform(.panel(false)) } }
         .accessibilityIdentifier("editor.formatToolbar")
@@ -92,7 +95,7 @@ struct TipTapCompactFormattingToolbarRow: View {
     // Group 2: Paragraph & Heading hierarchy (fixed width prevents horizontal jitter).
     private var paragraphMenu: some View {
         let current = Self.paragraphTitle(for: state.paragraph)
-        return BusinessMenu(width: PopupMetrics.menuWidthCompact, title: "段落样式", isPresented: binding(.paragraph)) {
+        return BusinessMenu(title: "段落样式", isPresented: binding(.paragraph)) {
             ForEach(Self.primaryParagraphStyles) { item in
                 paragraphOption(item, selected: item.id == state.paragraph)
             }
@@ -163,7 +166,7 @@ struct TipTapCompactFormattingToolbarRow: View {
     }
 
     private var alignmentMenu: some View {
-        BusinessMenu(width: PopupMetrics.menuWidthCompact, title: "段落对齐", isPresented: binding(.alignment)) {
+        BusinessMenu(width: PopupMetrics.menuWidthTight, title: "段落对齐", isPresented: binding(.alignment)) {
             ForEach(Self.alignments) { item in
                 menuOption(item, selected: state.alignment == item.id, action: .align(item.id))
             }
@@ -178,7 +181,7 @@ struct TipTapCompactFormattingToolbarRow: View {
     }
 
     private var indentMenu: some View {
-        BusinessMenu(width: PopupMetrics.menuWidthCompact, title: "缩进", isPresented: binding(.indent)) {
+        BusinessMenu(width: PopupMetrics.menuWidthTight, title: "缩进", isPresented: binding(.indent)) {
             menuOption(Item("increaseIndent", "增加缩进", "increase.indent"), action: .indent(1))
                 .hoverTip("增加缩进（Tab）")
             menuOption(Item("decreaseIndent", "减少缩进", "decrease.indent"), action: .indent(-1))
@@ -210,14 +213,17 @@ struct TipTapCompactFormattingToolbarRow: View {
         .accessibilityLabel("插入块")
         .hoverTip("插入更多块")
         .workflowActionAnchor("editor.format.insert")
-        .background(AnchoredPropertyPanel(isPresented: visible, width: 276,
+        .background(AnchoredPropertyPanel(isPresented: visible, width: Self.insertPanelWidth,
                                           placement: .dropdown, title: "插入块") {
             insertGridPanel(close: { visible.wrappedValue = false })
         })
     }
 
     private func insertGridPanel(close: @escaping () -> Void) -> some View {
-        let columns = [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)]
+        let columns = [
+            GridItem(.fixed(Self.insertLeadingColumnWidth), spacing: 6),
+            GridItem(.flexible())
+        ]
         return VStack(alignment: .leading, spacing: 12) {
             if taskMode {
                 insertSection("任务关联", items: Self.taskInserts, columns: columns, tint: WFColors.accent, close: close)

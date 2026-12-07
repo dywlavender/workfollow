@@ -267,12 +267,13 @@ private struct QuickAddListPickerPopover: View {
                                     .foregroundStyle(WFColors.secondaryText)
                                 // 面板收到 189 后长清单名（如「个人成长与长期学习计划」152.8pt）
                                 // 会撑破行宽，行高固定 34 时会被裁成两半。截断成「…」。
-                                Text(name).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                                Text(name).lineLimit(1).truncationMode(.middle).frame(maxWidth: .infinity, alignment: .leading)
                                 if name == selectedList {
                                     Image(systemName: "checkmark").foregroundStyle(WFColors.accent)
                                 }
                             }
                         }
+                        .help(name)
                     }
                     if matches.isEmpty {
                         Text("没有匹配的清单").font(WFType.supporting)

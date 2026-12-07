@@ -18,7 +18,7 @@
 .note-export p { white-space: pre-wrap; }
 .note-export :is(p,h1,h2,h3,h4,h5,h6)[data-align="center"] { text-align: center; }
 .note-export :is(p,h1,h2,h3,h4,h5,h6)[data-align="right"] { text-align: right; }
-.note-export :is(p,h1,h2,h3,h4,h5,h6)[data-indent]:not(li > *) { margin-inline-start: calc(var(--indent, 0) * 24px); }
+.note-export :is(p,h1,h2,h3,h4,h5,h6,ul,ol)[data-indent]:not(li > *) { margin-inline-start: calc(var(--indent, 0) * 24px); }
 .note-export figure[data-type="noteImage"] img {
   border: 1px solid color-mix(in srgb, var(--ink) 8%, transparent);
   box-shadow: 0 1px 4px rgba(15, 23, 42, .05);

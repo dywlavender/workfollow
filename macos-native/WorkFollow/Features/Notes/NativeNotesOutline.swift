@@ -130,9 +130,9 @@ struct NativeNotesOutline: NSViewRepresentable {
             outline.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
             outline.autoresizesOutlineColumn = false
             outline.rowSizeStyle = .custom
-            outline.rowHeight = 28
-            outline.intercellSpacing = NSSize(width: 0, height: 2)
-            outline.indentationPerLevel = 18
+            outline.rowHeight = 24
+            outline.intercellSpacing = NSSize(width: 0, height: 1)
+            outline.indentationPerLevel = 15
             outline.allowsMultipleSelection = true
             outline.setAccessibilityLabel("笔记目录")
             outline.onCancelMultiSelection = { [weak self] in
@@ -396,7 +396,7 @@ struct NativeNotesOutline: NSViewRepresentable {
         }
 
         func outlineView(_ outlineView: NSOutlineView, heightOfRowByItem item: Any) -> CGFloat {
-            (item as? Item)?.row.card == nil ? 28 : 62
+            (item as? Item)?.row.card == nil ? 24 : 58
         }
 
         func outlineView(_ outlineView: NSOutlineView, shouldSelectItem item: Any) -> Bool {
@@ -589,9 +589,9 @@ struct NativeNotesOutline: NSViewRepresentable {
             self.identifier = identifier
             textField = title
             imageView = glyph
-            title.font = .systemFont(ofSize: 14)
+            title.font = .systemFont(ofSize: 13)
             title.lineBreakMode = .byTruncatingTail
-            preview.font = .systemFont(ofSize: 12)
+            preview.font = .systemFont(ofSize: 11.5)
             preview.textColor = .secondaryLabelColor
             preview.lineBreakMode = .byTruncatingTail
             time.font = .systemFont(ofSize: 10)
@@ -633,7 +633,7 @@ struct NativeNotesOutline: NSViewRepresentable {
             let configuredIcon = NoteDirectoryIcon.resolve(row.icon)
             let defaultSymbol = item.id.noteID != nil ? "doc.text" : item.id.realFolderID != nil ? "folder" : "tray"
             glyph.image = configuredIcon.flatMap { NSImage(named: $0.treeAssetName) }
-                ?? Self.symbol(configuredIcon?.rawValue ?? defaultSymbol, size: 15)
+                ?? Self.symbol(configuredIcon?.rawValue ?? defaultSymbol, size: 13.5)
             let customColor = row.nameColorHex.flatMap { NSColor(documentHex: $0) }
             glyph.contentTintColor = customColor ?? (item.id.realFolderID != nil ? .controlAccentColor : .secondaryLabelColor)
             title.textColor = customColor ?? .labelColor
@@ -643,7 +643,8 @@ struct NativeNotesOutline: NSViewRepresentable {
             count.stringValue = row.noteCount.map(String.init) ?? ""
             floating.isHidden = !row.isFloating
             isCard = row.card != nil
-            title.font = .systemFont(ofSize: 14, weight: isCard ? .semibold : .regular)
+            let isFolder = item.id.folderID != nil
+            title.font = .systemFont(ofSize: 13, weight: isCard ? .semibold : (isFolder ? .medium : .regular))
             preview.stringValue = row.card?.preview ?? ""
             time.stringValue = row.card?.updatedAt.formatted(.relative(presentation: .numeric, unitsStyle: .abbreviated)) ?? ""
             preview.isHidden = !isCard
@@ -684,30 +685,30 @@ struct NativeNotesOutline: NSViewRepresentable {
         override func layout() {
             super.layout()
             let end = bounds.width - 6
-            let iconWidth: CGFloat = 18
-            let titleStart = iconWidth + 7
+            let iconWidth: CGFloat = 16
+            let titleStart = iconWidth + 6
             if isCard {
-                let first = bounds.height - 28
+                let first = bounds.height - 25
                 let timeWidth = min(80, time.intrinsicContentSize.width)
                 let starWidth: CGFloat = star.isHidden ? 0 : 14
                 let floatWidth: CGFloat = floating.isHidden ? 0 : 14
                 let lastTitleX = end - timeWidth - starWidth - floatWidth - 6
-                glyph.frame = NSRect(x: 2, y: first, width: iconWidth, height: 18)
-                title.frame = NSRect(x: titleStart, y: first, width: max(0, lastTitleX - titleStart), height: 18)
+                glyph.frame = NSRect(x: 2, y: first + 1, width: iconWidth, height: 16)
+                title.frame = NSRect(x: titleStart, y: first, width: max(0, lastTitleX - titleStart), height: 17)
                 time.frame = NSRect(x: end - timeWidth, y: first + 2, width: timeWidth, height: 14)
                 star.frame = NSRect(x: end - timeWidth - starWidth - 2, y: first + 3, width: 11, height: 12)
                 floating.frame = NSRect(x: end - timeWidth - starWidth - floatWidth - 2, y: first + 3, width: 12, height: 12)
                 let visibleDots = tagDots.filter { !$0.isHidden }
-                preview.frame = NSRect(x: titleStart, y: first - 19,
-                    width: max(0, end - titleStart - CGFloat(visibleDots.count * 10)), height: 16)
+                preview.frame = NSRect(x: titleStart, y: first - 18,
+                    width: max(0, end - titleStart - CGFloat(visibleDots.count * 10)), height: 15)
                 for (index, dot) in visibleDots.enumerated() {
-                    dot.frame = NSRect(x: end - CGFloat((index + 1) * 10), y: first - 14, width: 6, height: 6)
+                    dot.frame = NSRect(x: end - CGFloat((index + 1) * 10), y: first - 13, width: 6, height: 6)
                 }
                 divider.frame = NSRect(x: titleStart, y: 1, width: max(0, end - titleStart), height: 1)
                 return
             }
             let accessoryWidth = showsCount ? max(22, count.intrinsicContentSize.width) : floating.isHidden ? 0 : 16
-            glyph.frame = NSRect(x: 2, y: bounds.midY - 9, width: iconWidth, height: 18)
+            glyph.frame = NSRect(x: 2, y: bounds.midY - 8, width: iconWidth, height: 16)
             let labelHeight = title.intrinsicContentSize.height
             title.frame = NSRect(x: titleStart, y: floor(bounds.midY - labelHeight / 2),
                                  width: max(0, end - titleStart - accessoryWidth - 4), height: labelHeight)

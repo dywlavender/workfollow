@@ -719,6 +719,7 @@ private struct TaskContextListChoice: View {
             }.foregroundStyle(selected ? WFColors.accent : WFColors.text)
         }
         .accessibilityLabel(name).accessibilityValue(selected ? "已选择" : "未选择")
+        .help(name)
         .taskContextSubmenuAnchor(.list(name))
         .background(AnchoredPropertyPanel(
             isPresented: Binding(get: { offersSections && sectionHost == name },
@@ -746,7 +747,7 @@ private struct TaskContextSectionPicker: View {
             ForEach(workspace.listSections(forList: listName)) { section in
                 BusinessMenuOption(section.title, selected: section.id == selected, symbol: "rectangle.3.group") {
                     if selected != section.id { onSelect(section.id) }
-                }.taskContextSubmenuAnchor(.section(section.id))
+                }.help(section.title).taskContextSubmenuAnchor(.section(section.id))
             }
             if workspace.listSections(forList: listName).isEmpty {
                 Text("这个清单还没有分组").font(WFType.supporting)

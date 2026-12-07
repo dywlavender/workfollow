@@ -27,15 +27,7 @@ private struct BusinessContextMenuModifier<Menu: View>: ViewModifier {
     /// 与 `BusinessMenu` 同一口径：内容只有一两个短词条时不能铺 224。
     private func measureWidth() -> CGFloat {
         if let width { return width }
-        let probeController = BusinessMenuController()
-        let probe = NSHostingView(rootView: AnyView(
-            BusinessMenuContent(controller: probeController, close: {}, dismissAll: {},
-                                maximumHeight: nil, content: menu)
-        ))
-        probe.layoutSubtreeIfNeeded()
-        let natural = probe.fittingSize.width
-        guard natural > 0.5 else { return PopupMetrics.menuWidth }
-        return min(max(natural, PopupMetrics.menuWidthTight), PopupMetrics.menuWidth)
+        return BusinessMenuContent.measureWidth(content: menu)
     }
 
     func body(content: Content) -> some View {

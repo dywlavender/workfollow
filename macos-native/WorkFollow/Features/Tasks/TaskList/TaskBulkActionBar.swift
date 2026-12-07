@@ -56,7 +56,7 @@ struct TaskBulkActionBar: View {
     }
 
     private var dateMenu: some View {
-        BusinessMenu(width: PopupMetrics.menuWidthCompact, title: "批量改期") {
+        BusinessMenu(width: PopupMetrics.menuWidthTight, title: "批量改期") {
             BusinessMenuOption("今天", symbol: "sun.max") {
                 workspace.applyBulk(.schedule(TaskSchedule(dueAt: workspace.dateFromToday(0))))
             }
@@ -79,7 +79,7 @@ struct TaskBulkActionBar: View {
     }
 
     private var listMenu: some View {
-        BusinessMenu(width: PopupMetrics.menuWidthCompact, title: "移动到清单") {
+        BusinessMenu(widthRange: 160...280, title: "移动到清单") {
             BusinessMenuOption(TaskList.inbox.name, symbol: "tray") {
                 workspace.applyBulk(.move(TaskList.inbox.name))
             }
@@ -88,7 +88,7 @@ struct TaskBulkActionBar: View {
             ForEach(lists, id: \.self) { name in
                 BusinessMenuOption(name, symbol: "list.bullet") {
                     workspace.applyBulk(.move(name))
-                }
+                }.help(name)
             }
         } label: {
             iconActionLabel("folder")
@@ -99,7 +99,7 @@ struct TaskBulkActionBar: View {
     }
 
     private var priorityMenu: some View {
-        BusinessMenu(width: PopupMetrics.menuWidthCompact, title: "批量优先级") {
+        BusinessMenu(width: PopupMetrics.menuWidthTight, title: "批量优先级") {
             ForEach([TaskPriority.high, .medium, .low, .none], id: \.self) { priority in
                 BusinessMenuOption(priority.title, symbol: "flag.fill", color: priority.menuColor) {
                     workspace.applyBulk(.priority(priority))

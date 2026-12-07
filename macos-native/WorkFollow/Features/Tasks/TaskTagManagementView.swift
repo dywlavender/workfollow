@@ -77,9 +77,8 @@ struct TaskTagsSectionView: View {
     }
 
     /// 标签分组头「⋯」：对齐滴答实测（2026-10-25），只有三个显示状态项。
-    /// 宽度用 narrow（176），不沿用右键菜单的 224 宽度。
     private var tagSectionMenu: some View {
-        BusinessMenu(width: PopupMetrics.menuWidthNarrow, title: "标签显示") {
+        BusinessMenu(title: "标签显示") {
             BusinessMenuChoices(selection: Binding(
                 get: { sectionVisibility },
                 set: { onSetSectionVisibility($0) }),

@@ -296,6 +296,9 @@ const NoteAttributes = Extension.create({
         legacyChecklist: { default: null, keepOnSplit: false, rendered: false },
         align: alignmentAttribute,
       } },
+      { types: ['bulletList', 'orderedList', 'taskList'], attributes: {
+        nativeIndent: indentAttribute,
+      } },
       { types: ['noteTitle'], attributes: {
         nativeIndent: { default: null, keepOnSplit: false, rendered: false },
         legacyChecklist: { default: null, keepOnSplit: false, rendered: false },
@@ -395,6 +398,7 @@ const menus = createMenus({
     const { doc, selection } = editor.state;
     copyText(doc.textBetween(selection.from, selection.to, '\n', leafText));
   },
+  copyText,
   copyMarkdown: copyNoteMarkdown,
   pastePlain: () => { if (session) post({ type: 'pastePlain', token: session.token }); },
   onRecentColors: items => { if (session) post({ type: 'rememberPalette', token: session.token, items }); },
@@ -737,7 +741,7 @@ function pasteMarkdown(view, text) {
   } else {
     const parsed = parser.parseSlice(container, { context: view.state.selection.$from });
     const styledBlock = [...container.children].some(element => element.matches(
-      ':is(p,h1,h2,h3,h4,h5,h6)[data-indent], :is(p,h1,h2,h3,h4,h5,h6)[data-align], [data-block-bg], [data-body-size]'));
+      ':is(p,h1,h2,h3,h4,h5,h6,ul,ol)[data-indent], :is(p,h1,h2,h3,h4,h5,h6)[data-align], [data-block-bg], [data-body-size]'));
     const slice = styledBlock ? new Slice(parsed.content, 0, 0) : parsed;
     if (!slice.size) return false;
     view.dispatch(view.state.tr.replaceSelection(slice).scrollIntoView());

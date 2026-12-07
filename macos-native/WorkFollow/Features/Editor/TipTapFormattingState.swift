@@ -58,6 +58,15 @@ struct TipTapFormattingSnapshot: Decodable, Equatable {
     var canUndo = false
     var canRedo = false
 
+    /// 切换文档时的中性就绪态：避免在新文档首帧回传前的几十毫秒里整条样式栏闪灰。
+    static let transitional = TipTapFormattingSnapshot(
+        paragraph: "paragraph",
+        canSetParagraph: true,
+        inlineEditable: true,
+        alignment: "left",
+        canIndent: true
+    )
+
     func color(for axis: TipTapFormattingColorAxis) -> TipTapFormattingColor? { axis == .ink ? ink : highlight }
 }
 

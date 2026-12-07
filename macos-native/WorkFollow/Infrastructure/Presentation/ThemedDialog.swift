@@ -77,12 +77,13 @@ enum WorkfollowDialog {
                         textDidChange: ((String) -> Void)? = nil,
                         over window: NSWindow? = nil,
                         observation: ((String, NSView) -> Void)? = nil,
+                        width: CGFloat? = nil,
                         completion: @escaping (Int) -> Void) {
         guard !actions.isEmpty else { completion(-1); return }
         let controller = WorkfollowDialogController(title: title, message: message,
                                                    field: field, actions: actions,
                                                    textDidChange: textDidChange, over: window,
-                                                   observation: observation)
+                                                   observation: observation, width: width)
         let id = ObjectIdentifier(controller)
         activeControllers[id] = controller
         controller.presentAsync { index in
@@ -130,10 +131,11 @@ extension View {
                          message: String? = nil,
                          isPresented: Binding<Bool>,
                          textField: WorkfollowDialogTextField? = nil,
+                         width: CGFloat? = nil,
                          actions: [WorkfollowDialogAction]) -> some View {
         modifier(WorkfollowAlertModifier(title: title, message: message,
                                          isPresented: isPresented, textField: textField,
-                                         actions: actions))
+                                         width: width, actions: actions))
     }
 }
 
@@ -142,6 +144,7 @@ private struct WorkfollowAlertModifier: ViewModifier {
     let message: String?
     let isPresented: Binding<Bool>
     let textField: WorkfollowDialogTextField?
+    let width: CGFloat?
     let actions: [WorkfollowDialogAction]
 
     @State private var presenting = false
@@ -182,7 +185,7 @@ private struct WorkfollowAlertModifier: ViewModifier {
                     if let field { field.text = value }
                 },
                 over: windowRef.window,
-                observation: dialogObservation,
+                observation: dialogObservation, width: width,
                 completion: { index in
                     guard snapshot.indices.contains(index) else {
                         presenting = false
@@ -277,7 +280,7 @@ private final class WorkfollowDialogController: NSObject, NSWindowDelegate {
          actions: [WorkfollowDialogAction],
          textDidChange: ((String) -> Void)?,
          over window: NSWindow?,
-         observation: ((String, NSView) -> Void)? = nil) {
+         observation: ((String, NSView) -> Void)? = nil, width: CGFloat? = nil) {
         self.actions = actions
         self.field = field
         self.onTextChange = textDidChange
@@ -304,7 +307,7 @@ private final class WorkfollowDialogController: NSObject, NSWindowDelegate {
         super.init()
 
         var card = AnyView(WorkfollowDialogCard(
-            title: title, message: message, field: field, actions: actions,
+            title: title, message: message, field: field, actions: actions, width: width,
             onAction: { [weak self] index in self?.finish(index) },
             onTextChange: { [weak self] value in
                 guard let self else { return }
@@ -470,6 +473,7 @@ private struct WorkfollowDialogCard: View {
     let message: String?
     let field: WorkfollowDialogField?
     let actions: [WorkfollowDialogAction]
+    let width: CGFloat?
     let onAction: (Int) -> Void
     let onTextChange: (String) -> Void
 
@@ -479,13 +483,14 @@ private struct WorkfollowDialogCard: View {
     @FocusState private var fieldFocused: Bool
 
     init(title: String, message: String?, field: WorkfollowDialogField?,
-         actions: [WorkfollowDialogAction],
+         actions: [WorkfollowDialogAction], width: CGFloat?,
          onAction: @escaping (Int) -> Void,
          onTextChange: @escaping (String) -> Void) {
         self.title = title
         self.message = message
         self.field = field
         self.actions = actions
+        self.width = width
         self.onAction = onAction
         self.onTextChange = onTextChange
         _text = State(initialValue: field?.value ?? "")
@@ -513,9 +518,16 @@ private struct WorkfollowDialogCard: View {
             }
             if let field {
                 TextField(field.placeholder, text: $text)
-                    .textFieldStyle(.roundedBorder)
+                    .textFieldStyle(.plain)
                     .font(WFType.controlLabel)
                     .focused($fieldFocused)
+                    .padding(.horizontal, 10)
+                    .frame(height: 32)
+                    .background(WFColors.fieldFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(fieldFocused ? WFColors.accent.opacity(0.6) : WFColors.border, lineWidth: 1)
+                    }
                     .onChange(of: text) { _, value in onTextChange(value) }
                     .workflowActionAnchor("dialog.field")
             }
@@ -527,7 +539,7 @@ private struct WorkfollowDialogCard: View {
             }
         }
         .padding(22)
-        .frame(width: 400, alignment: .leading)
+        .frame(width: width ?? ((message == nil && field == nil) ? 344 : 400), alignment: .leading)
         .wfGlassSurface(RoundedRectangle(cornerRadius: 14, style: .continuous),
                         fallback: theme.popupFill(for: colorScheme))
         .overlay {

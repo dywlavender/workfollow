@@ -329,6 +329,7 @@ export function createWorkflow({ getEditor, getSession, taskMode, busy, post }) 
 
   function render(items) {
     rows = items || [];
+    panel.dataset.kind = context.kind;
     panel.ariaLabel = { link: '链接笔记或任务', tag: '笔记标签', date: '选择日期', taskTag: '任务标签', taskList: '移动到清单' }[context.kind];
     panel.replaceChildren(...rows.map((item, i) => {
       const row = control('button', 'wiki-option');

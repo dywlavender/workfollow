@@ -70,6 +70,21 @@ final class FloatingEditorWindowController: NSObject, ObservableObject, NSWindow
         panels[id]?.close()
     }
 
+    @discardableResult
+    func rekey(from oldID: FloatingEditorID, to newID: FloatingEditorID) -> Bool {
+        guard oldID != newID, !closingIDs.contains(oldID),
+              let panel = panels[oldID], panels[newID] == nil else { return false }
+        panels.removeValue(forKey: oldID)
+        panels[newID] = panel
+        if let action = closeActions.removeValue(forKey: oldID) {
+            closeActions[newID] = action
+        }
+        panel.editorID = newID
+        openIDs.remove(oldID)
+        openIDs.insert(newID)
+        return true
+    }
+
     func closeAll() {
         for id in Array(panels.keys) { close(id) }
     }
@@ -141,7 +156,7 @@ final class FloatingEditorWindowController: NSObject, ObservableObject, NSWindow
 }
 
 final class FloatingEditorPanel: NSPanel {
-    let editorID: FloatingEditorID
+    fileprivate(set) var editorID: FloatingEditorID
     lazy var editorHandle = TipTapCompactHandle()
     /// 关闭前由适配层收回临时窗口尺寸。
     var onWillClose: (() -> Void)?

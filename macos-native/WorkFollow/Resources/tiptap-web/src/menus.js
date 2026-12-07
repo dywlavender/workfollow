@@ -95,7 +95,7 @@ function setColumnAlignment(editor, alignment) {
 }
 
 export function createMenus({ busy, noteActions, taskMode, allowsAI, taskCommand, importImage, importFiles, openLink, blockLink, aiSelection, createTasks, insertDate,
-  copySelection, copyMarkdown, pastePlain, onRecentColors, refreshBubble, nativeToolbar, onFormatState,
+  copySelection, copyText, copyMarkdown, pastePlain, onRecentColors, refreshBubble, nativeToolbar, onFormatState,
   toolbar = document.getElementById('format-bar') }) {
   const surface = document.getElementById('menus');
   const page = document.getElementById('page');
@@ -243,20 +243,29 @@ export function createMenus({ busy, noteActions, taskMode, allowsAI, taskCommand
     if (!editor.isEditable) return;
     surface.querySelector('.link-popover')?.remove();
     const selection = explicitRange ?? editor.state.selection;
+    const existingHref = editor.getAttributes('link').href || '';
     const form = control('form', 'panel link-popover');
     const glyph = control('span', 'link-prefix');
     glyph.innerHTML = icon('link');
     const field = control('input');
-    field.value = editor.getAttributes('link').href || '';
+    field.value = existingHref;
     field.placeholder = 'https://…';
     field.ariaLabel = '链接地址';
     const apply = control('button', 'primary');
     apply.type = 'submit';
     apply.textContent = '应用';
     form.append(glyph, field, apply);
+    const close = () => form.remove();
+    if (existingHref) {
+      const removeBtn = iconButton('trash', '移除链接', () => {
+        chain().setTextSelection({ from: selection.from, to: selection.to }).unsetLink().run();
+        close();
+      }, 'icon danger', '移除链接');
+      removeBtn.type = 'button';
+      form.append(removeBtn);
+    }
     surface.append(form);
     place(form, anchorRect || bubble.getBoundingClientRect());
-    const close = () => form.remove();
     form.addEventListener('submit', event => {
       event.preventDefault();
       const normalized = normalizeLinkHref(field.value);
@@ -278,12 +287,26 @@ export function createMenus({ busy, noteActions, taskMode, allowsAI, taskCommand
     const href = linkEl.getAttribute('href') || '';
     if (!href) return;
     const bar = control('div', 'panel link-bar');
+    const prefix = control('span', 'link-prefix');
+    prefix.innerHTML = icon('link');
     const urlLabel = control('span', 'link-bar-url');
     urlLabel.textContent = href;
+    urlLabel.title = href;
+    const sep = control('span', 'bubble-sep');
     const openBtn = menuButton('quiet', '打开链接', '打开', () => {
       bar.remove();
       openLink?.(href);
-    });
+    }, '打开链接');
+    const copyBtn = iconButton('copy', '复制链接', () => {
+      copyText?.(href);
+      copyBtn.innerHTML = icon('check');
+      copyBtn.setAttribute('aria-pressed', 'true');
+      setTimeout(() => {
+        if (!copyBtn.isConnected) return;
+        copyBtn.innerHTML = icon('copy');
+        copyBtn.removeAttribute('aria-pressed');
+      }, 1000);
+    }, 'icon', '复制链接');
     const editBtn = menuButton('quiet', '编辑链接', '编辑', () => {
       const rect = bar.getBoundingClientRect();
       bar.remove();
@@ -292,16 +315,15 @@ export function createMenus({ busy, noteActions, taskMode, allowsAI, taskCommand
         editor.chain().focus().setTextSelection(pos + 1).extendMarkRange('link').run();
         editLink(rect, editor.state.selection);
       } catch { editLink(rect); }
-    });
-    const unlinkBtn = menuButton('quiet', '移除链接', '移除', () => {
+    }, '编辑链接');
+    const unlinkBtn = iconButton('trash', '移除链接', () => {
       bar.remove();
       try {
         const pos = editor.view.posAtDOM(linkEl, 0);
         editor.chain().focus().setTextSelection(pos + 1).extendMarkRange('link').unsetLink().run();
       } catch { chain().unsetLink().run(); }
-    });
-    unlinkBtn.classList.add('danger');
-    bar.append(urlLabel, openBtn, editBtn, unlinkBtn);
+    }, 'icon danger', '移除链接');
+    bar.append(prefix, urlLabel, sep, openBtn, copyBtn, editBtn, unlinkBtn);
     preventFocusLoss(bar);
     surface.append(bar);
     place(bar, linkEl.getBoundingClientRect());

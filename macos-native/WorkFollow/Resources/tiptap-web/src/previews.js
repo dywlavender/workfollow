@@ -43,16 +43,17 @@ export function showLightbox(source) {
   const dialog = control('dialog', 'lightbox');
   const toolbar = control('div', 'lightbox-tools');
   const minus = control('button', 'icon', '缩小'), plus = control('button', 'icon', '放大');
-  const reset = control('button', 'lightbox-scale', '还原缩放');
-  const close = control('button', 'icon', '关闭');
+  const reset = control('button', 'lightbox-scale', '还原缩放（100%）');
+  const sep = control('span', 'lightbox-sep');
+  const close = control('button', 'icon lightbox-close', '关闭（Esc）');
   minus.textContent = '−'; plus.textContent = '+'; close.textContent = '×';
-  toolbar.append(minus, reset, plus, close);
+  toolbar.append(minus, reset, plus, sep, close);
   const stage = control('div', 'lightbox-stage');
   const copy = source.cloneNode(true);
   stage.append(copy);
-  dialog.append(toolbar, stage);
+  dialog.append(stage, toolbar);
   document.body.append(dialog);
-  let scale = 1, x = 0, y = 0, drag;
+  let scale = 1, x = 0, y = 0, drag, moved = false;
   const paint = () => {
     copy.style.transform = 'translate(' + x + 'px,' + y + 'px) scale(' + scale + ')';
     reset.textContent = Math.round(scale * 100) + '%';
@@ -66,14 +67,24 @@ export function showLightbox(source) {
   stage.addEventListener('wheel', event => { event.preventDefault(); zoom(event.deltaY < 0 ? 1.12 : .89); }, { passive: false });
   stage.addEventListener('pointerdown', event => {
     if (event.button !== 0) return;
-    drag = { x: event.clientX - x, y: event.clientY - y };
+    moved = false;
+    drag = { x: event.clientX - x, y: event.clientY - y, startX: event.clientX, startY: event.clientY };
     stage.setPointerCapture(event.pointerId);
   });
   stage.addEventListener('pointermove', event => {
     if (!drag) return;
+    if (Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) > 4) moved = true;
     x = event.clientX - drag.x; y = event.clientY - drag.y; paint();
   });
   stage.addEventListener('lostpointercapture', () => { drag = undefined; });
+  stage.addEventListener('click', event => {
+    if (!moved && event.target === stage) dialog.close();
+  });
+  copy.addEventListener('dblclick', () => {
+    if (Math.abs(scale - 1) > 0.05) { scale = 1; x = 0; y = 0; }
+    else { scale = 2; x = 0; y = 0; }
+    paint();
+  });
   copy.addEventListener('dragstart', event => event.preventDefault());
   paint();
   dialog.showModal();

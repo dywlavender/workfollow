@@ -1,5 +1,4 @@
-import { createChainableState, Extension, getSplittedAttributes, InputRule, markInputRule } from '@tiptap/core';
-import { splitBlockAs } from '@tiptap/pm/commands';
+import { createChainableState, Extension, InputRule, markInputRule } from '@tiptap/core';
 import { Fragment } from '@tiptap/pm/model';
 import { NodeSelection, Selection, TextSelection } from '@tiptap/pm/state';
 import { Decoration, DecorationSet } from '@tiptap/pm/view';
@@ -176,17 +175,18 @@ export function noteRuleEnter(view) {
 
 export function noteHeadingEnter(editor, event) {
   if (event.key !== 'Enter' || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return false;
-  const { state, view, extensionManager } = editor;
+  const { state, view } = editor;
   const { $from, empty } = state.selection;
   const heading = $from.parent;
   if (!empty || heading.type !== state.schema.nodes.heading || $from.parentOffset !== heading.content.size) return false;
   if (!heading.content.size) return setParagraphStyle(view, 'paragraph');
 
-  const attrs = getSplittedAttributes(extensionManager.attributes, heading.type.name, heading.attrs);
-  const marks = (state.storedMarks ?? $from.marks()).filter(mark => extensionManager.splittableMarks.includes(mark.type.name));
-  // A new heading gets its own block ID from the document transaction plugin.
-  const split = splitBlockAs(() => ({ type: heading.type, attrs: { ...attrs, id: null } }));
-  return split(state, tr => view.dispatch(tr.ensureMarks(marks)));
+  const after = $from.after();
+  const tr = state.tr.insert(after, state.schema.nodes.paragraph.create());
+  tr.setSelection(TextSelection.create(tr.doc, after + 1));
+  tr.setStoredMarks([]);
+  view.dispatch(tr.scrollIntoView());
+  return true;
 }
 
 const leadBlocks = new Set(['table', 'codeBlock', 'imageBlock', 'toggle', 'columns']);
@@ -351,6 +351,12 @@ export function clearFormatting(view) {
   const tr = state.tr;
   if (!empty) tr.removeMark(from, to);
   state.doc.nodesBetween(from, to, (node, pos) => {
+    if (node.type.name === 'bulletList' || node.type.name === 'orderedList' || node.type.name === 'taskList') {
+      if (node.attrs.nativeIndent) {
+        tr.setNodeMarkup(pos, undefined, { ...node.attrs, nativeIndent: null });
+      }
+      return true;
+    }
     if (!paragraphTypes.has(node.type.name)) return;
     const { align, nativeIndent, bg } = node.attrs;
     const wholeHeading = node.type.name === 'heading' && !empty && from <= pos + 1 && to >= pos + 1 + node.content.size;
@@ -368,11 +374,46 @@ export function clearFormatting(view) {
 export function editorIndent(view, delta) {
   const { state } = view;
   const { $from } = state.selection;
+  let itemDepth = -1;
+  let outerListDepth = -1;
+  let nestedList = false;
   for (let depth = $from.depth; depth > 0; depth--) {
-    const { type } = $from.node(depth);
-    if (itemNames.has(type.name)) return (delta > 0 ? sinkListItem : liftListItem)(type)(state, tr => view.dispatch(tr));
+    const name = $from.node(depth).type.name;
+    if (itemNames.has(name)) {
+      if (itemDepth < 0) itemDepth = depth;
+      else nestedList = true;
+    } else if (name === 'bulletList' || name === 'orderedList' || name === 'taskList') {
+      outerListDepth = depth;
+    }
+  }
+  if (itemDepth > 0) {
+    const type = $from.node(itemDepth).type;
+    if (delta > 0) {
+      if (sinkListItem(type)(state, tr => view.dispatch(tr))) return true;
+      if (outerListDepth > 0) return adjustNodeIndent(view, $from.before(outerListDepth), $from.node(outerListDepth), delta);
+      return false;
+    }
+    if (nestedList) {
+      return liftListItem(type)(state, tr => view.dispatch(tr));
+    }
+    if (outerListDepth > 0) {
+      const listNode = $from.node(outerListDepth);
+      if ((Number(listNode.attrs?.nativeIndent) || 0) > 0) {
+        return adjustNodeIndent(view, $from.before(outerListDepth), listNode, delta);
+      }
+    }
+    return liftListItem(type)(state, tr => view.dispatch(tr));
   }
   return adjustBlockIndent(view, delta);
+}
+
+function adjustNodeIndent(view, pos, node, delta) {
+  const current = Number(node.attrs?.nativeIndent) || 0;
+  const next = Math.max(0, Math.min(6, current + delta));
+  if (next === current) return false;
+  const tr = view.state.tr.setNodeMarkup(pos, undefined, { ...node.attrs, nativeIndent: next || null });
+  view.dispatch(closeHistory(tr).scrollIntoView());
+  return true;
 }
 
 export function indentCode(view, delta) {
@@ -433,6 +474,27 @@ export function indentableBackspaceOrEnter(view, event) {
   if (!selection.empty || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return false;
   const { $from } = selection;
   const parent = $from.parent;
+  if (event.key === 'Backspace' && $from.parentOffset === 0) {
+    let itemDepth = -1;
+    let outerListDepth = -1;
+    let nestedList = false;
+    for (let depth = $from.depth; depth > 0; depth--) {
+      const name = $from.node(depth).type.name;
+      if (itemNames.has(name)) {
+        if (itemDepth < 0) itemDepth = depth;
+        else nestedList = true;
+      } else if (name === 'bulletList' || name === 'orderedList' || name === 'taskList') {
+        outerListDepth = depth;
+      }
+    }
+    if (itemDepth > 0 && !nestedList && outerListDepth > 0 && $from.index(outerListDepth) === 0 && $from.index(itemDepth) === 0) {
+      const listNode = $from.node(outerListDepth);
+      if ((Number(listNode.attrs?.nativeIndent) || 0) > 0) {
+        event.preventDefault();
+        return adjustNodeIndent(view, $from.before(outerListDepth), listNode, -1);
+      }
+    }
+  }
   const indent = Number(parent.attrs?.nativeIndent) || 0;
   if (indent <= 0 || (parent.type.name !== 'paragraph' && parent.type.name !== 'heading')) return false;
   if (event.key === 'Backspace' && $from.parentOffset === 0) {

@@ -1,15 +1,27 @@
 import AppKit
 import Combine
 
-/// Each floating note owns a TipTap editor for the lifetime of its panel.
+@MainActor
+final class FloatingNoteSession: ObservableObject {
+    @Published var noteID: UUID
+
+    init(noteID: UUID) {
+        self.noteID = noteID
+    }
+}
+
+/// Each floating note owns a TipTap editor for the lifetime of its panel, and can
+/// switch which note is loaded inside the same panel.
 @MainActor
 final class FloatingNoteWindowController: ObservableObject {
     static let shared = FloatingNoteWindowController()
     @Published private(set) var openNoteIDs: Set<UUID> = []
     private let windows: FloatingEditorWindowController
     private weak var environment: AppEnvironment?
+    private var sessions: [UUID: FloatingNoteSession] = [:]
     private var createdNoteIDs: Set<UUID> = []
     private var openingNoteIDs: Set<UUID> = []
+    private var switchingNoteIDs: Set<UUID> = []
     private var windowSubscription: AnyCancellable?
     private var revisionSubscription: AnyCancellable?
     private var appearanceSubscription: AnyCancellable?
@@ -75,34 +87,104 @@ final class FloatingNoteWindowController: ObservableObject {
         }
     }
 
+    func switchNote(from oldID: UUID, to newID: UUID) {
+        guard oldID != newID, let environment, !environment.storageNeedsReload else { return }
+        guard let target = environment.notesWorkspace.note(newID), target.deletedAt == nil else { return }
+        if isOpen(newID) {
+            bringToFront(noteID: newID)
+            return
+        }
+        guard let session = sessions[oldID],
+              let editor = environment.floatingTipTapEditors[oldID],
+              switchingNoteIDs.insert(oldID).inserted,
+              openingNoteIDs.insert(newID).inserted else { return }
+        _Concurrency.Task {
+            defer {
+                switchingNoteIDs.remove(oldID)
+                openingNoteIDs.remove(newID)
+            }
+            var relinquishedOld = false
+            var handedOffNew = false
+            do {
+                do {
+                    try await editor.relinquishEditing(of: oldID)
+                } catch TipTapNoteWebView.Failure.notOpen {
+                    // No live web session remains for the outgoing note; proceed with flush.
+                }
+                relinquishedOld = true
+                await environment.saveAutomaticNoteSnapshot(oldID)
+                try await environment.flushWorkspaceChanges()
+
+                try await environment.prepareMainNoteHandoff(newID)
+                handedOffNew = true
+
+                guard self.environment === environment,
+                      self.sessions[oldID] === session,
+                      let latest = environment.notesWorkspace.note(newID), latest.deletedAt == nil,
+                      self.windows.rekey(from: .note(oldID), to: .note(newID)) else {
+                    if relinquishedOld { editor.resumeEditing(of: oldID) }
+                    if handedOffNew { environment.resumeMainNoteEditing(newID) }
+                    return
+                }
+
+                environment.floatingTipTapEditors.removeValue(forKey: oldID)
+                environment.floatingTipTapEditors[newID] = editor
+                self.sessions.removeValue(forKey: oldID)
+                self.sessions[newID] = session
+                editor.dismissInlineWriting()
+                environment.resumeMainNoteEditing(oldID)
+                NoteAIConversationStore.shared.model(for: oldID).clearSelectionTargets()
+                self.discardIfUntouched(oldID, environment: environment)
+                session.noteID = newID
+                editor.focusEditor()
+            } catch {
+                if relinquishedOld { editor.resumeEditing(of: oldID) }
+                if handedOffNew { environment.resumeMainNoteEditing(newID) }
+                editor.onIssue?(error.localizedDescription)
+            }
+        }
+    }
+
+    func createAndSwitchNote(from oldID: UUID, folder: String? = nil) {
+        guard let environment, !environment.storageNeedsReload else { return }
+        let newID = environment.notesWorkspace.create(folder: folder, select: false)
+        createdNoteIDs.insert(newID)
+        switchNote(from: oldID, to: newID)
+    }
+
     private func show(_ noteID: UUID, environment: AppEnvironment) {
+        let session = FloatingNoteSession(noteID: noteID)
         let editor = environment.makeTipTapNoteEditor(commandState: TipTapNoteCommandState(), surface: .floating)
+        sessions[noteID] = session
         environment.floatingTipTapEditors[noteID] = editor
         windows.open(id: .note(noteID), title: "笔记浮窗", appearance: environment.appearance,
             onClose: { [weak self, weak environment] in
+                let currentID = session.noteID
+                self?.sessions.removeValue(forKey: currentID)
                 guard let environment else { return }
-                let closedEditor = environment.floatingTipTapEditors.removeValue(forKey: noteID)
+                let closedEditor = environment.floatingTipTapEditors.removeValue(forKey: currentID)
                 closedEditor?.onIssue = nil
                 closedEditor?.onWritingSelection = nil
                 closedEditor?.onOpenWritingConversation = nil
                 closedEditor?.dismissInlineWriting()
-                environment.resumeMainNoteEditing(noteID)
-                self?.discardIfUntouched(noteID, environment: environment)
-                NoteAIConversationStore.shared.model(for: noteID).clearSelectionTargets()
+                environment.resumeMainNoteEditing(currentID)
+                self?.discardIfUntouched(currentID, environment: environment)
+                NoteAIConversationStore.shared.model(for: currentID).clearSelectionTargets()
             }) { panel in
                 panel.saveBeforeClose = { [weak environment, weak editor] in
                     guard let environment, let editor else { return true }
+                    let currentID = session.noteID
                     do {
                         do {
-                            try await editor.relinquishEditing(of: noteID)
+                            try await editor.relinquishEditing(of: currentID)
                         } catch TipTapNoteWebView.Failure.notOpen {
                             // No live web session remains for this note; flush persisted changes and allow closing.
                         }
-                        await environment.saveAutomaticNoteSnapshot(noteID)
+                        await environment.saveAutomaticNoteSnapshot(currentID)
                         try await environment.flushWorkspaceChanges()
                         return true
                     } catch {
-                        editor.resumeEditing(of: noteID)
+                        editor.resumeEditing(of: currentID)
                         editor.onIssue?(error.localizedDescription)
                         return false
                     }
@@ -112,8 +194,14 @@ final class FloatingNoteWindowController: ObservableObject {
                     do { try await editor.captureLatest() }
                     catch { editor.onIssue?(error.localizedDescription) }
                 }
-                let content = FloatingNoteView(noteID: noteID, notes: environment.notesWorkspace, editor: editor,
-                    commandState: editor.commandState, onClose: { [weak self] in self?.close(noteID: noteID) })
+                let content = FloatingNoteView(
+                    session: session,
+                    notes: environment.notesWorkspace,
+                    editor: editor,
+                    commandState: editor.commandState,
+                    onSwitchNote: { [weak self] targetID in self?.switchNote(from: session.noteID, to: targetID) },
+                    onCreateNote: { [weak self] folder in self?.createAndSwitchNote(from: session.noteID, folder: folder) },
+                    onClose: { [weak self] in self?.close(noteID: session.noteID) })
                     .environmentObject(environment)
                 #if DEBUG
                 return content.environment(\.workflowActionObservation, actionObservation)

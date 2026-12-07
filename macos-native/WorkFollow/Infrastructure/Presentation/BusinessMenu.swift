@@ -11,6 +11,7 @@ struct BusinessMenu<Label: View, Content: View>: View {
     /// SwiftUI 重建整棵子树、行的 `onAppear` 重跑，把键盘高亮抢走。在**打开前**
     /// 把宽度定好，面板全程只 `setFrame` 一次，没有这个副作用。
     let explicitWidth: CGFloat?
+    let widthRange: ClosedRange<CGFloat>?
     let title: String
     let search: Binding<String>?
     let presentation: Binding<Bool>?
@@ -25,10 +26,10 @@ struct BusinessMenu<Label: View, Content: View>: View {
     @State private var presented = false
     @State private var identity = UUID()
 
-    init(width: CGFloat? = nil, title: String = "操作菜单", search: Binding<String>? = nil,
+    init(width: CGFloat? = nil, widthRange: ClosedRange<CGFloat>? = nil, title: String = "操作菜单", search: Binding<String>? = nil,
          isPresented: Binding<Bool>? = nil, prefersAbove: Bool = false,
          @ViewBuilder content: @escaping () -> Content, @ViewBuilder label: () -> Label) {
-        self.explicitWidth = width; self.title = title; self.search = search
+        self.explicitWidth = width; self.widthRange = widthRange; self.title = title; self.search = search
         self.presentation = isPresented
         self.prefersAbove = prefersAbove
         self.content = content; self.label = label()
@@ -46,16 +47,9 @@ struct BusinessMenu<Label: View, Content: View>: View {
     /// 行顺序与高亮（表现为子菜单测试找不到面板）。
     private func measureWidth() -> CGFloat {
         guard explicitWidth == nil else { return resolvedWidth }
+        if let widthRange { return BusinessMenuContent.measureWidth(in: widthRange, content: content) }
         if search != nil { return PopupMetrics.menuWidth }
-        let probeController = BusinessMenuController()
-        let probe = NSHostingView(rootView: AnyView(
-            BusinessMenuContent(controller: probeController, close: {}, dismissAll: {},
-                                maximumHeight: nil, content: content)
-        ))
-        probe.layoutSubtreeIfNeeded()
-        let natural = probe.fittingSize.width
-        guard natural > 0.5 else { return PopupMetrics.menuWidth }
-        return min(max(natural, PopupMetrics.menuWidthTight), PopupMetrics.menuWidth)
+        return BusinessMenuContent.measureWidth(content: content)
     }
 
     private var showing: Binding<Bool> {
@@ -140,12 +134,23 @@ struct BusinessMenuTitleLabel: View {
     let title: String
     var symbol: String?
     @Environment(\.businessMenuContext) private var context
+    @Environment(\.businessMenuMeasuring) private var measuring
     var body: some View {
-        HStack(spacing: 8) {
-            if let symbol { Image(systemName: symbol).frame(width: 16) }
+        HStack(spacing: 7) {
+            if let symbol {
+                Image(systemName: symbol)
+                    .font(.system(size: PopupMetrics.menuIconSize))
+                    .frame(width: PopupMetrics.menuIconSize + 2.5)
+                    .foregroundStyle(WFColors.secondaryText)
+            }
             Text(title)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .fixedSize(horizontal: measuring, vertical: false)
+                .layoutPriority(1)
             if context == nil {
                 Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(WFColors.secondaryText)
             }
         }
         .padding(.horizontal, context == nil ? 8 : 0)
@@ -172,21 +177,23 @@ struct BusinessPicker<Value: Hashable>: View {
     let title: String
     @Binding var selection: Value
     let options: [BusinessChoice<Value>]
-    var width: CGFloat = PopupMetrics.menuWidth
+    var width: CGFloat?
+    var widthRange: ClosedRange<CGFloat>?
     private var showsTitle = true
     @State private var query = ""
     private var selectedTitle: String { options.first { $0.value == selection }?.title ?? "请选择" }
 
     init(_ title: String, selection: Binding<Value>, options: [BusinessChoice<Value>],
-         width: CGFloat = PopupMetrics.menuWidth) {
-        self.title = title; _selection = selection; self.options = options; self.width = width
+         width: CGFloat? = nil, widthRange: ClosedRange<CGFloat>? = nil) {
+        self.title = title; _selection = selection; self.options = options; self.width = width; self.widthRange = widthRange
     }
     func labelsHidden() -> Self { var result = self; result.showsTitle = false; return result }
 
     var body: some View {
         HStack(spacing: 8) {
             if showsTitle { Text(title).foregroundStyle(WFColors.secondaryText) }
-            BusinessMenu(width: width, title: title, search: options.count > 10 ? $query : nil) {
+            BusinessMenu(width: widthRange == nil ? width : nil, widthRange: menuWidthRange,
+                         title: title, search: hasSearch ? $query : nil) {
                 BusinessMenuChoices(selection: $selection, options: filtered)
                 if filtered.isEmpty {
                     Text("没有匹配项").font(WFType.supporting).foregroundStyle(WFColors.secondaryText).padding(10)
@@ -202,7 +209,7 @@ struct BusinessPicker<Value: Hashable>: View {
                 }
                 .font(WFType.body).foregroundStyle(WFColors.text)
                 .padding(.horizontal, 8).frame(minHeight: 28)
-                .fixedSize(horizontal: true, vertical: false)
+                .fixedSize(horizontal: widthRange == nil, vertical: false)
                 .background(WFColors.secondarySurface, in: RoundedRectangle(cornerRadius: PopupMetrics.buttonCornerRadius))
                 .contentShape(Rectangle())
             }
@@ -211,6 +218,14 @@ struct BusinessPicker<Value: Hashable>: View {
         }
         .onChange(of: selection) { _, _ in query = "" }
     }
+    private var hasSearch: Bool { options.count > 10 }
+
+    private var menuWidthRange: ClosedRange<CGFloat>? {
+        if let widthRange { return widthRange }
+        if width == nil, hasSearch { return PopupMetrics.menuWidthCompact...PopupMetrics.menuWidth }
+        return nil
+    }
+
     private var filtered: [BusinessChoice<Value>] {
         options.filter { query.isEmpty || $0.title.localizedStandardContains(query) }
     }
@@ -232,6 +247,8 @@ struct BusinessMenuOption: View {
     var selected: Bool
     var symbol: String?
     var color: Color?
+    var destructive = false
+    var indent = 0
     /// 选中时是否把整行文字染成强调色。
     /// 任务右键菜单的优先级/清单等选项一直是正文色 + 勾选，快速添加弹层要保持同一套观感。
     var tintsWhenSelected = true
@@ -239,11 +256,14 @@ struct BusinessMenuOption: View {
     var showsCheckmark = true
     let action: () -> Void
     @Environment(\.businessMenuContext) private var context
+    @Environment(\.businessMenuMeasuring) private var measuring
     @State private var identity = UUID()
     init(_ title: String, selected: Bool = false, symbol: String? = nil, color: Color? = nil,
+         destructive: Bool = false, indent: Int = 0,
          tintsWhenSelected: Bool = true, showsCheckmark: Bool = true,
          action: @escaping () -> Void) {
         self.title = title; self.selected = selected; self.symbol = symbol; self.color = color
+        self.destructive = destructive; self.indent = indent
         self.tintsWhenSelected = tintsWhenSelected; self.showsCheckmark = showsCheckmark
         self.action = action
     }
@@ -267,22 +287,28 @@ struct BusinessMenuOption: View {
         .accessibilityLabel(title).accessibilityValue(selected ? "已选择" : "未选择")
     }
     private var optionLabel: some View {
-        HStack(spacing: 8) {
+        let iconColor = destructive ? WFColors.danger : (color ?? (selected && tintsWhenSelected ? WFColors.accent : WFColors.secondaryText))
+        let textColor = destructive ? WFColors.danger : (selected && tintsWhenSelected ? WFColors.accent : WFColors.text)
+        return HStack(spacing: 7) {
             if let symbol {
                 Image(systemName: symbol)
                     .font(.system(size: PopupMetrics.menuIconSize))
-                    .frame(width: PopupMetrics.menuIconSize + 2)
-                    .foregroundStyle(color ?? WFColors.secondaryText)
+                    .frame(width: PopupMetrics.menuIconSize + 2.5)
+                    .foregroundStyle(iconColor)
             }
-            // 文字优先于右侧 Spacer/勾选列拿宽度：紧凑菜单里也不能把
-            // 「有内容时显示」截成「有内…显示」。
-            Text(title).lineLimit(1).truncationMode(.middle).layoutPriority(1)
-            Spacer(minLength: 8)
-            Image(systemName: "checkmark").font(.system(size: 12, weight: .semibold))
-                .frame(width: 14)
-                .opacity(selected && showsCheckmark ? 1 : 0)
+            Text(title)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .fixedSize(horizontal: measuring, vertical: false)
+                .layoutPriority(1)
+            if selected && showsCheckmark {
+                Spacer(minLength: 8)
+                Image(systemName: "checkmark").font(.system(size: 11.5, weight: .semibold))
+                    .frame(width: 14)
+            }
         }
-        .foregroundStyle(selected && tintsWhenSelected ? WFColors.accent : WFColors.text)
+        .padding(.leading, CGFloat(min(max(indent, 0), 5)) * 14)
+        .foregroundStyle(textColor)
     }
 }
 
@@ -304,6 +330,9 @@ private struct BusinessMenuContextKey: EnvironmentKey {
 private struct BusinessMenuSubmenuActionKey: EnvironmentKey {
     static let defaultValue = false
 }
+private struct BusinessMenuMeasuringKey: EnvironmentKey {
+    static let defaultValue = false
+}
 extension View {
     func businessMenuSubmenuAction() -> some View {
         environment(\.businessMenuSubmenuAction, true)
@@ -313,6 +342,10 @@ private extension EnvironmentValues {
     var businessMenuSubmenuAction: Bool {
         get { self[BusinessMenuSubmenuActionKey.self] }
         set { self[BusinessMenuSubmenuActionKey.self] = newValue }
+    }
+    var businessMenuMeasuring: Bool {
+        get { self[BusinessMenuMeasuringKey.self] }
+        set { self[BusinessMenuMeasuringKey.self] = newValue }
     }
 }
 private extension EnvironmentValues {
@@ -407,8 +440,24 @@ struct BusinessMenuContent<Content: View>: View {
     var search: Binding<String>? = nil
     var searchLabel = "搜索"
     var maximumHeight: CGFloat? = PopupMetrics.menuMaximumHeight
+    var measuring = false
     @ViewBuilder let content: () -> Content
     @State private var contentHeight: CGFloat = PopupMetrics.menuRowHeight
+
+    @MainActor
+    static func measureWidth(in range: ClosedRange<CGFloat> = PopupMetrics.menuWidthTight...PopupMetrics.menuWidth,
+                             @ViewBuilder content: @escaping () -> Content) -> CGFloat {
+        let probeController = BusinessMenuController()
+        let probe = NSHostingView(rootView: AnyView(
+            BusinessMenuContent(controller: probeController, close: {}, dismissAll: {},
+                                maximumHeight: nil, measuring: true, content: content)
+        ))
+        probe.layoutSubtreeIfNeeded()
+        let natural = probe.fittingSize.width
+        guard natural > 0.5 else { return range.upperBound }
+        return min(max(ceil(natural) + 8, range.lowerBound), range.upperBound)
+    }
+
     var body: some View {
         VStack(spacing: 6) {
             if let search {
@@ -435,9 +484,10 @@ struct BusinessMenuContent<Content: View>: View {
             }
         }
         .padding(PopupMetrics.menuInset)
-        .font(WFType.body).foregroundStyle(WFColors.text)
+        .font(WFType.supporting).foregroundStyle(WFColors.text)
         .environment(\.businessMenuContext, BusinessMenuContext(controller: controller, dismissAll: dismissAll))
         .environment(\.businessMenuSubmenuAction, false)
+        .environment(\.businessMenuMeasuring, measuring)
         .buttonStyle(BusinessMenuButtonStyle(controller: controller, dismissAll: dismissAll))
         .toggleStyle(BusinessMenuToggleStyle(controller: controller))
         .onPreferenceChange(BusinessMenuContentHeight.self) { updateHeight($0) }
@@ -450,8 +500,15 @@ struct BusinessMenuContent<Content: View>: View {
         .onDisappear { controller.reset(); search?.wrappedValue = "" }
     }
     private var rows: some View {
-        VStack(alignment: .leading, spacing: 2) { content() }
-            .frame(maxWidth: .infinity).fixedSize(horizontal: false, vertical: true)
+        Group {
+            if measuring {
+                VStack(alignment: .leading, spacing: 2) { content() }
+                    .fixedSize(horizontal: true, vertical: true)
+            } else {
+                VStack(alignment: .leading, spacing: 2) { content() }
+                    .frame(maxWidth: .infinity).fixedSize(horizontal: false, vertical: true)
+            }
+        }
     }
     private func updateHeight(_ height: CGFloat) {
         guard height > 0, abs(contentHeight - height) > 0.5 else { return }
@@ -508,9 +565,9 @@ struct BusinessMenuRow<Label: View>: View {
     var body: some View {
         HStack(spacing: 0) {
             Button(action: activate) {
-                HStack(spacing: 8) { label(); Spacer(minLength: 0) }
+                HStack(spacing: 7) { label(); Spacer(minLength: 0) }
                     .frame(maxWidth: .infinity, minHeight: PopupMetrics.menuRowHeight, alignment: .leading)
-                    .padding(.horizontal, 10).contentShape(Rectangle())
+                    .padding(.horizontal, 8).contentShape(Rectangle())
             }
             if let openSubmenu {
                 Button(action: openSubmenu) {

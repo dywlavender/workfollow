@@ -258,7 +258,8 @@ export function toMarkdown(doc, assets = {}, { sourceMode = false } = {}) {
   for (const [name, render] of Object.entries(nodes)) {
     nodes[name] = (state, node, parent, index) => {
       if (node.isBlock && name !== 'noteTitle' && (node.attrs.bg ||
-          (name === 'paragraph' || name === 'heading') && (node.attrs.align || node.attrs.bodySize || node.attrs.nativeIndent))) {
+          ((name === 'paragraph' || name === 'heading') && (node.attrs.align || node.attrs.bodySize || node.attrs.nativeIndent)) ||
+          ((name === 'bulletList' || name === 'orderedList' || name === 'taskList') && node.attrs.nativeIndent))) {
         state.write(serializeNodeHTML(node, assets)); state.closeBlock(node);
       } else render(state, node, parent, index);
     };

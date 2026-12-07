@@ -74,7 +74,6 @@ struct TaskInspectorShell: View {
                     TipTapCompactFormattingToolbarRow(formatting: editorHandle.formatting, documentID: task.id,
                         taskMode: true,
                         perform: { editorHandle.performFormatting($0, for: task.id) })
-                        .id(task.id)
                 }
                 GeometryReader { viewport in
                     ScrollView {
@@ -1082,7 +1081,7 @@ struct TaskInspectorShell: View {
                          action: { togglePanel($showPriorityMenu) })
             .frame(width: WFMetrics.controlHeight, height: WFMetrics.controlHeight)
         .background {
-            AnchoredPropertyPanel(isPresented: $showPriorityMenu, width: PopupMetrics.priorityMenuWidth,
+            AnchoredPropertyPanel(isPresented: $showPriorityMenu, width: PopupMetrics.taskPriorityMenuWidth,
                                   placement: .dropdown,
                                   focusPolicy: .preservePresenter, title: "优先级") {
                 priorityPopover(task)
@@ -1153,7 +1152,7 @@ struct TaskInspectorShell: View {
             }
         }
         .padding(8)
-        .frame(width: PopupMetrics.priorityMenuWidth)
+        .frame(width: PopupMetrics.taskPriorityMenuWidth)
         .background {
             WFGlassSurface(shape: RoundedRectangle(cornerRadius: PopupMetrics.cornerRadius),
                            fallback: backgroundTheme.popupFill(for: colorScheme))

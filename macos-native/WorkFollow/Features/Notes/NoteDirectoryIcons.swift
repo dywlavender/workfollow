@@ -88,8 +88,8 @@ struct NoteDirectoryIconMenu: View {
     let select: (String?) -> Void
 
     var body: some View {
-        // 与「移动到」等同级子菜单保持一致：标题不带装饰图标。
-        BusinessMenu("更换图标", width: 252) {
+        // 与「移动到」「导出笔记」等同级子菜单保持一致：统一带左侧图标列，保持整列文字对齐。
+        BusinessMenu("更换图标", systemImage: "face.smiling", width: 252) {
             NoteDirectoryIconGrid(selected: NoteDirectoryIcon.resolve(icon), select: select)
             Divider()
             Button("恢复默认") { select(nil) }.disabled(icon == nil)
@@ -145,25 +145,33 @@ private struct NoteDirectoryIconButton: View {
     }
 }
 
-/// 文件夹右键「编辑」弹窗：一处改图标与名称字体颜色。颜色与编辑器文字颜色
-/// 共用同一张色板（`DocumentColorPalette`）；两者都为 nil 时跟随默认外观。
+/// 文件夹右键「编辑」弹窗：一处改名称、图标与名称字体颜色。颜色与编辑器文字颜色
+/// 共用同一张色板（`DocumentColorPalette`）；图标和颜色为 nil 时跟随默认外观。
 /// 草稿在弹窗内编辑，点「保存」才写回模型，「取消」丢弃。
 struct NoteFolderEditSheet: View {
-    let folderName: String
-    let onSave: (_ icon: String?, _ colorHex: String?) -> Void
+    let initialName: String
+    let onSave: (_ name: String, _ icon: String?, _ colorHex: String?) -> Bool
     let onCancel: () -> Void
 
+    @State private var name: String
     @State private var icon: String?
     @State private var colorHex: String?
+    @State private var validationError: String?
+    @FocusState private var nameFocused: Bool
 
     init(folderName: String, initialIcon: String?, initialColorHex: String?,
-         onSave: @escaping (String?, String?) -> Void, onCancel: @escaping () -> Void) {
-        self.folderName = folderName
+         onSave: @escaping (_ name: String, _ icon: String?, _ colorHex: String?) -> Bool,
+         onCancel: @escaping () -> Void) {
+        self.initialName = folderName
         self.onSave = onSave
         self.onCancel = onCancel
+        _name = State(initialValue: folderName)
         _icon = State(initialValue: initialIcon)
         _colorHex = State(initialValue: initialColorHex)
     }
+
+    private var trimmedName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var canSave: Bool { !trimmedName.isEmpty }
 
     private var nameColor: Color? {
         colorHex.flatMap { NSColor(documentHex: $0) }.map { Color(nsColor: $0) }
@@ -173,18 +181,50 @@ struct NoteFolderEditSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("编辑文件夹").font(WFType.detailTitle).foregroundStyle(WFColors.text)
-
-            // 实时预览：图标 + 上色后的名称，所见即所得。
-            HStack(spacing: 5) {
-                NoteDirectoryGlyph(icon: NoteDirectoryIcon.resolve(icon), symbol: "folder", size: 16)
-                    .foregroundStyle(WFColors.secondaryText)
-                Text(folderName).font(WFType.navigation).lineLimit(1)
-                    .foregroundStyle(nameColor ?? WFColors.text)
-                Spacer(minLength: 0)
+            HStack {
+                Text("编辑文件夹").font(WFType.detailTitle).foregroundStyle(WFColors.text)
+                Spacer()
+                Button(action: onCancel) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(WFColors.secondaryText)
+                        .frame(width: 24, height: 24)
+                        .background(WFColors.quickAddIdleFill, in: Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .hoverTip("关闭")
             }
-            .padding(.horizontal, 8).frame(height: 30)
-            .background(WFColors.quickAddIdleFill, in: RoundedRectangle(cornerRadius: 6))
+
+            // 实时预览 + 名称编辑：所见即所得。
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 6) {
+                    NoteDirectoryGlyph(icon: NoteDirectoryIcon.resolve(icon), symbol: "folder", size: 16)
+                        .foregroundStyle(nameColor ?? WFColors.secondaryText)
+                    TextField("文件夹名称", text: $name)
+                        .textFieldStyle(.plain)
+                        .font(WFType.navigation)
+                        .foregroundStyle(nameColor ?? WFColors.text)
+                        .focused($nameFocused)
+                        .onChange(of: name) { _, _ in validationError = nil }
+                        .onSubmit { submit() }
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 34)
+                .background(WFColors.fieldFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(validationError != nil ? WFColors.danger.opacity(0.7)
+                                      : nameFocused ? WFColors.accent.opacity(0.6) : WFColors.border,
+                                      lineWidth: 1)
+                }
+                if let validationError {
+                    Text(validationError)
+                        .font(WFType.caption)
+                        .foregroundStyle(WFColors.danger)
+                        .padding(.leading, 2)
+                }
+            }
 
             VStack(alignment: .leading, spacing: 6) {
                 sectionHeader("图标", resetTitle: "默认图标", isDefault: icon == nil) { icon = nil }
@@ -220,18 +260,48 @@ struct NoteFolderEditSheet: View {
                 }
             }
 
-            HStack {
+            HStack(spacing: 8) {
                 Spacer()
-                Button("取消", action: onCancel).keyboardShortcut(.cancelAction)
-                Button("保存") { onSave(icon, colorHex) }
-                    .keyboardShortcut(.defaultAction)
-                    .buttonStyle(.borderedProminent)
+                Button(action: onCancel) {
+                    Text("取消")
+                        .font(WFType.dialogAction)
+                        .foregroundStyle(WFColors.text)
+                        .padding(.horizontal, 14)
+                        .frame(minWidth: 68, minHeight: 30)
+                        .background(WFColors.fieldFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .strokeBorder(WFColors.border, lineWidth: 1)
+                        }
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut(.cancelAction)
+
+                Button(action: submit) {
+                    Text("保存")
+                        .font(WFType.dialogAction)
+                        .foregroundStyle(WFColors.onAccent)
+                        .padding(.horizontal, 14)
+                        .frame(minWidth: 68, minHeight: 30)
+                        .background(WFColors.accent, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .opacity(canSave ? 1 : 0.45)
+                }
+                .buttonStyle(.plain)
+                .disabled(!canSave)
+                .keyboardShortcut(.defaultAction)
             }
         }
         .padding(20)
-        .frame(width: 326)
-        .background(WFColors.content)
+        .frame(width: 332)
+        .workfollowPopupSurface()
         .accessibilityIdentifier("note.folderEditSheet")
+    }
+
+    private func submit() {
+        guard canSave else { return }
+        if !onSave(trimmedName, icon, colorHex) {
+            validationError = "文件夹名称为空或已存在"
+        }
     }
 
     private func sectionHeader(_ title: String, resetTitle: String, isDefault: Bool,

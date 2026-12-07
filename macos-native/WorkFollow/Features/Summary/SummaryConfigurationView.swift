@@ -406,13 +406,13 @@ struct SummaryMorePopover: View {
                 HStack {
                     Text("标签"); Spacer()
                     BusinessPicker("标签", selection: $draft.tagName, options:
-                        [BusinessChoice(nil, "所有标签")] + tags.map { BusinessChoice(Optional($0), "#" + $0, symbol: "tag") })
+                        [BusinessChoice(nil, "所有标签")] + tags.map { BusinessChoice(Optional($0), "#" + $0, symbol: "tag") }, widthRange: 144...280)
                         .labelsHidden().frame(width: 176)
                 }
                 HStack {
                     Text("优先级"); Spacer()
                     BusinessPicker("优先级", selection: $draft.priority, options:
-                        [BusinessChoice(nil, "所有优先级")] + TaskPriority.menuOrder.map { BusinessChoice(Optional($0), $0.title, symbol: "flag", color: $0.menuColor) })
+                        [BusinessChoice(nil, "所有优先级")] + TaskPriority.menuOrder.map { BusinessChoice(Optional($0), $0.title, symbol: "flag", color: $0.menuColor) }, width: PopupMetrics.menuWidthTight)
                         .labelsHidden().frame(width: 176)
                 }
             }.font(WFType.body).padding(18)

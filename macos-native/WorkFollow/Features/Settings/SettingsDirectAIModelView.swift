@@ -25,9 +25,10 @@ struct SettingsDirectAIModelView: View {
             if !models.profiles.isEmpty {
                 WFFormRow("已存模型") {
                     HStack(spacing: 10) {
-                        BusinessMenu(width: 400, title: "文字模型") {
+                        BusinessMenu(widthRange: 200...400, title: "文字模型") {
                             ForEach(models.profiles) { profile in
                                 BusinessMenuOption(profile.menuTitle, selected: profile.id == draft.id) { load(profile, activate: true) }
+                                    .help(profile.menuTitle)
                             }
                         } label: {
                             HStack { Text(draft.title).lineLimit(1); Image(systemName: "chevron.down").font(.system(size: 10)) }
@@ -41,7 +42,7 @@ struct SettingsDirectAIModelView: View {
                 }
             }
             WFFormRow("协议") {
-                BusinessMenu(width: 260, title: "模型协议") {
+                BusinessMenu(width: PopupMetrics.priorityMenuWidth, title: "模型协议") {
                     ForEach(AIModelProtocol.allCases) { item in
                         BusinessMenuOption(item.title, selected: draft.protocolKind == item) { selectProtocol(item) }
                     }

@@ -20,7 +20,7 @@ struct FocusRecordEditor: View {
                             BusinessPicker("关联任务", selection: $draft.taskID, options:
                                 [BusinessChoice(nil, "不关联")] + candidates.map { task in
                                     BusinessChoice(Optional(task.id), task.title.isEmpty ? "未命名任务" : task.title, symbol: "checklist")
-                                }, width: PopupMetrics.relationPickerWidth).labelsHidden().accessibilityIdentifier("focus-record-task")
+                                }, widthRange: PopupMetrics.focusTaskMenuWidthRange).labelsHidden().accessibilityIdentifier("focus-record-task")
                         }
                         WFFormRow("开始时间") {
                             DatePicker("开始", selection: $draft.startedAt, displayedComponents: [.date, .hourAndMinute])

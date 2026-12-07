@@ -6,10 +6,13 @@ struct AIScheduledTasksView: View {
     let runNow: (UUID) throws -> Void
     let openResult: (UUID) -> Void
     let close: () -> Void
+    var availableWidth: CGFloat? = nil
     @State private var editing: AIScheduledJob?
     @State private var showingEditor = false
     @State private var deletion: AIScheduledJob?
     @State private var error: String?
+
+    private var panelWidth: CGFloat { SheetDialogMetrics.fittingWidth(570, available: availableWidth) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -25,7 +28,7 @@ struct AIScheduledTasksView: View {
                 }
             }
             if showingEditor {
-                AIJobEditor(job: editing, now: store.clock()) { instruction, schedule, enabled, deliverResult in
+                AIJobEditor(job: editing, now: store.clock(), compact: panelWidth < 420) { instruction, schedule, enabled, deliverResult in
                     if let editing {
                         try store.update(editing.id, version: editing.version, title: String(instruction.prefix(28)),
                             instruction: instruction, schedule: schedule, enabled: enabled, deliverResult: deliverResult)
@@ -50,7 +53,7 @@ struct AIScheduledTasksView: View {
                 Text("App 运行时执行；恢复后只补最近错过的一轮。")
                     .font(WFType.supporting).foregroundStyle(WFColors.secondaryText)
             }
-        }.padding(22).frame(width: 570, height: 550)
+        }.padding(panelWidth < 420 ? 14 : 22).frame(width: panelWidth, height: 550)
             .workfollowPopupSurface().accessibilityIdentifier("ai.schedule.manager")
             .workfollowAlert("删除这个定时任务？", message: "删除计划，保留已经生成的对话和已保存的内容。",
                 isPresented: Binding(get: { deletion != nil }, set: { if !$0 { deletion = nil } }),
@@ -71,7 +74,7 @@ struct AIScheduledTasksView: View {
                     perform { try store.update(job.id, version: job.version, enabled: value) }
                 })).labelsHidden().toggleStyle(.switch).controlSize(.small)
                     .workflowActionAnchor("ai.schedule.enabled.\(job.id)")
-                BusinessMenu(width: 170, title: "定时任务操作") {
+                BusinessMenu(width: PopupMetrics.menuWidthTight, title: "定时任务操作") {
                     BusinessMenuOption("编辑", symbol: "pencil") { editing = job; showingEditor = true }
                         .workflowActionAnchor("ai.schedule.edit.\(job.id)")
                     BusinessMenuOption("删除", symbol: "trash", color: WFColors.danger) { deletion = job }
@@ -121,6 +124,7 @@ struct AIScheduledTasksView: View {
 private struct AIJobEditor: View {
     let job: AIScheduledJob?
     let now: Date
+    let compact: Bool
     let save: (String, AIJobSchedule, Bool, Bool) throws -> Void
     let cancel: () -> Void
     @State private var instruction: String
@@ -132,9 +136,9 @@ private struct AIJobEditor: View {
     @State private var error: String?
     private let timeZoneID: String
 
-    init(job: AIScheduledJob?, now: Date, save: @escaping (String, AIJobSchedule, Bool, Bool) throws -> Void,
+    init(job: AIScheduledJob?, now: Date, compact: Bool, save: @escaping (String, AIJobSchedule, Bool, Bool) throws -> Void,
          cancel: @escaping () -> Void) {
-        self.job = job; self.now = now; self.save = save; self.cancel = cancel
+        self.job = job; self.now = now; self.compact = compact; self.save = save; self.cancel = cancel
         let zone = job?.schedule.timeZoneID ?? TimeZone.current.identifier
         timeZoneID = zone
         var cal = Calendar(identifier: .gregorian); cal.timeZone = TimeZone(identifier: zone) ?? .current
@@ -173,20 +177,24 @@ private struct AIJobEditor: View {
                 Spacer()
                 Picker("重复", selection: $frequency) {
                     ForEach(AIJobSchedule.Frequency.allCases) { Text($0.title).tag($0) }
-                }.labelsHidden().frame(width: 180)
+                }.labelsHidden().frame(width: compact ? 132 : 160)
             }
-            HStack {
+            let timeLayout = compact ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
+                : AnyLayout(HStackLayout())
+            timeLayout {
                 Text("执行时间").font(WFType.controlLabelStrong)
-                Spacer()
-                if frequency == .weekly {
-                    Picker("星期", selection: $weekday) {
-                        ForEach(1...7, id: \.self) { Text(["周日", "周一", "周二", "周三", "周四", "周五", "周六"][$0 - 1]).tag($0) }
-                    }.labelsHidden().frame(width: 90)
+                if !compact { Spacer() }
+                HStack {
+                    if frequency == .weekly {
+                        Picker("星期", selection: $weekday) {
+                            ForEach(1...7, id: \.self) { Text(["周日", "周一", "周二", "周三", "周四", "周五", "周六"][$0 - 1]).tag($0) }
+                        }.labelsHidden().frame(width: 90)
+                    }
+                    DatePicker("执行时间", selection: $firstRunAt,
+                        displayedComponents: frequency == .once ? [.date, .hourAndMinute] : [.hourAndMinute])
+                        .labelsHidden().environment(\.timeZone, TimeZone(identifier: timeZoneID) ?? .current)
+                        .fixedSize().accessibilityIdentifier("ai.schedule.time")
                 }
-                DatePicker("执行时间", selection: $firstRunAt,
-                    displayedComponents: frequency == .once ? [.date, .hourAndMinute] : [.hourAndMinute])
-                    .labelsHidden().environment(\.timeZone, TimeZone(identifier: timeZoneID) ?? .current)
-                    .fixedSize().accessibilityIdentifier("ai.schedule.time")
             }
             HStack {
                 Toggle("启用", isOn: $enabled).toggleStyle(.switch)

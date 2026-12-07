@@ -134,7 +134,7 @@ struct FloatingTaskTopBar: View {
             .frame(width: WFMetrics.controlHeight, height: WFMetrics.controlHeight)
             .background {
                 AnchoredPropertyPanel(isPresented: $showPriority,
-                                      width: PopupMetrics.priorityMenuWidth,
+                                      width: PopupMetrics.taskPriorityMenuWidth,
                                       placement: .dropdown,
                                       focusPolicy: .preservePresenter,
                                       title: "优先级") {
@@ -163,7 +163,7 @@ struct FloatingTaskTopBar: View {
             }
         }
         .padding(8)
-        .frame(width: PopupMetrics.priorityMenuWidth)
+        .frame(width: PopupMetrics.taskPriorityMenuWidth)
         .background {
             WFGlassSurface(shape: RoundedRectangle(cornerRadius: PopupMetrics.cornerRadius),
                            fallback: backgroundTheme.popupFill(for: colorScheme))

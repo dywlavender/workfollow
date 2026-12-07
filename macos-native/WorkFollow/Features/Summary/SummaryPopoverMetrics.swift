@@ -3,9 +3,9 @@ import CoreGraphics
 enum SummaryPopoverMetrics {
     static let dateWidth: CGFloat = 240
     static let listWidth: CGFloat = 236
-    static let statusWidth: CGFloat = 188
+    static let statusWidth: CGFloat = 160
     static let moreWidth: CGFloat = 252
-    static let groupingWidth: CGFloat = 188
+    static let groupingWidth: CGFloat = 160
     static let contentWidth: CGFloat = 252
     static let aiOptionWidth: CGFloat = 160
     static let maximumListHeight: CGFloat = 320

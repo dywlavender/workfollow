@@ -82,6 +82,7 @@ struct TaskTagPickerPopover: View {
                             indent: session.query.isEmpty ? CGFloat(workspace.tagDepth(tag)) * 12 : 0) {
                             session.toggle(tag)
                         }
+                        .help(tag)
                         .tagPickerRenderAnchor(.tag(tag))
                     }
                     if !creatableTags.isEmpty {

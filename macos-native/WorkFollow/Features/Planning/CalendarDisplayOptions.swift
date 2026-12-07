@@ -4,10 +4,11 @@ struct CalendarDisplayOptions: View {
     @ObservedObject var settings: PlanningSettingsStore
     let lists: [String]
     let tags: [String]
+    var availableWidth: CGFloat? = nil
     @Environment(\.dismiss) private var dismiss
     var body: some View {
         SheetSettingsPanel(title: "日历显示设置",
-                           width: SheetDialogMetrics.regularWidth,
+                           width: SheetDialogMetrics.fittingWidth(SheetDialogMetrics.regularWidth, available: availableWidth),
                            contentHeight: 520,
                            onDone: { dismiss() }) {
                 VStack(alignment: .leading, spacing: WFSpace.lg) {
@@ -18,21 +19,22 @@ struct CalendarDisplayOptions: View {
                         WFFormToggleRow("显示安排任务面板", isOn: value(\.showArrangePane))
                         WFFormRow("每周开始于") {
                             BusinessPicker("", selection: value(\.firstWeekday), options:
-                                (1...7).map { BusinessChoice($0, CalendarWeekHeaderLabels.all[$0 - 1]) })
+                                (1...7).map { BusinessChoice($0, CalendarWeekHeaderLabels.all[$0 - 1]) },
+                                width: PopupMetrics.menuWidthTight)
                                 .labelsHidden()
                         }
                         WFFormRow("任务颜色") {
                             BusinessPicker("", selection: value(\.colorSource), options:
-                                CalendarColorSource.allCases.map { BusinessChoice($0, $0.label) })
+                                CalendarColorSource.allCases.map { BusinessChoice($0, $0.label) }, width: PopupMetrics.menuWidthTight)
                                 .labelsHidden()
                         }
                         WFFormRow("时间轴缩放") {
                             Slider(value: value(\.hourHeight), in: CalendarDisplaySizing.hourHeightRange, step: 4)
-                                .frame(width: 200)
+                                .frame(maxWidth: 200)
                         }
                         WFFormRow("全天区域高度", showsDivider: false) {
                             Slider(value: value(\.allDayHeight), in: CalendarDisplaySizing.allDayHeightRange, step: 20)
-                                .frame(width: 200)
+                                .frame(maxWidth: 200)
                         }
                     }
                     WFFormSection("清单范围 · 未选择时显示全部") {

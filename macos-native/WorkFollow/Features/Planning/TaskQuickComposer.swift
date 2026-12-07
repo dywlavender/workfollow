@@ -148,7 +148,7 @@ struct TaskQuickComposer: View {
 
             Spacer(minLength: 0)
 
-            BusinessMenu(width: PopupMetrics.priorityMenuWidth, title: "优先级") {
+            BusinessMenu(width: PopupMetrics.taskPriorityMenuWidth, title: "优先级") {
                 priorityItems
             } label: {
                 // 与任务右键菜单同一条规则：有优先级就用实心旗，无优先级才留描边。
@@ -167,20 +167,22 @@ struct TaskQuickComposer: View {
         .frame(height: WFPlanningOverlayMetrics.composerRowHeight)
     }
 
-    /// 第二行：标题输入，高 126。原版是 4 行的输入框但回车即提交，所以这里是
-    /// 单行输入铺在 126 高的槽位里，文字贴左上。占位符与图标走待办框唯一真源
-    /// `QuickAddBarStyle`（日历 / 四象限 / 桌面小组件共用这张卡）。
+    /// 第二行：标题输入，高 126。支持多行自动换行与滚动（笔记划选多行转待办时完整展示），
+    /// 回车仍由 `QuickComposerKeyBridge` 立即提交。占位符与图标走待办框唯一真源
+    /// `QuickAddBarStyle`（日历 / 四象限 / 桌面小组件 / 笔记划词共用这张卡）。
     private var titleField: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        ScrollView {
             TextField("", text: $title, prompt: Text("准备做什么？")
-            .foregroundStyle(QuickAddBarStyle.cardPlaceholderColor))
-            .textFieldStyle(.plain)
-            .font(.system(size: QuickAddBarStyle.cardInputSize))
-            .foregroundStyle(WFColors.overlayText)
-            .focused($titleFocused)
-            .onSubmit(submit)
-            .accessibilityLabel("任务标题")
+                .foregroundStyle(QuickAddBarStyle.cardPlaceholderColor), axis: .vertical)
+                .textFieldStyle(.plain)
+                .font(.system(size: QuickAddBarStyle.cardInputSize))
+                .foregroundStyle(WFColors.overlayText)
+                .focused($titleFocused)
+                .onSubmit(submit)
+                .accessibilityLabel("任务标题")
+                .frame(maxWidth: .infinity, alignment: .topLeading)
         }
+        .compactScrollbars()
         .padding(.horizontal, WFSpace.lg)
         .padding(.vertical, WFSpace.relaxed)
         .frame(height: WFPlanningOverlayMetrics.composerBodyHeight, alignment: .topLeading)
@@ -189,10 +191,11 @@ struct TaskQuickComposer: View {
     /// 第三行：清单胶囊（左）与更多（右），高 42、左右内边距 10。
     private var listRow: some View {
         HStack(spacing: 0) {
-            BusinessMenu(width: PopupMetrics.menuWidthCompact, title: "清单",
+            BusinessMenu(widthRange: (workspace.availableListNames.count > 10 ? 188 : 160)...280, title: "清单",
                          search: workspace.availableListNames.count > 10 ? $listQuery : nil) {
                 ForEach(workspace.availableListNames.filter { listQuery.isEmpty || $0.localizedStandardContains(listQuery) }, id: \.self) { name in
                     BusinessMenuOption(name, selected: name == listName, symbol: "tray") { listName = name; titleFocused = true }
+                        .help(name)
                 }
             } label: {
                 HStack(spacing: WFSpace.sm) {
@@ -200,6 +203,8 @@ struct TaskQuickComposer: View {
                         .font(.system(size: 13))
                         .foregroundStyle(QuickAddBarStyle.iconColor)
                     Text(listName)
+                        .lineLimit(1).truncationMode(.middle)
+                        .frame(maxWidth: 160, alignment: .leading)
                         .font(.system(size: QuickAddBarStyle.cardValueSize,
                                       weight: QuickAddBarStyle.cardValueWeight))
                         .foregroundStyle(WFColors.overlayText)
@@ -365,6 +370,7 @@ private struct QuickComposerKeyBridge: NSViewRepresentable {
         weak var anchorView: NSView?
         private var keyMonitor: Any?
         private var keyWindowObserver: NSObjectProtocol?
+        private var didPlaceInitialCaret = false
 
         init(onSubmit: @escaping () -> Void, restoreFocus: @escaping () -> Void) {
             self.onSubmit = onSubmit
@@ -391,6 +397,12 @@ private struct QuickComposerKeyBridge: NSViewRepresentable {
                     }
                 }
             }
+            if !didPlaceInitialCaret {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, let window = self.anchorView?.window, window.isVisible else { return }
+                    self.collapseSelectionToEnd(in: window)
+                }
+            }
         }
 
         func detach() {
@@ -405,11 +417,32 @@ private struct QuickComposerKeyBridge: NSViewRepresentable {
             guard !hasVisibleChildPopup(window) else { return }
             if !window.isKeyWindow { window.makeKey() }
             if let responder = window.firstResponder as? NSTextView,
-               responder.delegate is NSTextField { return }
+               responder.delegate is NSTextField || responder.isEditable {
+                collapseSelectionToEnd(in: window)
+                return
+            }
             if let root = window.contentView, let field = Self.firstEditableField(in: root) {
                 window.makeFirstResponder(field)
             }
             restoreFocus()
+            collapseSelectionToEnd(in: window)
+            DispatchQueue.main.async { [weak self, weak window] in
+                guard let self, let window, window.isVisible else { return }
+                self.collapseSelectionToEnd(in: window)
+            }
+        }
+
+        @MainActor
+        private func collapseSelectionToEnd(in window: NSWindow) {
+            guard !didPlaceInitialCaret else { return }
+            let editor: NSTextView? = (window.firstResponder as? NSTextView)
+                ?? (window.contentView.flatMap(Self.firstEditableField(in:))?.currentEditor() as? NSTextView)
+            guard let editor, editor.isEditable else { return }
+            didPlaceInitialCaret = true
+            let end = (editor.string as NSString).length
+            let caret = NSRange(location: end, length: 0)
+            editor.setSelectedRange(caret)
+            editor.scrollRangeToVisible(caret)
         }
 
         @MainActor

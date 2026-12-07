@@ -6,10 +6,11 @@ struct PiChatModelButton: View {
     @StateObject private var catalog = PiModelCatalog()
     @State private var query = ""
     var body: some View {
-        BusinessMenu(width: 350, title: "Pi 对话模型", search: catalog.models.count > 8 ? $query : nil) {
+        BusinessMenu(widthRange: (catalog.models.count > 8 ? 240 : 180)...350, title: "Pi 对话模型", search: catalog.models.count > 8 ? $query : nil) {
             BusinessMenuOption("跟随 Pi 默认模型", selected: store.configuration.resolvedMinutesModel.isEmpty) { store.configuration.minutesModel = "" }
             ForEach(catalog.models.filter { $0.supportsText && (query.isEmpty || $0.menuTitle.localizedStandardContains(query)) }) { model in
                 BusinessMenuOption(model.menuTitle, selected: model.id == store.configuration.resolvedMinutesModel) { store.configuration.minutesModel = model.id }
+                    .help(model.menuTitle)
             }
             if let error = catalog.error { Text(error).font(WFType.supporting).padding(10) }
         } label: {

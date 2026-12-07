@@ -174,16 +174,23 @@ final class NotePopoverPolishTests: XCTestCase {
         }
         InspectorPanelTestSupport.settle(window, duration: 0.20)
         let button = try XCTUnwrap(action)
-        try InspectorPanelTestSupport.click(button.bounds, in: button, window: window)
+        let buttonFrame = button.convert(button.bounds.intersection(button.visibleRect), to: nil)
+        try InspectorPanelTestSupport.click(screenFrame: window.convertToScreen(buttonFrame), in: window)
+        let moreMenu = { InspectorPanelTestSupport.visibleWindows(below: window).first { $0.title == "更多笔记操作" } }
+        try await TipTapCompactTestSupport.wait("未打开更多笔记操作菜单") { moreMenu() != nil }
+        try InspectorPanelTestSupport.sendReturn(to: try XCTUnwrap(moreMenu()))
         try await TipTapCompactTestSupport.wait("未打开阅读排版弹框") {
             InspectorPanelTestSupport.visibleWindows(below: window).contains { $0.title == "阅读排版" }
         }
-        if let popover = InspectorPanelTestSupport.visibleWindows(below: window).first?.contentView {
+        let readingPanel = try XCTUnwrap(InspectorPanelTestSupport.visibleWindows(below: window)
+            .first { $0.title == "阅读排版" })
+        XCTAssertEqual(readingPanel.frame.width, 276, accuracy: 1)
+        if let popover = readingPanel.contentView {
             try capture(popover, "10-reading-settings")
         }
 
         let folder = NSHostingView(rootView: NoteFolderEditSheet(folderName: "项目笔记", initialIcon: "folder",
-            initialColorHex: "#0b7bff", onSave: { _, _ in }, onCancel: {}))
+            initialColorHex: "#0b7bff", onSave: { _, _, _ in true }, onCancel: {}))
         folder.frame = CGRect(origin: .zero, size: folder.fittingSize)
         XCTAssertGreaterThanOrEqual(folder.frame.width, 320)
         XCTAssertEqual(DocumentColorPalette.swatches.first(where: { $0.hex == "#0b7bff" })?.name, "蓝色")

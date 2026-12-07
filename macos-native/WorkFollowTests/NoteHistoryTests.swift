@@ -135,7 +135,7 @@ final class NoteHistoryTests: XCTestCase {
         notes.edit(id) { $0.document = NativeDocument(plainText: "周一验收") }
         let host = NSHostingView(rootView: NotesWorkspaceView(notes: notes, navigation: environment.navigation)
             .environmentObject(environment))
-        let window = InspectorPanelTestSupport.ownerWindow(for: host, width: 1180, height: 740)
+        let window = InspectorPanelTestSupport.ownerWindow(for: host, width: 560, height: 740)
         defer {
             if let sheet = window.attachedSheet { window.endSheet(sheet) }
             window.close()
@@ -157,6 +157,7 @@ final class NoteHistoryTests: XCTestCase {
             try await _Concurrency.Task.sleep(for: .milliseconds(30))
         }
         let editor = try XCTUnwrap(preview)
+        XCTAssertLessThanOrEqual(try XCTUnwrap(window.attachedSheet).frame.width, 560)
         XCTAssertFalse(editor.permitsEditing)
         let markdown = try await editor.markdown(for: revision.id)
         XCTAssertTrue(markdown.contains("周五验收"))

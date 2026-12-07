@@ -43,7 +43,7 @@ struct FocusStatisticsPane: View {
                     BusinessPicker("任务", selection: $taskID, options:
                         [BusinessChoice(nil, "全部任务")] + (workspace?.allTasks.filter { !$0.isNoteTask && $0.deletedAt == nil } ?? []).map { task in
                             BusinessChoice(Optional(task.id), task.title.isEmpty ? "未命名任务" : task.title, symbol: "checklist")
-                        }, width: PopupMetrics.relationPickerWidth)
+                        }, widthRange: PopupMetrics.focusTaskMenuWidthRange)
                 }
                 BusinessPicker("关联", selection: $associated, options:
                     [BusinessChoice(0, "全部关联状态"), BusinessChoice(1, "已关联任务"), BusinessChoice(2, "未关联任务")]).frame(maxWidth: 220)

@@ -118,8 +118,8 @@ final class AIScheduledTaskInteractionTests: XCTestCase {
         var anchors: [String: NSView] = [:]
         let host = NSHostingView(rootView: RootShellView(workspace: environment.taskWorkspace, navigation: environment.navigation)
             .environmentObject(environment).environment(\.workflowActionObservation, { anchors[$0] = $1 })
-            .frame(width: 720, height: 740))
-        let window = InspectorPanelTestSupport.ownerWindow(for: host, width: 720, height: 740)
+            .frame(width: 520, height: 740))
+        let window = InspectorPanelTestSupport.ownerWindow(for: host, width: 520, height: 740)
         defer { environment.stopAIScheduler(); window.contentView = nil; window.close() }
         try await wait("narrow history trigger") { anchors["ai.chat.history.toggle"]?.window === window }
         let toggle = try XCTUnwrap(anchors["ai.chat.history.toggle"])
@@ -134,5 +134,6 @@ final class AIScheduledTaskInteractionTests: XCTestCase {
         let view = try XCTUnwrap(anchors["ai.chat.schedules"]), owner = try XCTUnwrap(view.window)
         try InspectorPanelTestSupport.click(view.bounds, in: view, window: owner)
         try await wait("narrow schedule manager") { window.attachedSheet != nil && anchors["ai.schedule.new"]?.window === window.attachedSheet }
+        XCTAssertLessThanOrEqual(try XCTUnwrap(window.attachedSheet).frame.width, 520)
     }
 }

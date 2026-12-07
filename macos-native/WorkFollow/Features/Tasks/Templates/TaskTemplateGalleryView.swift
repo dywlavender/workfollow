@@ -7,6 +7,7 @@ struct TaskTemplateGalleryView: View {
     var title: String
     var kind: TemplateKind
     var builtIns: [TaskTemplate]
+    var availableWidth: CGFloat?
     var onDismiss: () -> Void
     var onApplied: ((UUID) -> Void)? = nil
 
@@ -14,6 +15,7 @@ struct TaskTemplateGalleryView: View {
     @State private var showingManagement = false
     @State private var visibleScreenSize: CGSize?
     @State private var applicationGate = TaskTemplateApplyGate()
+    @FocusState private var searchFocused: Bool
 
     private static let preferredSize = CGSize(width: 720, height: 520)
 
@@ -22,6 +24,7 @@ struct TaskTemplateGalleryView: View {
          title: String,
          kind: TemplateKind = .task,
          builtIns: [TaskTemplate] = BuiltInTaskTemplates.all,
+         availableWidth: CGFloat? = nil,
          onDismiss: @escaping () -> Void,
          onApplied: ((UUID) -> Void)? = nil,
          initialSearchText: String = "") {
@@ -30,6 +33,7 @@ struct TaskTemplateGalleryView: View {
         self.title = title
         self.kind = kind
         self.builtIns = builtIns
+        self.availableWidth = availableWidth
         self.onDismiss = onDismiss
         self.onApplied = onApplied
         _searchText = State(initialValue: initialSearchText)
@@ -51,11 +55,11 @@ struct TaskTemplateGalleryView: View {
     }
 
     private var contentSize: CGSize {
-        guard let visibleScreenSize else { return Self.preferredSize }
-        return CGSize(
-            width: min(Self.preferredSize.width, max(1, visibleScreenSize.width - 40)),
-            height: min(Self.preferredSize.height, max(1, visibleScreenSize.height - 40))
-        )
+        let screenWidth = visibleScreenSize.map { max(1, $0.width - 40) } ?? Self.preferredSize.width
+        let hostWidth = availableWidth.map { max(1, $0 - 24) } ?? Self.preferredSize.width
+        let screenHeight = visibleScreenSize.map { max(1, $0.height - 40) } ?? Self.preferredSize.height
+        return CGSize(width: min(Self.preferredSize.width, screenWidth, hostWidth),
+                      height: min(Self.preferredSize.height, screenHeight))
     }
 
     private var templates: [TaskTemplateCatalogItem] {
@@ -120,7 +124,7 @@ struct TaskTemplateGalleryView: View {
                         .frame(maxWidth: .infinity, minHeight: 360)
                 } else {
                     LazyVGrid(columns: Array(
-                        repeating: GridItem(.flexible(), spacing: 12, alignment: .top), count: 3
+                        repeating: GridItem(.flexible(), spacing: 12, alignment: .top), count: contentSize.width >= 640 ? 3 : contentSize.width >= 420 ? 2 : 1
                     ), alignment: .center, spacing: 12) {
                         ForEach(templates, id: \.template.id) { item in
                             Button {
@@ -155,11 +159,17 @@ struct TaskTemplateGalleryView: View {
             .scrollIndicators(.visible)
             .padding(.top, 18)
 
-            Button("管理模板") {
+            Button {
                 showingManagement = true
+            } label: {
+                Text("管理模板")
+                    .font(WFType.supporting.weight(.medium))
+                    .foregroundStyle(WFColors.accent)
+                    .padding(.horizontal, 12)
+                    .frame(height: 28)
+                    .contentShape(Rectangle())
+                    .rowHoverBackground(selected: false, cornerRadius: 7)
             }
-            .font(WFType.listTitleMedium)
-            .foregroundStyle(WFColors.accent)
             .buttonStyle(.plain)
             .accessibilityIdentifier("task-template-management")
             .background {
@@ -183,8 +193,10 @@ struct TaskTemplateGalleryView: View {
         // 右侧 = 搜索框 + 关闭钮；左槽位补上同样的宽度，标题保持光学居中。
         let closeSlot: CGFloat = 30
         return HStack(spacing: 0) {
-            Color.clear.frame(width: slotWidth + closeSlot, height: 40)
-            Spacer(minLength: 0)
+            if contentSize.width >= 500 {
+                Color.clear.frame(width: slotWidth + closeSlot, height: 40)
+                Spacer(minLength: 0)
+            }
             Text(title)
                 .font(WFType.detailTitle)
                 .lineLimit(1)
@@ -217,23 +229,32 @@ struct TaskTemplateGalleryView: View {
     }
 
     private var searchField: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 6) {
             Image(systemName: "magnifyingglass")
-                .font(.system(size: 16))
-                .foregroundStyle(WFColors.tertiaryText)
+                .font(.system(size: 12.5))
+                .foregroundStyle(searchFocused ? WFColors.accent : WFColors.tertiaryText)
                 .accessibilityHidden(true)
-            TextField("搜索", text: $searchText)
+            TextField("搜索模板", text: $searchText)
                 .textFieldStyle(.plain)
-                .font(WFType.body)
+                .font(.system(size: 12.5))
+                .focused($searchFocused)
                 .accessibilityIdentifier("task-template-search")
+            if !searchText.isEmpty {
+                Button { searchText = "" } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(WFColors.tertiaryText)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("清除搜索")
+            }
         }
-        .padding(.horizontal, 14)
-        .frame(height: 32)
-        .background(WFColors.content)
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .padding(.horizontal, 9)
+        .frame(height: 28)
+        .background(WFColors.fieldFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         .overlay {
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(WFColors.borderStrong, lineWidth: 1)
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(searchFocused ? WFColors.accent.opacity(0.5) : WFColors.border, lineWidth: 1)
         }
     }
 
