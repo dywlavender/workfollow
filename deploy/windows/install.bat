@@ -2,11 +2,6 @@
 setlocal EnableExtensions EnableDelayedExpansion
 cd /d "%~dp0\..\.."
 
-py -3 -c "import sys; assert sys.maxsize > 2**32" >nul 2>&1
-if errorlevel 1 (
-  echo Error: Python 3.12 x64 is required. Install it offline first.
-  exit /b 1
-)
 set "NODE_EXE=runtime\node\node.exe"
 if not exist "%NODE_EXE%" (
   echo Error: bundled Node.js runtime is missing: runtime\node\node.exe. Get the complete release package.
@@ -29,8 +24,37 @@ if exist collaboration\node_modules\@hocuspocus\server\package.json if exist col
   exit /b 1
 )
 
-py -3.12 -m venv .venv
+set "PYTHON_CHECK=import sys, sysconfig; sys.exit(not ((3, 12) <= sys.version_info[:2] < (3, 15) and sysconfig.get_platform() == 'win-amd64'))"
+set "PYTHON_MANAGER_AUTOMATIC_INSTALL=false"
+if exist ".venv\Scripts\python.exe" goto check_venv
+if defined WORKFOLLOW_PYTHON goto use_python_exe
+
+for %%v in (3.14 3.13 3.12) do (
+  py -V:%%v -c "!PYTHON_CHECK!" >nul 2>&1
+  if not errorlevel 1 (
+    py -V:%%v -m venv .venv
+    if errorlevel 1 exit /b 1
+    goto check_venv
+  )
+)
+set "WORKFOLLOW_PYTHON=python.exe"
+
+:use_python_exe
+"!WORKFOLLOW_PYTHON!" -c "!PYTHON_CHECK!" >nul 2>&1
+if errorlevel 1 (
+  echo Error: Python 3.12-3.14 x64 is required. Install a supported version or set WORKFOLLOW_PYTHON to its python.exe.
+  exit /b 1
+)
+"!WORKFOLLOW_PYTHON!" -m venv .venv
 if errorlevel 1 exit /b 1
+
+:check_venv
+.venv\Scripts\python.exe -c "!PYTHON_CHECK!" >nul 2>&1
+if errorlevel 1 (
+  echo Error: The existing .venv needs Python 3.12-3.14 x64. Move it aside and rerun setup.
+  exit /b 1
+)
+.venv\Scripts\python.exe --version
 if exist wheelhouse\*.whl (
   echo Local wheelhouse found. Installing without network.
   .venv\Scripts\python.exe -m pip install --no-index --find-links wheelhouse -r deploy\requirements-offline.txt
@@ -39,9 +63,9 @@ if exist wheelhouse\*.whl (
   .venv\Scripts\python.exe -m pip install -r deploy\requirements-offline.txt
 )
 if errorlevel 1 exit /b 1
-.venv\Scripts\python.exe -c "import fastapi, httpx, mcp, sqlalchemy"
+.venv\Scripts\python.exe -c "import fastapi, httpx, mcp, sqlalchemy, websockets"
 if errorlevel 1 (
-  echo Error: Python dependency verification failed. Check that wheelhouse contains all Windows x64 Python 3.12 wheels.
+  echo Error: Python dependency verification failed. Check that wheelhouse matches the selected Python version and Windows x64.
   exit /b 1
 )
 if not exist data\files mkdir data\files

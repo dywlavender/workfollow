@@ -4,10 +4,19 @@ set -Eeuo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT_DIR"
 
-command -v python3 >/dev/null 2>&1 || {
-  echo "错误：未找到 Python 3.12。请先离线安装 Python 3.12 x86_64。" >&2
-  exit 1
-}
+source "$ROOT_DIR/deploy/python.sh"
+if [ -x .venv/bin/python ]; then
+  workfollow_python_supported .venv/bin/python || {
+    echo "错误：现有 .venv 需要 Python 3.12–3.14。请先移开旧虚拟环境后重新安装。" >&2
+    exit 1
+  }
+else
+  PYTHON_BIN="$(workfollow_find_python)" || {
+    echo "错误：未找到可用的 Python 3.12–3.14。请安装支持的版本，或检查 WORKFOLLOW_PYTHON。" >&2
+    exit 1
+  }
+fi
+
 NODE_BIN="$ROOT_DIR/runtime/node/bin/node"
 [ -x "$NODE_BIN" ] || {
   echo "错误：发布包缺少内置 Node.js 运行时：runtime/node/bin/node。请重新获取完整发布包。" >&2
@@ -19,13 +28,10 @@ NODE_MAJOR="$("$NODE_BIN" -p 'process.versions.node.split(".")[0]')"
   exit 1
 }
 
-PY_VERSION="$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
-[ "$PY_VERSION" = "3.12" ] || {
-  echo "错误：本安装包要求 Python 3.12，当前为 $PY_VERSION。" >&2
-  exit 1
-}
-
-python3 -m venv .venv
+if [ ! -x .venv/bin/python ]; then
+  "$PYTHON_BIN" -m venv .venv
+fi
+.venv/bin/python --version
 if find wheelhouse -maxdepth 1 -type f -name '*.whl' -print -quit 2>/dev/null | grep -q .; then
   echo "检测到 wheelhouse，使用本地依赖包安装。"
   .venv/bin/python -m pip install --no-index --find-links wheelhouse -r deploy/requirements-offline.txt
@@ -33,7 +39,7 @@ else
   echo "未检测到 wheelhouse，在线下载 Python 依赖。"
   .venv/bin/python -m pip install -r deploy/requirements-offline.txt
 fi
-.venv/bin/python -c "import fastapi, httpx, mcp, sqlalchemy" || {
+.venv/bin/python -c "import fastapi, httpx, mcp, sqlalchemy, websockets" || {
   echo "错误：Python 依赖自检失败；请确认 wheelhouse 包含当前平台的完整依赖。" >&2
   exit 1
 }

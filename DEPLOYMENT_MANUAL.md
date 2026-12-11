@@ -7,7 +7,7 @@
 ### Linux
 
 - 64 位 x86_64 Linux
-- Python 3.12
+- Python 3.12、3.13 或 3.14
 - Python venv 和 pip
 - 不需要安装 Node.js 或 npm；发布包内置 Node.js 运行时和协同服务依赖
 - `curl`（启动脚本和验收检查使用）
@@ -23,28 +23,28 @@ python3 -m venv --help
 curl --version
 ```
 
-`uname -m` 应输出 `x86_64`，Python 应为 3.12。Debian/Ubuntu 如果缺少 venv，需安装对应的 `python3.12-venv` 系统包。
+`uname -m` 应输出 `x86_64`。Debian/Ubuntu 如果缺少 venv，需安装与所选 Python 版本对应的 venv 系统包。
 
 Linux 安装包适用于常见的 glibc 发行版，不适用于 ARM64、32 位系统和 Alpine/musl。
 
 ### Windows
 
 - 64 位 Windows 10/11 或 Windows Server
-- Python 3.12 x64
+- Python 3.12、3.13 或 3.14 x64
 - 不需要安装 Node.js 或 npm；发布包内置 Node.js 运行时和协同服务依赖
-- 安装 Python 时启用 `py launcher`，建议同时勾选“Add Python to PATH”
+- 安装 Python 时建议启用 `py launcher` 或将 `python.exe` 加入 PATH
 - `curl.exe`（启动脚本和验收检查使用）
 - 8123、8124 端口未被其他程序占用
 
 在命令提示符中检查：
 
 ```bat
-py -3.12 --version
-py -3.12 -c "import platform; print(platform.architecture())"
+py -0p
+python --version
 curl.exe --version
 ```
 
-输出应显示 Python 3.12 和 64bit。
+有 `py` 或 PATH 上的 `python.exe` 即可。安装脚本会验证实际使用的解释器为受支持的 x64 版本。
 
 ## 二、解压安装包
 
@@ -77,7 +77,7 @@ cd /d C:\WorkFollow
 - `frontend/dist/`：已经构建的前端；
 - `collaboration/node_modules/`：协同服务生产依赖；
 - Linux 包的 `runtime/node/bin/node` 或 Windows 包的 `runtime/node/node.exe`：协同服务运行时；
-- `wheelhouse/`：与目标操作系统及 Python 3.12 匹配的 Python wheel；
+- `wheelhouse/`：与目标操作系统、架构及所选 Python 版本匹配的 wheel；
 - `docs/mcp-integration.md`：Codex、Claude Code 和 WorkBuddy 接入说明。
 
 如果发布包缺少 `wheelhouse`，安装脚本会尝试在线安装 Python 依赖，因此不能再视为完全离线包。内置 Node.js 运行时或协同依赖缺失时，安装脚本会直接停止；目标机不会调用 npm 补装。
@@ -89,7 +89,7 @@ cd /opt/workfollow
 ./deploy/linux/install.sh
 ```
 
-脚本会检查 Python 3.12 和包内 Node.js 运行时、创建 `.venv` 虚拟环境、从 `wheelhouse` 安装 Python 依赖、创建数据目录，并初始化或升级 SQLite 数据库。安装过程不会访问 npm。
+脚本会复用已有的兼容 `.venv`、检查内置 Node.js、安装 Python 依赖，并初始化或升级 SQLite 数据库。首次安装时，可以用 `WORKFOLLOW_PYTHON=python3.13 ./deploy/linux/install.sh` 指定解释器。安装过程不会访问 npm。
 
 ### Windows
 
@@ -97,6 +97,8 @@ cd /opt/workfollow
 cd /d C:\WorkFollow
 deploy\windows\install.bat
 ```
+
+首次安装时，如果要指定解释器，可先执行 `set "WORKFOLLOW_PYTHON=C:\Path\To\python.exe"`。
 
 如果使用内部 PyPI 镜像，先设置镜像地址（仅 Python 依赖需要）：
 
@@ -298,7 +300,7 @@ deploy\windows\backup.bat
 
 ## 九、可选：完全离线安装依赖
 
-如果目标机完全不能联网，需要先在可联网且与目标机同操作系统、同 CPU 架构、同 Python 版本的机器上准备 wheelhouse。Linux 和 Windows 的 Python 包不能混用。
+如果目标机完全不能联网，需要先在可联网且与目标机同操作系统、同 CPU 架构、同 Python 小版本的机器上准备 wheelhouse。Linux 和 Windows 的 Python 包不能混用。以下以 3.12 为例，部署 3.13 或 3.14 时替换命令里的版本；若同一发布包要离线支持多个版本，可把各版本所需的 wheel 放在对应平台的同一个目录。
 
 Linux 联网机：
 
@@ -353,9 +355,9 @@ docs/mcp-integration.md
 
 ## 十、常见问题
 
-- Python 版本错误：安装 Python 3.12 x64，不要使用 3.11、3.13 或 32 位 Python。
+- Python 版本错误：使用 Python 3.12、3.13 或 3.14 x64。若提示现有 `.venv` 不兼容，先移开它再运行安装脚本。
 - 离线安装仍尝试联网：发布包没有包含对应平台的 `wheelhouse`，重新制作完整发布包。
-- `No matching distribution found`：wheelhouse 与目标操作系统、CPU 架构或 Python 3.12 不匹配。
+- `No matching distribution found`：检查 wheelhouse 与目标操作系统、CPU 架构及所选 Python 小版本是否匹配。
 - 提示内置 Node.js 缺失：发布包制作或解压不完整；重新生成并完整解压发布包，不需要在目标机安装 Node.js。
 - MCP Server 提示缺少模块：确认 `deploy/requirements-offline.txt` 包含并已安装 `httpx` 和 `mcp`，再执行第六节依赖自检。
 - 页面无法访问：检查服务状态、8123 端口、防火墙和日志。

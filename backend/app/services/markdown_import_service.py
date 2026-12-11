@@ -303,10 +303,12 @@ def _fallback_title(filename: str) -> str:
     return stem or "未命名笔记"
 
 
-def parse_markdown(markdown: str, filename: str) -> tuple[dict[str, Any], str]:
+def parse_markdown(markdown: str, filename: str, *, allow_images: bool = True) -> tuple[dict[str, Any], str]:
     body, front_matter_title = _strip_front_matter(markdown.lstrip("\ufeff"))
     try:
         parser = MarkdownIt("default", {"html": False, "linkify": False, "typographer": False})
+        if not allow_images:
+            parser.disable("image")
         tokens = parser.parse(body)
         content, _ = _parse_blocks(tokens)
     except Exception as exc:  # pragma: no cover - parser internals vary by dependency version

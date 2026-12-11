@@ -9,6 +9,7 @@ from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.router import api_router
+from app.api.routes import dsh_proxy
 from app.core.config import get_settings
 from app.db.session import SessionLocal
 from app.models.agent_action import AgentActionLog
@@ -129,6 +130,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 app.include_router(api_router, prefix="/api")
+app.include_router(dsh_proxy.proxy_router)
 
 
 # Production/offline deployments ship the pre-built Vue application in
@@ -140,7 +142,7 @@ FRONTEND_DIST = Path(__file__).resolve().parents[2] / "frontend" / "dist"
 
 @app.get("/{full_path:path}", include_in_schema=False)
 def serve_frontend(full_path: str) -> FileResponse:
-    if full_path == "api" or full_path.startswith("api/"):
+    if full_path == "api" or full_path.startswith("api/") or full_path == "dsh" or full_path.startswith("dsh/"):
         raise HTTPException(status_code=404, detail="Not Found")
 
     index_file = FRONTEND_DIST / "index.html"

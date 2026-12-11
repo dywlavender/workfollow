@@ -44,6 +44,12 @@ class Settings(BaseSettings):
     database_pool_size: int = 15
     database_max_overflow: int = 10
     database_pool_pre_ping: bool = True
+    # Optional official DeepSeek Harness Web reverse-proxy integration.
+    # When ``dsh_web_url`` is empty, the assistant entry stays hidden.
+    dsh_web_url: str = ""
+    dsh_internal_token: str = ""
+    dsh_environments: list[str] = ["SITA", "SITB", "SITC", "UAT"]
+    dsh_default_open_all_envs: bool = True
 
     model_config = SettingsConfigDict(
         env_file=(PROJECT_DIR / ".env", BACKEND_DIR / ".env"),
@@ -51,9 +57,13 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    @field_validator("cors_origins", mode="before")
+    @property
+    def dsh_enabled(self) -> bool:
+        return bool(self.dsh_web_url.strip())
+
+    @field_validator("cors_origins", "dsh_environments", mode="before")
     @classmethod
-    def parse_cors_origins(cls, value: object) -> object:
+    def parse_csv_list(cls, value: object) -> object:
         if isinstance(value, str) and not value.startswith("["):
             return [origin.strip() for origin in value.split(",") if origin.strip()]
         return value

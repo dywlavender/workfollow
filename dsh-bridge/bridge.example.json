@@ -1,0 +1,25 @@
+{
+  "bind_host": "127.0.0.1",
+  "port": 3089,
+  "public_url": "http://127.0.0.1:8123/dsh/",
+  "trusted_hosts": ["127.0.0.1:8123"],
+  "dsh_bin": "",
+  "internal_token": "REPLACE_WITH_LONG_RANDOM_SECRET",
+  "allowed_client_ips": ["127.0.0.1", "::1"],
+  "root_as_owner": true,
+  "custom_skill_dirs": [],
+  "user_files_ttl_days": 7,
+  "limits": {
+    "max_concurrent": 3,
+    "admin_reserved_concurrent": 1,
+    "max_per_user": 1,
+    "max_queue_size": 10,
+    "queue_wait_timeout_ms": 120000
+  },
+  "environments": {
+    "SITA": { "label": "SITA", "path": "D:/kb-workspaces/SITA" },
+    "SITB": { "label": "SITB", "path": "D:/kb-workspaces/SITB" },
+    "SITC": { "label": "SITC", "path": "D:/kb-workspaces/SITC" },
+    "UAT":  { "label": "UAT",  "path": "D:/kb-workspaces/UAT" }
+  }
+}

@@ -1,0 +1,177 @@
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+from sqlalchemy import select
+
+from app.core.config import Settings, get_settings
+from app.main import app
+from app.models.audit import AuditLog
+from app.models.auth import SystemRole, User, UserStatus
+from app.models.dsh_grant import DshTeamEnvironmentGrant
+from app.models.notification import ExternalNotificationDelivery, Notification, NotificationType
+from app.models.team import Team, TeamMember, TeamMemberRole, TeamMemberStatus, TeamStatus
+from app.models.team_note import TeamNote, TeamNoteCategory, TeamNoteVersion
+from app.services import external_notification_service, notification_dispatcher
+
+
+REPORT = "/api/dsh/reports/publish"
+TOKEN = "synthetic-review-token"
+HEADERS = {"X-WF-Internal-Token": TOKEN}
+PAYLOAD = {
+    "env_code": "SITA", "branch": "SITA", "base_commit": "initial", "head_commit": "updated",
+    "title": "SITA 夜间评审", "summary": "新增 1 个提交，未发现问题。",
+    "markdown": "## 变更概览\n\n- 已检查示例变更。\n\n![忽略外部图片](https://example.test/fixture.png)",
+    "tags": ["代码评审", "SITA"], "idempotency_key": "synthetic-review-1",
+}
+
+
+@pytest.fixture
+def dsh_settings(monkeypatch):
+    settings = Settings(
+        _env_file=None, dsh_web_url="http://localhost:3089", dsh_internal_token=TOKEN,
+        server_url="https://workfollow.example.test", notification_http_url="https://receiver.example.test/notify",
+    )
+    monkeypatch.setitem(app.dependency_overrides, get_settings, lambda: settings)
+    return settings
+
+
+@pytest.fixture
+def review_teams(db, user_id):
+    root = User(id="root", username="review-admin", nickname="发布管理员", password_hash="unused", system_role=SystemRole.ROOT)
+    bob = User(id="bob", username="review-bob", nickname="Bob", password_hash="unused")
+    disabled = User(id="disabled", username="review-disabled", nickname="停用成员", password_hash="unused", status=UserStatus.DISABLED)
+    removed = User(id="removed", username="review-removed", nickname="退出成员", password_hash="unused")
+    db.add_all([root, bob, disabled, removed])
+    db.flush()
+    db.add_all([
+        Team(id="a", owner_id=root.id, name="团队 A"),
+        Team(id="b", owner_id=bob.id, name="团队 B"),
+        Team(id="c", owner_id=bob.id, name="团队 C"),
+        Team(id="deleted", owner_id=root.id, name="已删除", status=TeamStatus.DELETED),
+    ])
+    db.flush()
+    db.add_all([
+        TeamMember(team_id="a", user_id=root.id, role=TeamMemberRole.OWNER),
+        TeamMember(team_id="a", user_id=user_id, role=TeamMemberRole.MEMBER),
+        TeamMember(team_id="a", user_id=disabled.id, role=TeamMemberRole.MEMBER),
+        TeamMember(team_id="a", user_id=removed.id, role=TeamMemberRole.MEMBER, status=TeamMemberStatus.REMOVED),
+        TeamMember(team_id="b", user_id=bob.id, role=TeamMemberRole.OWNER),
+        TeamMember(team_id="b", user_id=user_id, role=TeamMemberRole.MEMBER),
+        TeamMember(team_id="c", user_id=bob.id, role=TeamMemberRole.OWNER),
+        DshTeamEnvironmentGrant(team_id="a", env_code="SITA"),
+        DshTeamEnvironmentGrant(team_id="b", env_code="SITA"),
+        DshTeamEnvironmentGrant(team_id="b", env_code="SITB"),
+        DshTeamEnvironmentGrant(team_id="deleted", env_code="SITA"),
+    ])
+    db.commit()
+
+
+def test_report_requires_enabled_dsh_and_internal_token(unauthed_client, dsh_settings):
+    dsh_settings.dsh_web_url = ""
+    assert unauthed_client.post(REPORT, json=PAYLOAD, headers=HEADERS).status_code == 404
+    dsh_settings.dsh_web_url = "http://localhost:3089"
+    assert unauthed_client.post(REPORT, json=PAYLOAD).status_code == 401
+    assert unauthed_client.post(REPORT, json=PAYLOAD, headers={"X-WF-Internal-Token": "wrong"}).status_code == 401
+    assert unauthed_client.post(REPORT, json={**PAYLOAD, "extra": 1}, headers=HEADERS).status_code == 422
+
+
+def test_report_publishes_once_per_granted_team_and_notifies_active_members(client, db, dsh_settings, review_teams):
+    created = client.post(REPORT, json=PAYLOAD, headers=HEADERS)
+    assert created.status_code == 200, created.text
+    published = created.json()["published"]
+    assert [(item["team_id"], item["in_app_count"], item["external_count"]) for item in published] == [
+        ("a", 2, 2), ("b", 2, 2),
+    ]
+    assert all(item["notified"] for item in published)
+    retried = client.post(REPORT, json=PAYLOAD, headers=HEADERS)
+    assert [(r["note_id"], r["deduplicated"], r["external_count"]) for r in retried.json()["published"]] == [
+        (item["note_id"], True, 0) for item in published
+    ]
+    for item in published:
+        link = urlsplit(item["knowledge_url"])
+        assert (link.netloc, link.path) == ("workfollow.example.test", "/notes")
+        query = parse_qs(link.query)
+        assert query == {"view": ["knowledge"], "knowledge": [item["note_id"]], "teamId": [item["team_id"]]}
+        assert client.get(f"/api/team/knowledge/{item['note_id']}", params={"teamId": item["team_id"]}).status_code == 200
+    assert client.get(f"/api/team/knowledge/{published[0]['note_id']}", params={"teamId": "b"}).status_code == 404
+    assert client.get(f"/api/team/knowledge/{published[0]['note_id']}", params={"teamId": "c"}).status_code == 404
+    notes = db.scalars(select(TeamNote).order_by(TeamNote.team_id)).all()
+    assert [(note.team_id, note.created_by_id, note.title) for note in notes] == [
+        ("a", "root", PAYLOAD["title"]), ("b", "root", PAYLOAD["title"]),
+    ]
+    assert [node["type"] for node in notes[0].content_json["content"]] == ["heading", "bulletList", "paragraph"]
+    assert len(db.scalars(select(TeamNoteVersion)).all()) == 2
+    assert db.scalars(select(TeamNoteCategory.name)).all() == ["每日代码评审"] * 2
+    rows = db.scalars(select(ExternalNotificationDelivery)).all()
+    assert {(row.data_json["teamId"], row.username) for row in rows} == {
+        ("a", "tester"), ("a", "review-admin"), ("b", "tester"), ("b", "review-bob"),
+    }
+    for row in rows:
+        assert row.notification_type == NotificationType.CODE_REVIEW_REPORT
+        url = row.data_json["url"]
+        query = parse_qs(urlsplit(external_notification_service._external_url(
+            dsh_settings.notification_http_url, row.username, row.message, url,
+        )).query)
+        assert query == {"userIds": [row.username], "msg": [row.message], "url": [url]}
+        assert PAYLOAD["summary"].rstrip("。") in row.message and url in row.message
+    assert len(db.scalars(select(Notification).where(Notification.type == NotificationType.CODE_REVIEW_REPORT)).all()) == 4
+
+
+def test_normal_patrol_is_archived_without_any_notifications(unauthed_client, db, dsh_settings, review_teams):
+    report = {**PAYLOAD, "notify_members": False, "category_name": "每日质量巡检"}
+    response = unauthed_client.post(REPORT, json=report, headers=HEADERS)
+    assert response.status_code == 200, response.text
+    published = response.json()["published"]
+    assert [(row["team_id"], row["in_app_count"], row["external_count"], row["notified"]) for row in published] == [
+        ("a", 0, 0, False), ("b", 0, 0, False),
+    ]
+    assert db.scalars(select(TeamNoteCategory.name)).all() == ["每日质量巡检"] * 2
+    assert len(db.scalars(select(TeamNote)).all()) == 2
+    logs = db.scalars(select(AuditLog).where(AuditLog.action == "DSH_CODE_REVIEW_PUBLISHED")).all()
+    assert len(logs) == 2 and all(row.metadata_json["notify_members"] is False for row in logs)
+
+    retried = unauthed_client.post(REPORT, json={**report, "notify_members": True}, headers=HEADERS)
+    assert [(row["note_id"], row["deduplicated"], row["notified"]) for row in retried.json()["published"]] == [
+        (row["note_id"], True, False) for row in published
+    ]
+    assert db.scalars(select(Notification).where(Notification.type == NotificationType.CODE_REVIEW_REPORT)).all() == []
+    assert db.scalars(select(ExternalNotificationDelivery)).all() == []
+
+
+def test_explicit_teams_use_active_owner_and_survive_retry_without_external_channel(
+    unauthed_client, db, dsh_settings, review_teams
+):
+    dsh_settings.notification_http_url = ""
+    db.get(User, "root").status = UserStatus.DISABLED
+    db.commit()
+    explicit = {**PAYLOAD, "team_ids": ["c", "deleted", "unknown", "c"]}
+    created = unauthed_client.post(REPORT, json=explicit, headers=HEADERS)
+    assert created.status_code == 200, created.text
+    [report] = created.json()["published"]
+    assert (report["team_id"], report["in_app_count"], report["external_count"]) == ("c", 1, 0)
+    [note] = db.scalars(select(TeamNote)).all()
+    assert note.created_by_id == "bob"
+    [retried] = unauthed_client.post(REPORT, json=explicit, headers=HEADERS).json()["published"]
+    assert retried["deduplicated"] and retried["note_id"] == report["note_id"]
+    assert unauthed_client.post(REPORT, json={**PAYLOAD, "team_ids": ["deleted"]}, headers=HEADERS).status_code == 422
+    skipped = unauthed_client.post(REPORT, json={**PAYLOAD, "env_code": "UAT"}, headers=HEADERS).json()
+    assert skipped["published"] == [] and skipped["skipped_reason"] == "no_target_teams"
+
+
+def test_report_rolls_back_note_and_queues_together(unauthed_client, db, dsh_settings, review_teams, monkeypatch):
+    original = notification_dispatcher.dispatch_event
+
+    def fail_second_team(session, **kwargs):
+        if kwargs["data_json"]["teamId"] == "b":
+            from fastapi import HTTPException
+
+            raise HTTPException(status_code=503, detail="synthetic queue failure")
+        return original(session, **kwargs)
+
+    monkeypatch.setattr(notification_dispatcher, "dispatch_event", fail_second_team)
+    assert unauthed_client.post(REPORT, json=PAYLOAD, headers=HEADERS).status_code == 503
+    assert db.scalars(select(TeamNote)).all() == []
+    assert db.scalars(select(TeamNoteCategory)).all() == []
+    assert db.scalars(select(ExternalNotificationDelivery)).all() == []
+    monkeypatch.setattr(notification_dispatcher, "dispatch_event", original)
+    assert len(unauthed_client.post(REPORT, json=PAYLOAD, headers=HEADERS).json()["published"]) == 2

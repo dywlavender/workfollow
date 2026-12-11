@@ -43,6 +43,10 @@ export default defineConfig(() => {
       port: 5173,
       proxy: {
         '/api': `http://127.0.0.1:${backendPort}`,
+        '/dsh': {
+          target: `http://127.0.0.1:${backendPort}`,
+          ws: true,
+        },
         '/collaboration': {
           target: `ws://127.0.0.1:${collaborationPort}`,
           ws: true,

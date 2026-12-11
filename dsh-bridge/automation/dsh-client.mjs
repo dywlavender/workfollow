@@ -1,0 +1,135 @@
+import { randomUUID } from 'node:crypto'
+import { dirname, resolve } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
+import { isSameOrInsideReal, readJson } from './config.mjs'
+
+export async function postJson(url, body, headers, signal, service) {
+  let response
+  try {
+    response = await fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...headers },
+      body: JSON.stringify(body),
+      redirect: 'error',
+      signal,
+    })
+  } catch {
+    throw new Error(signal.aborted ? `${service} 请求超时` : `无法连接 ${service}`)
+  }
+  if (!response.ok) throw new Error(`${service} 返回 HTTP ${response.status}`)
+  try {
+    return { status: response.status, body: await response.json() }
+  } catch {
+    throw new Error(`${service} 返回了无效的 JSON`)
+  }
+}
+
+export function loadBridge(config) {
+  const bridge = readJson(config.bridgePath)
+  const internalToken = bridge.internal_token
+  if (typeof internalToken !== 'string' || internalToken.length < 16 || internalToken.startsWith('REPLACE_')) {
+    throw new Error('请配置 bridge.json 的 internal_token')
+  }
+  return { bridge, internalToken }
+}
+
+function selectModel(catalog, preferred) {
+  const models = catalog.groups
+    .filter((group) => catalog.routableProviders.includes(group.id))
+    .flatMap((group) => group.models.map((model) => ({ provider: group.id, model: model.id })))
+  if (preferred) {
+    const matches = models.filter(({ provider, model }) => preferred === model || preferred === `${provider}/${model}`)
+    if (matches.length !== 1) throw new Error('DSH preferred_model 未配置或不唯一，请填写「提供方/模型」')
+    return matches[0]
+  }
+  const defaultModel = catalog.default
+  if (models.some(({ provider, model }) => provider === defaultModel.provider && model === defaultModel.model)) {
+    return defaultModel
+  }
+  if (!models.length) throw new Error('DSH 没有可用模型，请在助手管理中配置模型')
+  return models[0]
+}
+
+function readTurn(page) {
+  const events = page.records.map((record) => record.event)
+  const end = events.findLast((event) => event.type === 'turn/end')
+  if (!end) return null
+  if (end.data.reason.kind !== 'completed') throw new Error('DSH 评审没有正常完成')
+  const finalMessage = events
+    .filter((event) => event.type === 'assistant/message' && event.data.turn === end.data.turn && !event.data.interrupted)
+    .map((event) => event.data.message.content.filter((part) => part.type === 'text').map((part) => part.text).join('').trim())
+    .findLast(Boolean)
+  if (!finalMessage) throw new Error('DSH 未返回评审正文')
+  return finalMessage
+}
+
+export function resolveEnvironmentRoot(config, bridge, envCode) {
+  const configuredPath = bridge.environments?.[envCode]?.path
+  if (!configuredPath || typeof configuredPath !== 'string') return null
+  return resolve(dirname(config.bridgePath), configuredPath)
+}
+
+export async function reviewWithDsh(config, targetOrGroup, prompt, { bridge, internalToken }, pollMs = 1000) {
+  const envCode = targetOrGroup.envCode
+  const targets = Array.isArray(targetOrGroup.targets) ? targetOrGroup.targets : [targetOrGroup]
+  const envRoot = resolveEnvironmentRoot(config, bridge, envCode)
+  if (!envRoot || targets.some((item) => !isSameOrInsideReal(item.path, envRoot))) {
+    throw new Error('Git 镜像目录必须与 DSH 代码环境目录一致或位于其内部')
+  }
+  const headers = {
+    'x-wf-internal-token': internalToken,
+    'x-wf-user-id': config.review.reviewerId,
+    'x-wf-user-role': 'USER',
+    'x-wf-allowed-envs': envCode,
+    'x-wf-automation': 'code-review',
+  }
+  const timeout = AbortSignal.timeout(config.review.timeoutMs)
+  const call = async (method, request, signal = timeout) => {
+    const rpcId = randomUUID()
+    const { body } = await postJson(`${config.dshUrl}/api/${method}`, {
+      type: 'client-request',
+      rpcId,
+      method,
+      payload: { args: request ? { request } : {} },
+    }, headers, signal, `DSH ${method}`)
+    if (body?.type !== 'server-response' || body.rpcId !== rpcId || body.result?.ok !== true) {
+      const code = body?.result?.error?.code
+      const detail = typeof code === 'string' && /^[a-zA-Z0-9_/.-]{1,80}$/.test(code) ? `（${code}）` : ''
+      throw new Error(`DSH ${method} 调用失败${detail}`)
+    }
+    return body.result.value
+  }
+  const model = selectModel(await call('session/modelCatalog'), config.review.preferredModel)
+  const { sessionId } = await call('session/create', {
+    cwd: envRoot, agentPreset: 'workfollow-code-review',
+  })
+  const { skills } = await call('skills/list', { sessionId })
+  if (!skills.some((skill) => skill.name === 'knowledge-code-review' && skill.modelInvocable)) {
+    throw new Error('当前 DSH 会话未加载可用的 knowledge-code-review Skill')
+  }
+  await call('session/selectModel', { ...model, sessionId })
+  try {
+    const receipt = await call('session/prompt', {
+      sessionId,
+      requestId: randomUUID(),
+      mode: 'queue',
+      content: [{ type: 'text', text: prompt }],
+    })
+    if (receipt.accepted !== true) throw new Error('DSH 没有接受评审请求')
+    const address = { kind: 'session', sessionId }
+    while (!timeout.aborted) {
+      const page = await call('session/page', { address, maxMessages: 15 })
+      const text = readTurn(page)
+      if (text) return text
+      await sleep(pollMs, undefined, { signal: timeout })
+    }
+    throw new Error('DSH 评审超时')
+  } catch (error) {
+    try {
+      await call('session/cancel', { sessionId }, AbortSignal.timeout(5000))
+    } catch {
+      if (timeout.aborted) throw new Error('DSH 评审超时，取消请求未确认')
+    }
+    throw timeout.aborted ? new Error('DSH 评审超时，已请求取消') : error
+  }
+}

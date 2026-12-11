@@ -41,14 +41,18 @@ async function read(notification: Notification) {
       await markNotificationRead(notification.id)
       notification.readAt = new Date().toISOString()
     }
+    const teamNoteId = typeof notification.dataJson.teamNoteId === 'string' ? notification.dataJson.teamNoteId : null
+    const teamId = typeof notification.dataJson.teamId === 'string' ? notification.dataJson.teamId : null
+    if (notification.type === 'CODE_REVIEW_REPORT' && teamNoteId && teamId) {
+      await router.push({ path: '/notes', query: { view: 'knowledge', knowledge: teamNoteId, teamId } })
+      return
+    }
     const taskId = typeof notification.dataJson.taskId === 'string'
       ? notification.dataJson.taskId
       : typeof notification.dataJson.teamTaskId === 'string' ? notification.dataJson.teamTaskId : null
     if (taskId) await router.push({ path: '/todos', query: { view: 'assigned-to-me', todo: taskId } })
-    const teamNoteId = typeof notification.dataJson.teamNoteId === 'string' ? notification.dataJson.teamNoteId : null
     const submissionId = typeof notification.dataJson.submissionId === 'string' ? notification.dataJson.submissionId : null
     if (submissionId) {
-      const teamId = typeof notification.dataJson.teamId === 'string' ? notification.dataJson.teamId : null
       if (teamId) workspace.selectTeam(teamId)
       if (notification.type === 'TEAM_NOTE_APPROVED' && teamNoteId) {
         await router.push({ path: '/notes', query: { view: 'knowledge', knowledge: teamNoteId } })
@@ -122,7 +126,11 @@ onActivated(() => {
       <section class="notification-list card" :class="{ 'is-refreshing': loading }" :aria-busy="loading">
         <article v-for="notification in notifications" :key="notification.id" class="notification-row" :class="{ unread: !notification.readAt, actionable: notification.dataJson.taskId || notification.dataJson.teamTaskId || notification.dataJson.submissionId || notification.dataJson.teamNoteId }" tabindex="0" @click="read(notification)" @keydown.enter="read(notification)">
           <span class="notification-icon"><IconBell :size="16" /></span>
-          <div><strong>{{ notification.title }}</strong><p>{{ notification.body }}</p><time>{{ formatTime(notification.createdAt) }}</time></div>
+          <div>
+            <strong>{{ notification.title }}</strong>
+            <p><template v-if="notification.type === 'CODE_REVIEW_REPORT' && typeof notification.dataJson.teamName === 'string'">{{ notification.dataJson.teamName }} · </template>{{ notification.body }}</p>
+            <time>{{ formatTime(notification.createdAt) }}</time>
+          </div>
           <span v-if="!notification.readAt" class="notification-unread-dot" aria-label="未读" />
           <button class="notification-delete" type="button" aria-label="删除通知" title="删除通知" @click.stop="remove(notification)"><IconTrash :size="15" /></button>
         </article>

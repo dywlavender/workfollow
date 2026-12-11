@@ -1,0 +1,170 @@
+from __future__ import annotations
+
+import json
+
+import httpx
+
+from app.api.routes import dsh_proxy
+from app.api.routes.dsh_proxy import _build_bridge_headers, resolve_allowed_envs
+from app.core.config import Settings, get_settings
+from app.main import app
+from app.models.auth import SystemRole, User, UserStatus
+from app.models.dsh_grant import DshTeamEnvironmentGrant
+from app.models.team import Team, TeamMember, TeamMemberRole, TeamMemberStatus, TeamStatus
+
+
+def test_build_bridge_headers_strips_spoofed_and_cookie_headers() -> None:
+    user = User(id="user-1", username="alice", nickname="Alice", password_hash="x", system_role=SystemRole.NORMAL, status=UserStatus.ACTIVE)
+    settings = Settings(dsh_web_url="http://127.0.0.1:3089", dsh_internal_token="secret-token-12345678")
+    incoming = [
+        ("Host", "127.0.0.1:5173"),
+        ("Origin", "http://127.0.0.1:5173"),
+        ("Cookie", "workfollow_session=private-cookie"),
+        ("Authorization", "Bearer wf_secret"),
+        ("X-WF-User-Role", "ROOT"),
+        ("X-WF-Allowed-Envs", "SITA,SITB,SITC,UAT"),
+        ("X-WF-Internal-Token", "forged"),
+        ("Content-Type", "application/json"),
+    ]
+    headers = _build_bridge_headers(incoming, user, ["SITA"], settings)
+    assert "Cookie" not in headers and "cookie" not in headers
+    assert "Authorization" not in headers
+    assert "Host" not in headers and "Origin" not in headers
+    assert headers["Content-Type"] == "application/json"
+    assert headers["X-WF-Internal-Token"] == "secret-token-12345678"
+    assert headers["X-WF-User-Id"] == "user-1"
+    assert headers["X-WF-User-Role"] == "NORMAL"
+    assert headers["X-WF-Allowed-Envs"] == "SITA"
+
+
+def test_resolve_allowed_envs_respects_team_grants_and_revocation(db) -> None:
+    settings = Settings(
+        dsh_web_url="http://127.0.0.1:3089",
+        dsh_internal_token="secret-token-12345678",
+        dsh_environments=["SITA", "SITB", "SITC", "UAT"],
+        dsh_default_open_all_envs=True,
+    )
+    root = User(id="root-1", username="root_u", nickname="Root", password_hash="x", system_role=SystemRole.ROOT, status=UserStatus.ACTIVE)
+    alice = User(id="alice-1", username="alice_u", nickname="Alice", password_hash="x", system_role=SystemRole.NORMAL, status=UserStatus.ACTIVE)
+    bob = User(id="bob-1", username="bob_u", nickname="Bob", password_hash="x", system_role=SystemRole.NORMAL, status=UserStatus.ACTIVE)
+    team_a = Team(id="team-a", name="Team A", owner_id=root.id, status=TeamStatus.ACTIVE)
+    db.add_all([root, alice, bob, team_a])
+    db.flush()
+    membership = TeamMember(team_id=team_a.id, user_id=alice.id, role=TeamMemberRole.MEMBER, status=TeamMemberStatus.ACTIVE)
+    db.add(membership)
+    db.commit()
+
+    # Before any grant exists, default_open_all_envs opens all configured environments.
+    assert resolve_allowed_envs(alice, db, settings) == ["SITA", "SITB", "SITC", "UAT"]
+    assert resolve_allowed_envs(bob, db, settings) == ["SITA", "SITB", "SITC", "UAT"]
+
+    # Once a grant is configured for Team A -> SITA only:
+    db.add(DshTeamEnvironmentGrant(team_id=team_a.id, env_code="SITA", created_by=root.id))
+    db.commit()
+    assert resolve_allowed_envs(root, db, settings) == ["SITA", "SITB", "SITC", "UAT"]
+    assert resolve_allowed_envs(alice, db, settings) == ["SITA"]
+    assert resolve_allowed_envs(bob, db, settings) == []
+
+    # After removing Alice from Team A, Alice immediately loses access.
+    membership.status = TeamMemberStatus.REMOVED
+    db.commit()
+    assert resolve_allowed_envs(alice, db, settings) == []
+
+
+def test_dsh_disabled_returns_disabled_status_and_404_proxy(client) -> None:
+    resp = client.get("/api/dsh/status")
+    assert resp.status_code == 200
+    assert resp.json()["enabled"] is False
+    assert client.get("/api/dsh/grants").status_code == 404
+    assert client.get("/dsh/").status_code == 404
+
+
+def mock_bridge(monkeypatch, handle):
+    settings = get_settings().model_copy(update={
+        "dsh_web_url": "http://127.0.0.1:3089",
+        "dsh_internal_token": "test-internal-only-token",
+        "dsh_environments": ["SITA", "UAT"],
+    })
+    monkeypatch.setitem(app.dependency_overrides, get_settings, lambda: settings)
+    async_client = httpx.AsyncClient
+    monkeypatch.setattr(dsh_proxy.httpx, "AsyncClient", lambda **options: async_client(
+        transport=httpx.MockTransport(handle), **options,
+    ))
+
+
+def test_dsh_status_and_limits_show_active_and_fifo_names_without_private_fields(client, db, user_id, monkeypatch):
+    me = db.get(User, user_id)
+    me.system_role = SystemRole.ROOT
+    db.add(User(id="other", username="worker", nickname=" ", password_hash="fixture"))
+    db.commit()
+    mock_bridge(monkeypatch, lambda _: httpx.Response(200, json={
+        "limits": {"max_concurrent": 3, "admin_reserved_concurrent": 1},
+        "load": {
+            "running": 2, "queued": 1,
+            "standard_running": 2, "standard_queued": 1, "admin_running": 1, "admin_queued": 0,
+            "active_users": [
+                {"user_id": user_id, "env_code": "SITA", "kind": "user", "count": 1, "title": "private", "pool": "admin"},
+                {"user_id": "other", "env_code": "UAT", "kind": "user", "count": 1},
+                {"user_id": "__schedule__", "env_code": "SITA", "kind": "schedule", "count": 1},
+            ],
+            "queued_users": [{"user_id": "unknown", "kind": "user", "count": 1}],
+        },
+    }))
+    for path in ("/api/dsh/status", "/api/dsh/limits"):
+        response = client.get(path)
+        assert response.status_code == 200
+        assert response.json()["limits"]["admin_reserved_concurrent"] == 1
+        load = response.json()["load"]
+        assert (load["running"], load["queued"]) == (load["standard_running"], load["standard_queued"]) == (2, 1)
+        assert (load["admin_running"], load["admin_queued"]) == (1, 0)
+        assert load["active_users"] == [
+            {"user_id": user_id, "display_name": "测试用户", "env_code": "SITA", "kind": "user", "pool": "admin", "count": 1, "is_me": True},
+            {"user_id": "other", "display_name": "worker", "env_code": "UAT", "kind": "user", "pool": "standard", "count": 1, "is_me": False},
+            {"user_id": "__schedule__", "display_name": "系统定时巡检", "env_code": "SITA", "kind": "schedule", "pool": "standard", "count": 1, "is_me": False},
+        ]
+        assert [item["display_name"] for item in load["queued_users"]] == ["其他用户"]
+
+
+def test_dsh_limits_put_preserves_omitted_reserved_capacity_and_accepts_zero(client, db, user_id, monkeypatch):
+    user = db.get(User, user_id)
+    user.system_role = SystemRole.ROOT
+    db.commit()
+    base = {"max_concurrent": 2, "max_per_user": 1, "max_queue_size": 4, "queue_wait_timeout_seconds": 12}
+    state = {**base, "admin_reserved_concurrent": 2}
+    calls = []
+
+    def upstream(request):
+        sent = json.loads(request.content)
+        calls.append(sent)
+        state.update(sent)
+        return httpx.Response(200, json={"limits": state, "load": {"running": 1, "queued": 2}})
+
+    mock_bridge(monkeypatch, upstream)
+    path = "/api/dsh/limits"
+    legacy = client.put(path, json=base)
+    assert legacy.json()["limits"]["admin_reserved_concurrent"] == 2
+    assert "admin_reserved_concurrent" not in calls[0]
+    assert legacy.json()["load"]["standard_running"] == 1
+    assert legacy.json()["load"]["admin_running"] == 0
+    disabled = client.put(path, json={**base, "admin_reserved_concurrent": 0})
+    assert disabled.json()["limits"]["admin_reserved_concurrent"] == 0
+    for invalid in (-1, 11, 1.5):
+        assert client.put(path, json={**base, "admin_reserved_concurrent": invalid}).status_code == 422
+    assert len(calls) == 2
+
+
+def test_dsh_user_file_uses_authenticated_identity_and_forces_download(client, user_id, monkeypatch):
+    def upstream(request):
+        assert request.headers["x-wf-user-id"] == user_id
+        assert request.headers["x-wf-user-role"] == "NORMAL"
+        assert request.url.path.endswith("/session-1/报告.html")
+        return httpx.Response(200, headers={"Content-Type": "text/html"}, content=b"<p>report</p>")
+
+    mock_bridge(monkeypatch, upstream)
+    response = client.get("/api/dsh/user-files/session-1/报告.html", headers={"X-WF-User-Id": "other"})
+    assert response.status_code == 200
+    assert response.content == b"<p>report</p>"
+    assert response.headers["Content-Type"] == "application/octet-stream"
+    assert response.headers["Content-Disposition"].startswith("attachment; filename*=UTF-8''")
+    assert response.headers["X-Content-Type-Options"] == "nosniff"
+    assert client.get("/api/dsh/user-files/session-1/bad%5Cname.html").status_code == 400

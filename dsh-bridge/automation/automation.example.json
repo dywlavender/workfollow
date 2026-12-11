@@ -1,0 +1,32 @@
+{
+  "workfollow_api_url": "http://127.0.0.1:8123",
+  "dsh_bridge_url": "http://127.0.0.1:3089",
+  "bridge_config_path": "../bridge.json",
+  "state_dir": "../.automation-state",
+  "git": {
+    "auth_mode": "credential_manager",
+    "credentials_file": "../.secrets/git-credentials.json",
+    "allow_insecure_http": true,
+    "timeout_seconds": 120,
+    "reset_hard": false
+  },
+  "auto_discover": {
+    "enabled": true,
+    "review_envs": ["SITA", "SITB", "SITC", "UAT"],
+    "exclude_dirs": [".agents", ".git", "node_modules"],
+    "team_ids_by_env": {}
+  },
+  "sync_targets": [
+    { "id": "SKILLS", "env_code": null, "path": "D:/kb-skills/knowledge-base", "remote": "origin", "branch": "main", "review_enabled": false }
+  ],
+  "review": {
+    "initial_lookback_hours": 24,
+    "max_commits_per_run": 50,
+    "max_diff_bytes": 120000,
+    "ignore_globs": ["**/*.lock", "**/package-lock.json", "**/pnpm-lock.yaml", "**/*.min.js", "**/*.min.css", "**/*.map", "dist/**", "build/**"],
+    "prompt_timeout_seconds": 600,
+    "category_name": "每日质量巡检",
+    "reviewer_user_id": "system-code-review",
+    "preferred_model": ""
+  }
+}

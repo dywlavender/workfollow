@@ -1,0 +1,81 @@
+# WorkFollow <-> Official DeepSeek Harness Web Bridge Overlay
+# Load via: dsh <profile> --patch ./workfollow-dsh.patch.yml ...
+
+# 1. Lock default permission preset to read-only.
+- id: permission
+  config:
+    defaultPreset: read-only
+    presets:
+      read-only:
+        sandbox: read-only
+        approval: ask
+
+- id: session-query-sqlite
+  config:
+    path: ':memory:'
+    openAt: first-search
+
+# 2. Disable dangerous write / shell / host-control plugins.
+- id: tool-bash
+  disabled: true
+- id: tool-pwsh
+  disabled: true
+- id: tool-jobs
+  disabled: true
+- id: tool-fs
+  config:
+    readImage: false
+    write: false
+    edit: false
+- id: skill-filesystem
+  config:
+    includeDefaultRoots: false
+    customSkillDirs: [] # substituted by the bridge launchers
+- id: tool-plugin-manager
+  disabled: true
+- id: tool-web
+  disabled: true
+- id: terminal-controller
+  disabled: true
+- id: ui-sidebar-terminal
+  disabled: true
+- id: ui-open-in-app
+  disabled: true
+- id: ui-settings-plugins
+  disabled: true
+- id: ui-settings-account
+  disabled: true
+- id: ui-plugin-manager
+  disabled: true
+- id: tool-schedule
+  disabled: true
+- id: cordis-client-runner
+  disabled: true
+- id: ui-cordis
+  disabled: true
+
+# 3. Mount the WorkFollow authentication, RBAC, isolation & concurrency bridge.
+- insert:
+    - id: workfollow-dsh-bridge
+      name: __BRIDGE_PLUGIN_PATH__
+    - id: preset-workfollow-code-review
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: workfollow-code-review
+        name: 质量巡检与代码评审
+        plugins:
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              readImage: false
+              write: false
+              edit: false
+          - id: skill-filesystem
+            name: '@deepseek-ai/dsh-skill-filesystem'
+            config:
+              includeDefaultRoots: false
+              customSkillDirs: [] # substituted by the bridge launchers
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
+          - id: workfollow-patrol-tools
+            name: __PATROL_TOOLS_PLUGIN_PATH__

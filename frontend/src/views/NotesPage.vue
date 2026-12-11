@@ -599,13 +599,28 @@ async function performLoadView() {
         shares.value = []
       }
     } else if (currentView.value === 'knowledge') {
+      const linkTeamId = typeof route.query.teamId === 'string' ? route.query.teamId : null
+      const linkNoteId = typeof route.query.knowledge === 'string' ? route.query.knowledge : null
       await loadCollaboration()
       loadedTeamSections.add('knowledge')
       loadedTeamSections.add('submissions')
-      const requested = typeof route.query.knowledge === 'string' ? route.query.knowledge : selectedKnowledge.value?.id
+      if (linkTeamId && linkNoteId && linkTeamId !== selectedTeamId.value) {
+        selectedKnowledge.value = null
+        if (!workspace.teams.some((team) => team.id === linkTeamId)) fail(null, '无法访问这篇报告所属的团队。')
+        return
+      }
+      const requested = linkNoteId ?? selectedKnowledge.value?.id
       const summary = visibleKnowledge.value.find((item) => item.id === requested) ?? null
       if (summary && summary.id !== selectedKnowledge.value?.id) await selectKnowledge(summary)
-      else if (!summary) selectedKnowledge.value = null
+      else if (!summary && linkTeamId && linkNoteId) {
+        selectedKnowledge.value = null
+        const note = await fetchKnowledgeNote(linkNoteId, linkTeamId)
+        if (route.query.knowledge === linkNoteId && selectedTeamId.value === linkTeamId) {
+          knowledgeStatusFilter.value = note.status === 'ARCHIVED' ? 'archived' : 'published'
+          upsertKnowledgeListItem(note)
+          await selectKnowledge(note)
+        }
+      } else if (!summary) selectedKnowledge.value = null
     } else {
       if (!hasTeam.value || !selectedTeamId.value) {
         submissions.value = []
@@ -1450,6 +1465,9 @@ async function finishOnboarding() {
 
 watch(() => workspace.currentTeamId, () => {
   loadedTeamSections.clear()
+  knowledgeSelectionRequest += 1
+  selectedKnowledge.value = null
+  knowledgeDetails.value = []
   categories.value = []
   knowledge.value = []
   archivedKnowledge.value = []
@@ -1463,7 +1481,16 @@ watch(() => [route.query.view, route.query.note] as const, ([view, note], [previ
   if (view === 'inbox' && (view !== previousView || note !== previousNote)) void refreshNoteMeta()
 })
 
-watch(() => [route.query.view, route.query.note, route.query.shared, route.query.submission, route.query.knowledge, workspace.currentTeamId] as const, () => {
+watch([() => route.query.view, () => route.query.knowledge, () => route.query.teamId], ([view, noteId, teamId]) => {
+  if (view !== 'knowledge' || typeof noteId !== 'string' || typeof teamId !== 'string') return
+  if (!workspace.teams.some((team) => team.id === teamId)) return
+  workspace.selectTeam(teamId)
+  search.value = ''
+  selectedCategoryId.value = null
+  knowledgeStatusFilter.value = 'published'
+}, { immediate: true, flush: 'sync' })
+
+watch(() => [route.query.view, route.query.note, route.query.shared, route.query.submission, route.query.knowledge, route.query.teamId, workspace.currentTeamId] as const, () => {
   void loadView()
 })
 

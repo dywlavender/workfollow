@@ -1,5 +1,6 @@
 from app.models.auth import AgentToken, AuthSession, SystemRole, User, UserStatus
 from app.models.agent_action import AgentActionLog
+from app.models.dsh_grant import DshTeamEnvironmentGrant
 from app.models.note import Attachment, Folder, Note, NoteTemplate
 from app.models.quick_link import QuickLink
 from app.models.team import Team, TeamMember, TeamMemberRole, TeamMemberStatus, TeamStatus
@@ -43,6 +44,7 @@ __all__ = [
     "AuthSession",
     "AgentToken",
     "AgentActionLog",
+    "DshTeamEnvironmentGrant",
     "SystemRole",
     "RecurrenceType",
     "TaskFileAccess",

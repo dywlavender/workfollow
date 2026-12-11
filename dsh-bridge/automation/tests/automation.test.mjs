@@ -1,0 +1,610 @@
+import assert from 'node:assert/strict'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import test from 'node:test'
+import { loadConfig, pathComparisonKey, readJson, writeJson } from '../config.mjs'
+import { loadBridge, reviewWithDsh } from '../dsh-client.mjs'
+import { withGitCredentials } from '../git-auth-helper.mjs'
+import { nightlyReview } from '../nightly-review.mjs'
+import { publishPatrolReport, syncAndDiff } from '../patrol.mjs'
+import { syncRepos, withSyncLock } from '../sync-repos.mjs'
+import { authorizePatrolTool } from '../../workfollow-patrol-tools.mjs'
+
+function git(cwd, ...args) {
+  return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+}
+
+function fixture(t, { initialAgeHours = 48, diffLimit = 120_000 } = {}) {
+  const directory = mkdtempSync(join(tmpdir(), 'workfollow-automation-test-'))
+  t.after(() => rmSync(directory, { recursive: true, force: true }))
+  const upstream = join(directory, 'upstream')
+  const origin = join(directory, 'origin.git')
+  const mirror = join(directory, 'mirror')
+  mkdirSync(upstream)
+  git(directory, 'init', '--bare', '--initial-branch=main', origin)
+  git(upstream, 'init', '--initial-branch=main')
+  git(upstream, 'config', 'user.name', 'Synthetic review')
+  git(upstream, 'config', 'user.email', 'review@example.test')
+  git(upstream, 'remote', 'add', 'origin', origin)
+  function update(content, extra = {}, ageHours = 0) {
+    writeFileSync(join(upstream, 'project.txt'), content)
+    for (const [key, value] of Object.entries(extra)) writeFileSync(join(upstream, key), value)
+    git(upstream, 'add', '.')
+    const date = new Date(Date.now() - ageHours * 3_600_000).toISOString()
+    execFileSync('git', ['commit', '-m', 'Synthetic change'], {
+      cwd: upstream, stdio: 'ignore', env: { ...process.env, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date },
+    })
+    git(upstream, 'push', 'origin', 'main')
+    return git(upstream, 'rev-parse', 'HEAD')
+  }
+  const initial = update('original line\n', {}, initialAgeHours)
+  git(directory, 'clone', origin, mirror)
+  const bridgePath = join(directory, 'bridge.json')
+  writeJson(bridgePath, { internal_token: 'synthetic-internal-token', environments: { SITA: { path: mirror } } })
+  const settingsPath = join(directory, 'automation.json')
+  writeJson(settingsPath, {
+    bridge_config_path: bridgePath,
+    state_dir: './state',
+    dsh_bridge_url: 'http://dsh.example.test',
+    workfollow_api_url: 'http://workfollow.example.test',
+    git: { auth_mode: 'credential_manager' },
+    sync_targets: [{ id: 'SITA', path: mirror, env_code: 'SITA', branch: 'main', review_enabled: true }],
+    review: { ignore_globs: ['*.lock'], max_diff_bytes: diffLimit },
+  })
+  const config = loadConfig(settingsPath)
+  const target = config.targets[0]
+  const review = (options = {}) => nightlyReview(config, { log: () => {}, ...options })
+  const cursor = () => readJson(join(config.stateDir, 'review-state.json'), {}).SITA?.last_reviewed_commit
+  return { config, target, mirror, directory, update, initial, review, cursor }
+}
+
+function mockServices(t) {
+  const calls = { methods: [], prompts: [], publications: [] }
+  let publication = 200
+  let hold = false
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.equal(options.headers['x-wf-internal-token'], 'synthetic-internal-token')
+    assert.equal(options.redirect, 'error')
+    const request = JSON.parse(options.body)
+    if (url === 'http://workfollow.example.test/api/dsh/reports/publish') {
+      calls.publications.push(request)
+      if (publication !== 200) return Response.json({}, { status: publication })
+      return Response.json({
+        ok: true, idempotency_key: request.idempotency_key,
+        published: hold ? [] : [{
+          team_id: 'synthetic-team', note_id: 'synthetic-note', notified: request.notify_members !== false,
+          in_app_count: request.notify_members === false ? 0 : 2,
+          external_count: request.notify_members === false ? 0 : 2,
+        }],
+        ...(hold ? { skipped_reason: 'no_target_teams' } : {}),
+      })
+    }
+    const { method, rpcId } = request
+    assert.equal(url, 'http://dsh.example.test/api/' + method)
+    assert.equal(request.type, 'client-request')
+    assert.equal(options.headers['x-wf-user-id'], 'system-code-review')
+    assert.equal(options.headers['x-wf-allowed-envs'], 'SITA')
+    assert.equal(options.headers['x-wf-user-role'], 'USER')
+    assert.equal(options.headers['x-wf-automation'], 'code-review')
+    calls.methods.push(method)
+    const args = request.payload.args.request
+    const data = {
+      'session/modelCatalog': {
+        default: { provider: 'fixture', model: 'reviewer' },
+        routableProviders: ['fixture'],
+        groups: [{ id: 'fixture', models: [{ id: 'reviewer' }] }],
+      },
+      'session/create': { sessionId: 'session-fixture' },
+      'skills/list': { skills: [{ name: 'knowledge-code-review', modelInvocable: true }] },
+      'session/selectModel': {},
+      'session/prompt': { accepted: true },
+      'session/page': { records: [
+        { event: { type: 'assistant/message', data: { turn: 1, message: { content: [
+          { type: 'text', text: '<!-- REVIEW_SUMMARY: 合成评审摘要 -->\n## 合成评审报告\n\n正文。' },
+        ] } } } },
+        { event: { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } } },
+      ] },
+      'session/cancel': { accepted: true },
+    }
+    if (method === 'session/prompt') {
+      calls.prompts.push(args.content[0].text)
+      assert.equal(args.sessionId, 'session-fixture')
+    }
+    if (method === 'session/create') assert.equal(args.agentPreset, 'workfollow-code-review')
+    if (method === 'session/page') assert.deepEqual(args.address, { kind: 'session', sessionId: 'session-fixture' })
+    return Response.json({ type: 'server-response', rpcId, result: { ok: true, value: data[method] } })
+  })
+  return {
+    ...calls,
+    set status(value) { publication = value },
+    set noTeams(value) { hold = value },
+  }
+}
+
+test('hourly sync and nightly review share an incremental cursor', async (t) => {
+  const { config, target, mirror, review, cursor, update, initial } = fixture(t)
+  const service = mockServices(t)
+  assert.equal((await review({ dryRun: true })).results[0].status, 'skipped')
+  assert.equal(existsSync(config.stateDir), false)
+  assert.equal((await review()).results[0].status, 'skipped')
+  assert.equal(cursor(), initial)
+  assert.equal(service.methods.length, 0)
+  assert.equal(service.publications.length, 0)
+
+  const next = update('new line\n', { 'sample.lock': 'IGNORE-LOCK', '.env': 'IGNORE-SECRET' })
+  const sync = syncRepos(config, [target], { log: () => {} })
+  assert.equal(sync.get('SITA').changed, true)
+  assert.equal(sync.get('SITA').prev_commit, initial)
+  assert.equal(readJson(join(config.stateDir, 'sync-status.json')).SITA.head_commit, next)
+  assert.equal(git(mirror, 'rev-parse', 'HEAD'), next)
+  assert.equal((await review()).results[0].status, 'published')
+  const prompt = service.prompts[0]
+  assert.match(prompt, /-original line/)
+  assert.match(prompt, /\+new line/)
+  assert.doesNotMatch(prompt, /sample\.lock|IGNORE-LOCK|IGNORE-SECRET/)
+  assert.equal(service.publications[0].summary, '合成评审摘要')
+  assert.match(service.publications[0].markdown, /合成评审报告/)
+  assert.equal(cursor(), next)
+  assert.equal((await review()).results[0].status, 'skipped')
+  assert.equal(service.prompts.length, 1)
+  assert.equal(service.publications.length, 1)
+})
+
+test('failed and unassigned reports retry without another model call', async (t) => {
+  const { config, review, cursor, update, initial } = fixture(t)
+  const service = mockServices(t)
+  await review()
+  const next = update('changed before publication\n')
+  service.status = 503
+  assert.equal((await review()).failed, true)
+  assert.equal(cursor(), initial)
+  assert.equal(service.prompts.length, 1)
+  const pending = join(config.stateDir, 'pending', 'SITA.json')
+  assert.equal(existsSync(pending), true)
+
+  service.status = 200
+  service.noTeams = true
+  assert.equal((await review()).results[0].status, 'pending')
+  assert.equal(cursor(), initial)
+  service.noTeams = false
+  assert.equal((await review()).failed, false)
+  assert.equal(service.publications.length, 3)
+  assert.equal(new Set(service.publications.map((item) => item.idempotency_key)).size, 1)
+  assert.equal(service.prompts.length, 1)
+  assert.equal(cursor(), next)
+  assert.equal(existsSync(pending), false)
+})
+
+test('first commit is reviewed and an oversized diff is bounded', async (t) => {
+  const { config, review, update, cursor } = fixture(t, { initialAgeHours: 0, diffLimit: 400 })
+  const service = mockServices(t)
+  const next = update('changed\n'.repeat(500))
+  assert.equal((await review()).results[0].status, 'published')
+  assert.equal(cursor(), next)
+  assert.match(service.prompts[0], /达到大小上限/)
+  assert(service.prompts[0].length < 2000)
+  assert.equal(service.publications[0].base_commit, '')
+  assert.equal(readdirSync(join(config.stateDir, 'reports')).length, 1)
+})
+
+test('Windows path comparison ignores drive and directory casing and separators', () => {
+  assert.equal(pathComparisonKey('d:/repos/SITA', 'win32'), pathComparisonKey('D:\\Repos\\sita', 'win32'))
+  assert.notEqual(pathComparisonKey('D:/repos/SITA', 'win32'), pathComparisonKey('D:/repos/SITA/docs', 'win32'))
+  assert.notEqual(pathComparisonKey('/repos/SITA', 'darwin'), pathComparisonKey('/repos/sita', 'darwin'))
+})
+
+test('sync leaves a dirty mirror intact', (t) => {
+  const { config, mirror, target, initial, update } = fixture(t)
+  update('remote change\n')
+  const file = join(mirror, 'project.txt')
+  writeFileSync(file, 'local edit\n')
+  target.hardReset = true
+  const results = syncRepos(config, [target], { log: () => {} })
+  assert.equal(results.get('SITA').status, 'failed')
+  assert.equal(git(mirror, 'rev-parse', 'HEAD'), initial)
+  assert.equal(readFileSync(file, 'utf8'), 'local edit\n')
+})
+
+test('scheduled jobs wait for the lock and fail only after the wait expires', async (t) => {
+  const { config } = fixture(t)
+  const lockDirectory = join(config.stateDir, 'sync.lock')
+  let waiting
+  let secondJobRan = false
+  await withSyncLock(config, async () => {
+    waiting = withSyncLock(config, () => { secondJobRan = true }, { waitMs: 2000, retryMs: 5 })
+    await assert.rejects(
+      withSyncLock(config, () => assert.fail('lock was held'), { waitMs: 20, retryMs: 5 }),
+      /等待同步锁超时/,
+    )
+    assert.equal(secondJobRan, false)
+    assert.equal(readdirSync(lockDirectory).length, 1)
+  })
+  await waiting
+  assert.equal(secondJobRan, true)
+  assert.deepEqual(readdirSync(lockDirectory), [])
+})
+
+function askpass(env, ...parts) {
+  const options = { env: { ...process.env, ...env }, encoding: 'utf8', windowsHide: true }
+  if (process.platform === 'win32') {
+    const quoted = parts.map((part) => '"' + part + '"').join(' ')
+    const command = '""' + env.GIT_ASKPASS + '" ' + quoted + '"'
+    return spawnSync(process.env.ComSpec ?? 'cmd.exe', ['/d', '/s', '/c', command], {
+      ...options,
+      windowsVerbatimArguments: true,
+    })
+  }
+  return spawnSync(env.GIT_ASKPASS, parts, options)
+}
+
+test('askpass passes the password only to the caller and removes its wrapper', (t) => {
+  const { config, directory, mirror } = fixture(t)
+  const secretFile = join(directory, 'credentials.json')
+  const password = 'synthetic-secret-do-not-log'
+  writeJson(secretFile, { 'git.example.test': { username: 'fixture-user', password } })
+  let wrapper
+  withGitCredentials({ ...config.git, authMode: 'askpass_file', credentialsFile: secretFile }, (_, env) => {
+    wrapper = env.GIT_ASKPASS
+    assert.doesNotMatch(readFileSync(wrapper, 'utf8'), /synthetic-secret-do-not-log/)
+    const username = askpass(env, 'Username', 'for', "'https://git.example.test':")
+    const answer = askpass(env, "Password for 'https://fixture-user@git.example.test':")
+    assert.equal(username.status, 0)
+    assert.equal(username.stdout.trim(), 'fixture-user')
+    assert.equal(answer.status, 0)
+    assert.equal(answer.stdout.trim(), password)
+  })
+  assert.equal(existsSync(wrapper), false)
+  assert(!readFileSync(join(mirror, '.git', 'config'), 'utf8').includes(password))
+  assert(!existsSync(config.stateDir))
+})
+
+test('HTTP file credentials require explicit opt-in from remote validation through askpass', (t) => {
+  const { target, mirror, directory } = fixture(t)
+  const secretFile = join(directory, 'credentials.json')
+  const settingsPath = join(directory, 'automation.json')
+  const settings = readJson(settingsPath)
+  settings.git = { auth_mode: 'askpass_file', credentials_file: secretFile }
+  writeJson(secretFile, { 'git.example.test': { username: 'fixture-user' } })
+  writeJson(settingsPath, settings)
+  git(mirror, 'remote', 'set-url', 'origin', 'http://git.example.test/workflow.git')
+
+  const dryRun = (config) => syncRepos(config, [target], { dryRun: true, log() {} }).get('SITA')
+  const httpPrompt = "Username for 'http://git.example.test':"
+  const config = loadConfig(settingsPath)
+  assert.match(dryRun(config).error, /git\.allow_insecure_http/)
+  withGitCredentials(config.git, (_, env) => {
+    const rejected = askpass(env, httpPrompt)
+    assert.equal(rejected.status, 1)
+    assert.equal(rejected.stdout, '')
+  })
+
+  settings.git.allow_insecure_http = true
+  writeJson(settingsPath, settings)
+  const optedIn = loadConfig(settingsPath)
+  assert.equal(dryRun(optedIn).status, 'ok')
+  withGitCredentials(optedIn.git, (_, env) => {
+    const accepted = askpass(env, httpPrompt)
+    assert.equal(accepted.status, 0)
+    assert.equal(accepted.stdout.trim(), 'fixture-user')
+  })
+})
+
+test('timeout asks DSH to cancel the active review', async (t) => {
+  const { config, target } = fixture(t)
+  const service = mockServices(t)
+  const fetchFixture = globalThis.fetch
+  t.mock.method(globalThis, 'fetch', (url, options) => {
+    if (url.endsWith('/session/page')) {
+      const { rpcId } = JSON.parse(options.body)
+      return Response.json({ type: 'server-response', rpcId, result: { ok: true, value: { records: [] } } })
+    }
+    return fetchFixture(url, options)
+  })
+  config.review.timeoutMs = 80
+  await assert.rejects(reviewWithDsh(config, target, 'synthetic prompt', loadBridge(config), 20), /超时，已请求取消/)
+  assert.equal(service.methods.at(-1), 'session/cancel')
+  assert.equal(service.publications.length, 0)
+})
+
+test('native patrol groups mirrors, publishes selectively, and retries a quiet report without moving the cursor early', async (t) => {
+  const order = fixture(t)
+  const pay = fixture(t)
+  const skills = fixture(t)
+  const workspace = join(order.directory, 'workspace')
+  mkdirSync(workspace)
+  const orderPath = join(workspace, 'order')
+  const payPath = join(workspace, 'pay')
+  renameSync(order.mirror, orderPath)
+  renameSync(pay.mirror, payPath)
+  const config = order.config
+  config.targets = [
+    { ...order.target, id: 'SITA-order', path: orderPath },
+    { ...pay.target, id: 'SITA-pay', path: payPath },
+    { ...skills.target, id: 'SKILLS', envCode: null, reviewEnabled: false },
+  ]
+  writeJson(config.bridgePath, {
+    internal_token: 'synthetic-internal-token', environments: { SITA: { path: workspace } },
+  })
+  const service = mockServices(t)
+  const session = { id: 'fixture-schedule', cwd: workspace }
+  const query = { env_code: 'SITA' }
+  const state = () => readJson(join(config.stateDir, 'review-state.json'), {})
+  const hourly = await syncAndDiff(config, { env_code: 'ALL', sync_only: true }, session)
+  assert.equal(hourly.synced_count, 3)
+  assert.equal(service.publications.length, 0)
+  assert.equal((await syncAndDiff(config, query, session)).has_changes, false)
+  assert.equal(state()['SITA-order'].last_reviewed_commit, order.initial)
+  assert.equal(state()['SITA-pay'].last_reviewed_commit, pay.initial)
+
+  const orderChanged = order.update('added order field\n')
+  const payChanged = pay.update('updated payment field\n')
+  const batch = await syncAndDiff(config, query, session)
+  assert.deepEqual(batch.changed_services, ['SITA-order', 'SITA-pay'])
+  assert.equal(batch.total_commits, 2)
+  assert.match(batch.material_text, /\+added order field/)
+  assert.match(batch.material_text, /\+updated payment field/)
+  const publish = { ...query, run_id: batch.run_id, has_issues: true, summary: '模拟接口字段偏差', markdown: '模拟报告正文' }
+  await assert.rejects(publishPatrolReport(config, publish, { ...session, id: 'another-schedule' }), /当前定时任务/)
+  await assert.rejects(
+    publishPatrolReport(config, { ...publish, team_ids: ['another-team'] }, session),
+    /已配置|配置/,
+  )
+  const issues = await publishPatrolReport(config, publish, session)
+  assert.equal(issues.notified, true)
+  assert.equal(issues.external_count, 2)
+  assert.equal(service.publications[0].notify_members, true)
+  assert.equal(state()['SITA-order'].last_reviewed_commit, orderChanged)
+  assert.equal(state()['SITA-pay'].last_reviewed_commit, payChanged)
+  assert.deepEqual(readdirSync(join(config.stateDir, 'runs')), [])
+
+  const quietChanged = order.update('reviewed normal behavior\n')
+  const quiet = await syncAndDiff(config, query, session)
+  service.status = 503
+  const failed = await publishPatrolReport(config, {
+    ...publish, run_id: quiet.run_id, has_issues: false, summary: '模拟正常',
+  }, session)
+  assert.equal(failed.pending, true)
+  assert.equal(state()['SITA-order'].last_reviewed_commit, orderChanged)
+  const queued = readJson(join(config.stateDir, 'pending', 'SITA.json'))
+  assert.equal(queued.report.notify_members, false)
+  assert.equal(queued.cursors['SITA-order'], quietChanged)
+
+  service.status = 200
+  const retried = await syncAndDiff(config, query, { ...session, id: 'next-schedule' })
+  assert.equal(retried.has_changes, false)
+  assert.equal(service.publications[2].notify_members, false)
+  assert.equal(service.publications[2].idempotency_key, service.publications[1].idempotency_key)
+  assert.equal(state()['SITA-order'].last_reviewed_commit, quietChanged)
+  assert.equal(state()['SITA-pay'].last_reviewed_commit, payChanged)
+  assert(!existsSync(join(config.stateDir, 'pending', 'SITA.json')))
+  assert.deepEqual(readdirSync(join(config.stateDir, 'runs')), [])
+
+  const standalone = { ...query, has_issues: false, summary: '独立巡检正常', markdown: '不涉及代码变更的模拟巡检' }
+  const archived = await publishPatrolReport(config, standalone, session)
+  assert.equal(archived.notified, false)
+  assert.equal(archived.in_app_count, 0)
+  await publishPatrolReport(config, standalone, session)
+  assert.equal(service.publications[3].idempotency_key, service.publications[4].idempotency_key)
+  assert.equal(state()['SITA-order'].last_reviewed_commit, quietChanged)
+})
+
+test('patrol tool authorization checks ownership and verifies the current turn came from the native scheduler', async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'workfollow-patrol-auth-'))
+  const previousConfig = process.env.WF_DSH_BRIDGE_CONFIG
+  t.after(() => {
+    if (previousConfig === undefined) delete process.env.WF_DSH_BRIDGE_CONFIG
+    else process.env.WF_DSH_BRIDGE_CONFIG = previousConfig
+    rmSync(directory, { recursive: true, force: true })
+  })
+  const config = join(directory, 'bridge.json')
+  const owners = join(directory, 'workfollow-session-owners.json')
+  process.env.WF_DSH_BRIDGE_CONFIG = config
+  writeJson(config, { state_dir: directory })
+  const id = 'fixture-session'
+  const exec = {
+    agent: { session: { id, header: { cwd: directory } } }, signal: new AbortController().signal,
+  }
+  const events = [{ type: 'turn/start' }, { type: 'user/message', data: { source: { kind: 'schedule' } } }]
+  const sessionQuery = { observeSession: async () => ({ events, [Symbol.dispose]() {} }) }
+  writeJson(owners, { [id]: { userId: 'ordinary-member' } })
+  await assert.rejects(authorizePatrolTool(sessionQuery, exec), /原生定时任务/)
+  writeJson(owners, {})
+  await assert.rejects(authorizePatrolTool(sessionQuery, exec), /原生定时任务/)
+  writeJson(owners, { [id]: { userId: '__schedule__', role: 'SYSTEM', isScheduled: true } })
+  assert.deepEqual(await authorizePatrolTool(sessionQuery, exec), { id, cwd: directory })
+  events.push({ type: 'turn/start' }, { type: 'user/message', data: { source: { kind: 'session-prompt' } } })
+  await assert.rejects(authorizePatrolTool(sessionQuery, exec), /原生定时任务/)
+})
+
+test('multi-microservice environment aggregates only changed repos into one review and advances cursors together', async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'workfollow-multi-svc-test-'))
+  t.after(() => rmSync(directory, { recursive: true, force: true }))
+  const envRoot = join(directory, 'workspaces', 'SITA')
+  mkdirSync(envRoot, { recursive: true })
+
+  function makeRepo(name) {
+    const upstream = join(directory, `upstream-${name}`)
+    const origin = join(directory, `origin-${name}.git`)
+    const mirror = join(envRoot, name)
+    mkdirSync(upstream)
+    git(directory, 'init', '--bare', '--initial-branch=SITA', origin)
+    git(upstream, 'init', '--initial-branch=SITA')
+    git(upstream, 'config', 'user.name', 'Synthetic review')
+    git(upstream, 'config', 'user.email', 'review@example.test')
+    git(upstream, 'remote', 'add', 'origin', origin)
+    function commit(file, content, ageHours = 0) {
+      writeFileSync(join(upstream, file), content)
+      git(upstream, 'add', '.')
+      const date = new Date(Date.now() - ageHours * 3_600_000).toISOString()
+      execFileSync('git', ['commit', '-m', `${name}: update ${file}`], {
+        cwd: upstream, stdio: 'ignore', env: { ...process.env, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date },
+      })
+      git(upstream, 'push', 'origin', 'SITA')
+      return git(upstream, 'rev-parse', 'HEAD')
+    }
+    const initHash = commit('README.md', `${name} init\n`, 48)
+    git(directory, 'clone', origin, mirror)
+    return { mirror, commit, initHash }
+  }
+
+  const order = makeRepo('service-order')
+  const pay = makeRepo('service-pay')
+  const bridgePath = join(directory, 'bridge.json')
+  writeJson(bridgePath, { internal_token: 'synthetic-internal-token', environments: { SITA: { path: envRoot } } })
+  const settingsPath = join(directory, 'automation.json')
+  writeJson(settingsPath, {
+    bridge_config_path: bridgePath,
+    state_dir: './state',
+    dsh_bridge_url: 'http://dsh.example.test',
+    workfollow_api_url: 'http://workfollow.example.test',
+    git: { auth_mode: 'credential_manager', allow_insecure_http: true },
+    sync_targets: [
+      { id: 'SITA-order', env_code: 'SITA', path: order.mirror, branch: 'SITA', review_enabled: true },
+      { id: 'SITA-pay', env_code: 'SITA', path: pay.mirror, branch: 'SITA', review_enabled: true },
+    ],
+  })
+
+  const config = loadConfig(settingsPath)
+  const service = mockServices(t)
+  let capturedCwd = null
+  const origFetch = globalThis.fetch
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    const parsed = JSON.parse(options.body)
+    if (parsed.method === 'session/create') capturedCwd = parsed.payload.args.request.cwd
+    return origFetch(url, options)
+  })
+
+  // First run initializes both cursors (48h old) and skips without calling DSH.
+  assert.equal((await nightlyReview(config, { log: () => {} })).results[0].status, 'skipped')
+  const state0 = readJson(join(config.stateDir, 'review-state.json'), {})
+  assert.equal(state0['SITA-order'].last_reviewed_commit, order.initHash)
+  assert.equal(state0['SITA-pay'].last_reviewed_commit, pay.initHash)
+  assert.equal(service.prompts.length, 0)
+
+  // Only service-order changes -> single-service review scoped inside envRoot.
+  const orderNext = order.commit('OrderController.java', 'public class OrderController { int amount; }\n')
+  assert.equal((await nightlyReview(config, { log: () => {} })).results[0].status, 'published')
+  assert.equal(capturedCwd, envRoot)
+  assert.equal(service.prompts.length, 1)
+  assert.match(service.prompts[0], /service-order/)
+  assert.doesNotMatch(service.prompts[0], /service-pay/)
+  assert.equal(service.publications.length, 1)
+  assert.equal(service.publications[0].title.includes('SITA-order'), true)
+
+  // Both services change -> combined cross-service review in one report; failure preserves pending & retries cleanly.
+  const orderNext2 = order.commit('OrderDto.java', 'record OrderDto(long payAmount) {}\n')
+  const payNext = pay.commit('PayDto.java', 'record PayDto(int amount) {}\n')
+  service.status = 503
+  assert.equal((await nightlyReview(config, { log: () => {} })).failed, true)
+  const stateAfterFail = readJson(join(config.stateDir, 'review-state.json'), {})
+  assert.equal(stateAfterFail['SITA-order'].last_reviewed_commit, orderNext)
+  assert.equal(stateAfterFail['SITA-pay'].last_reviewed_commit, pay.initHash)
+  assert.equal(service.prompts.length, 2)
+  assert.match(service.prompts[1], /service-order/)
+  assert.match(service.prompts[1], /service-pay/)
+  assert.match(service.prompts[1], /跨服务接口契约/)
+
+  service.status = 200
+  assert.equal((await nightlyReview(config, { log: () => {} })).failed, false)
+  assert.equal(service.prompts.length, 2)
+  assert.equal(service.publications.length, 3)
+  assert.equal(service.publications[2].title.includes('2 个服务变更'), true)
+  const stateFinal = readJson(join(config.stateDir, 'review-state.json'), {})
+  assert.equal(stateFinal['SITA-order'].last_reviewed_commit, orderNext2)
+  assert.equal(stateFinal['SITA-pay'].last_reviewed_commit, payNext)
+  assert.equal((await nightlyReview(config, { log: () => {} })).results[0].status, 'skipped')
+})
+
+test('auto_discover scans bridge workspace repos without listing microservices in automation.json', async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'workfollow-autodiscover-test-'))
+  t.after(() => rmSync(directory, { recursive: true, force: true }))
+  const sitaRoot = join(directory, 'workspaces', 'SITA')
+  const uatRoot = join(directory, 'workspaces', 'UAT')
+  mkdirSync(join(sitaRoot, '.agents', 'skills'), { recursive: true })
+  mkdirSync(join(sitaRoot, 'plain-docs'), { recursive: true })
+  mkdirSync(uatRoot, { recursive: true })
+
+  function makeRepo(parent, name, branch) {
+    const upstream = join(directory, `up-${branch}-${name}`)
+    const origin = join(directory, `orig-${branch}-${name}.git`)
+    const mirror = join(parent, name)
+    mkdirSync(upstream)
+    git(directory, 'init', '--bare', `--initial-branch=${branch}`, origin)
+    git(upstream, 'init', `--initial-branch=${branch}`)
+    git(upstream, 'config', 'user.name', 'Synthetic review')
+    git(upstream, 'config', 'user.email', 'review@example.test')
+    git(upstream, 'remote', 'add', 'origin', origin)
+    function commit(file, content, ageHours = 0) {
+      writeFileSync(join(upstream, file), content)
+      git(upstream, 'add', '.')
+      const date = new Date(Date.now() - ageHours * 3_600_000).toISOString()
+      execFileSync('git', ['commit', '-m', `${name}: ${file}`], {
+        cwd: upstream, stdio: 'ignore', env: { ...process.env, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date },
+      })
+      git(upstream, 'push', 'origin', branch)
+      return git(upstream, 'rev-parse', 'HEAD')
+    }
+    commit('README.md', `${name} init\n`, 48)
+    git(directory, 'clone', origin, mirror)
+    return { mirror, commit }
+  }
+
+  const svcA = makeRepo(sitaRoot, 'service-alpha', 'SITA')
+  makeRepo(sitaRoot, 'service-beta', 'SITA')
+  makeRepo(uatRoot, 'service-alpha', 'UAT')
+
+  const bridgePath = join(directory, 'bridge.json')
+  writeJson(bridgePath, {
+    internal_token: 'synthetic-internal-token',
+    environments: {
+      SITA: { path: sitaRoot },
+      UAT: { path: uatRoot },
+    },
+  })
+  const settingsPath = join(directory, 'automation.json')
+  writeJson(settingsPath, {
+    bridge_config_path: bridgePath,
+    state_dir: './state',
+    dsh_bridge_url: 'http://dsh.example.test',
+    workfollow_api_url: 'http://workfollow.example.test',
+    git: { auth_mode: 'credential_manager', allow_insecure_http: true },
+    auto_discover: {
+      enabled: true,
+      review_envs: ['SITA'],
+    },
+    sync_targets: [],
+  })
+
+  const config1 = loadConfig(settingsPath)
+  assert.deepEqual(
+    config1.targets.map((item) => [item.envCode, item.branch, item.reviewEnabled]),
+    [
+      ['SITA', 'SITA', true],
+      ['SITA', 'SITA', true],
+      ['UAT', 'UAT', false],
+    ],
+  )
+
+  const service = mockServices(t)
+  // First run initializes cursors; no AI call.
+  assert.equal((await nightlyReview(config1, { log: () => {} })).results[0].status, 'skipped')
+  assert.equal(service.prompts.length, 0)
+
+  // Drop a brand-new microservice repo into SITA without touching automation.json!
+  const svcGamma = makeRepo(sitaRoot, 'service-gamma', 'SITA')
+  svcGamma.commit('Gamma.java', 'class Gamma {}\n', 0)
+  svcA.commit('Alpha.java', 'class Alpha {}\n', 0)
+
+  const config2 = loadConfig(settingsPath)
+  assert.equal(config2.targets.filter((item) => item.envCode === 'SITA').length, 3)
+  const outcome = await nightlyReview(config2, { log: () => {} })
+  assert.equal(outcome.failed, false)
+  assert.equal(outcome.results[0].status, 'published')
+  assert.equal(service.prompts.length, 1)
+  assert.match(service.prompts[0], /service-alpha/)
+  assert.match(service.prompts[0], /service-gamma/)
+  assert.doesNotMatch(service.prompts[0], /service-beta/)
+  assert.equal(service.publications[0].title.includes('2 个服务变更'), true)
+})

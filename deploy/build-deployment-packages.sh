@@ -11,8 +11,8 @@ set -Eeuo pipefail
 #   ./deploy/build-deployment-packages.sh --version 0.1.1 --code-only
 #
 # Optional offline dependencies:
-#   wheelhouse/linux/*.whl     Linux x86_64 Python 3.12 wheels
-#   wheelhouse/windows/*.whl   Windows x64 Python 3.12 wheels
+#   wheelhouse/linux/*.whl     Linux x86_64 wheels for the target Python 3.12–3.14
+#   wheelhouse/windows/*.whl   Windows x64 wheels for the target Python 3.12–3.14
 #   .runtime-cache/node/        Download cache for bundled Node runtimes
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
@@ -185,7 +185,8 @@ copy_app() {
     "$target/frontend" \
     "$target/collaboration" \
     "$target/deploy" \
-    "$target/docs"
+    "$target/docs" \
+    "$target/dsh-bridge"
   if [ "$CODE_ONLY" -eq 0 ]; then
     mkdir -p "$target/data/files" "$target/data/uploads"
   fi
@@ -202,6 +203,25 @@ copy_app() {
   cp "$ROOT_DIR/.env.example" "$target/.env.example"
   cp "$ROOT_DIR/DEPLOYMENT_MANUAL.md" "$target/"
   cp "$ROOT_DIR/docs/mcp-integration.md" "$target/docs/"
+  if [ -d "$ROOT_DIR/dsh-bridge" ]; then
+    copy_dsh_bridge "$target/dsh-bridge"
+    chmod +x "$target/dsh-bridge/start-dsh.sh" 2>/dev/null || true
+  fi
+}
+
+copy_dsh_bridge() {
+  local target="$1"
+  tar -C "$ROOT_DIR/dsh-bridge" -cf - \
+    README.md bridge.example.json start-dsh.sh start-dsh.ps1 start-dsh.bat \
+    workfollow-bridge.mjs workfollow-dsh-privacy.mjs workfollow-user-files.mjs workfollow-schedule-history.mjs \
+    workfollow-concurrency.mjs \
+    workfollow-patrol-tools.mjs workfollow-dsh.patch.yml \
+    automation/README.md automation/automation.example.json \
+    automation/config.mjs automation/git-auth-helper.mjs automation/sync-repos.mjs \
+    automation/review-material.mjs automation/dsh-client.mjs automation/nightly-review.mjs \
+    automation/patrol.mjs automation/report-delivery.mjs \
+    automation/run-sync.bat automation/run-nightly-review.bat automation/install-tasks.ps1 \
+    | tar -C "$target" -xf -
 }
 
 copy_wheelhouse() {
@@ -220,6 +240,7 @@ else
 fi
 copy_app "$LINUX_STAGE"
 cp -R "$ROOT_DIR/deploy/linux" "$LINUX_STAGE/deploy/"
+cp "$ROOT_DIR/deploy/python.sh" "$LINUX_STAGE/deploy/"
 chmod +x "$LINUX_STAGE/deploy/linux/"*.sh
 if [ "$CODE_ONLY" -eq 0 ]; then
   copy_wheelhouse "$ROOT_DIR/wheelhouse/linux" "$LINUX_STAGE"
@@ -252,6 +273,8 @@ else
 fi
 LINUX_TEMP="$BUILD_DIR/$LINUX_NAME"
 WINDOWS_TEMP="$BUILD_DIR/$WINDOWS_NAME"
+BRIDGE_NAME="WorkFollow-DSH-Bridge-$VERSION.zip"
+BRIDGE_TEMP="$BUILD_DIR/$BRIDGE_NAME"
 
 if [ "$CODE_ONLY" -eq 1 ]; then
   echo "[5/5] 生成代码更新压缩包"
@@ -263,12 +286,24 @@ tar -czf "$LINUX_TEMP" -C "$LINUX_STAGE" .
   cd "$WINDOWS_STAGE"
   zip -qr "$WINDOWS_TEMP" .
 )
+if [ -d "$WINDOWS_STAGE/dsh-bridge" ]; then
+  (
+    cd "$WINDOWS_STAGE/dsh-bridge"
+    zip -qr "$BRIDGE_TEMP" .
+  )
+fi
 
 # Publish only after every build step succeeds.
 mv "$LINUX_TEMP" "$RELEASE_DIR/$LINUX_NAME"
 mv "$WINDOWS_TEMP" "$RELEASE_DIR/$WINDOWS_NAME"
+if [ -f "$BRIDGE_TEMP" ]; then
+  mv "$BRIDGE_TEMP" "$RELEASE_DIR/$BRIDGE_NAME"
+fi
 
 echo
 echo "打包完成："
 echo "  $RELEASE_DIR/$LINUX_NAME"
 echo "  $RELEASE_DIR/$WINDOWS_NAME"
+if [ -f "$RELEASE_DIR/$BRIDGE_NAME" ]; then
+  echo "  $RELEASE_DIR/$BRIDGE_NAME"
+fi

@@ -131,9 +131,14 @@ def list_categories_with_counts(db: Session, team_id: str) -> list[tuple[TeamNot
     return [(category, int(note_count)) for category, note_count in rows]
 
 
-def create_category(db: Session, team_id: str, name: str, sort_order: int) -> TeamNoteCategory:
+def create_category(
+    db: Session, team_id: str, name: str, sort_order: int, *, commit: bool = True
+) -> TeamNoteCategory:
     category = TeamNoteCategory(team_id=team_id, name=name, sort_order=sort_order)
     db.add(category)
+    if not commit:
+        db.flush()
+        return category
     try:
         db.commit()
     except IntegrityError as exc:
@@ -599,7 +604,9 @@ def _record_version(
     return version
 
 
-def create_team_note(db: Session, team_id: str, actor_id: str, payload: TeamNoteCreate) -> TeamNote:
+def create_team_note(
+    db: Session, team_id: str, actor_id: str, payload: TeamNoteCreate, *, commit: bool = True
+) -> TeamNote:
     attachment_ids = _validate_attachment_ids(db, payload.attachment_ids, actor_id, team_id=team_id)
     note = TeamNote(
         team_id=team_id,
@@ -627,6 +634,8 @@ def create_team_note(db: Session, team_id: str, actor_id: str, payload: TeamNote
     )
     _record_version(db, note, actor_id, "ADMIN_CREATE")
     search_index_service.upsert_team_note(db, note)
+    if not commit:
+        return note
     db.commit()
     return get_team_note_or_404(db, team_id, note.id)
 

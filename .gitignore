@@ -66,3 +66,11 @@ release/
 *.log
 
 design-preview/
+
+# WorkFollow DSH bridge local configuration and state
+/dsh-bridge/bridge.json
+/dsh-bridge/.dsh-home/
+/dsh-bridge/.secrets/
+/dsh-bridge/.automation-state/
+/dsh-bridge/user-files/
+/dsh-bridge/automation/automation.json
