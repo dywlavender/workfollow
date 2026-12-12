@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { rmSync } from 'node:fs'
 import { join } from 'node:path'
-import { readJson, writeJson, writePrivate } from './config.mjs'
+import { readJson, validateGitBranch, writeJson, writePrivate } from './config.mjs'
 import { postJson } from './dsh-client.mjs'
 
 const REVIEW_RUN_ID = /^[0-9a-f-]{36}$/
@@ -25,12 +25,31 @@ export function saveReviewEntries(config, state, updates) {
   writeJson(reviewStatePath(config), state)
 }
 
-function pendingPath(config, env) {
-  return join(config.stateDir, 'pending', env + '.json')
+export function scopeKey(env, branch) {
+  if (!branch) return env
+  const alphabet = 'abcdefghijklmnopqrstuvwxyz234567'
+  let encoded = ''
+  let pending = 0
+  let bits = 0
+  // Reversible, case-stable filename for branch names on Windows.
+  for (const byte of Buffer.from(validateGitBranch(branch))) {
+    pending = (pending << 8) | byte
+    bits += 8
+    while (bits >= 5) {
+      bits -= 5
+      encoded += alphabet[(pending >>> bits) & 31]
+    }
+  }
+  if (bits) encoded += alphabet[(pending << (5 - bits)) & 31]
+  return env + '__.' + encoded
 }
 
-export function loadPendingReport(config, env, targets) {
-  const stored = readJson(pendingPath(config, env), null)
+function pendingPath(config, env, branch) {
+  return join(config.stateDir, 'pending', scopeKey(env, branch) + '.json')
+}
+
+export function loadPendingReport(config, env, targets, branch) {
+  const stored = readJson(pendingPath(config, env, branch), null)
   if (!stored) return null
   if (stored.report) return stored
   // v1 queued only the report, with one Git mirror per environment.
@@ -42,13 +61,13 @@ export function loadPendingReport(config, env, targets) {
   }
 }
 
-export function queueReport(config, env, day, pending) {
+export function queueReport(config, env, day, pending, branch) {
   const { summary, markdown } = pending.report
-  writePrivate(join(config.stateDir, 'reports', day, env + '.md'), `${summary}\n\n${markdown}\n`)
-  writeJson(pendingPath(config, env), pending)
+  writePrivate(join(config.stateDir, 'reports', day, scopeKey(env, branch) + '.md'), `${summary}\n\n${markdown}\n`)
+  writeJson(pendingPath(config, env, branch), pending)
 }
 
-export async function deliverPendingReport(config, env, pending, fallbackTeams, state, token, signal) {
+export async function deliverPendingReport(config, env, pending, fallbackTeams, state, token, signal, branch) {
   const requestTimeout = AbortSignal.timeout(30_000)
   const { status, body } = await postJson(`${config.workfollowUrl}/api/dsh/reports/publish`, {
     ...pending.report,
@@ -67,12 +86,12 @@ export async function deliverPendingReport(config, env, pending, fallbackTeams, 
   ))
   saveReviewEntries(config, state, updates)
   if (pending.run_id) rmSync(reviewRunPath(config, pending.run_id), { force: true })
-  rmSync(pendingPath(config, env), { force: true })
+  rmSync(pendingPath(config, env, branch), { force: true })
   return body.published
 }
 
-function stableReportKey(config, env, identity) {
-  const ledger = join(config.stateDir, 'report-keys', env + '.json')
+function stableReportKey(config, env, identity, branch) {
+  const ledger = join(config.stateDir, 'report-keys', scopeKey(env, branch) + '.json')
   const keys = readJson(ledger, {})
   if (!Object.hasOwn(keys, identity)) {
     keys[identity] = `code-review:${env}:${randomUUID()}`
@@ -81,13 +100,13 @@ function stableReportKey(config, env, identity) {
   return keys[identity]
 }
 
-export function standaloneReportMetadata(config, env, day, title) {
-  const idempotency_key = stableReportKey(config, env, JSON.stringify(['patrol', day, title]))
-  return { branch: 'patrol', base_commit: '', head_commit: day, idempotency_key }
+export function standaloneReportMetadata(config, env, day, title, branch) {
+  const idempotency_key = stableReportKey(config, env, JSON.stringify([branch ?? 'patrol', day, title]), branch)
+  return { branch: branch ?? 'patrol', base_commit: '', head_commit: day, idempotency_key }
 }
 
-export function reviewReportMetadata(config, env, items) {
-  if (items.length === 1) {
+export function reviewReportMetadata(config, env, items, branch) {
+  if (items.length === 1 && !branch) {
     const { target, range } = items[0]
     const prefix = target.id === env ? `code-review:${env}` : `code-review:${env}:${target.id}`
     return {
@@ -99,9 +118,9 @@ export function reviewReportMetadata(config, env, items) {
   }
   const ordered = [...items].sort((a, b) => a.target.id.localeCompare(b.target.id))
   return {
-    branch: [...new Set(ordered.map(({ target }) => target.branch))].join(', ').slice(0, 255),
+    branch: branch ?? [...new Set(ordered.map(({ target }) => target.branch))].join(', ').slice(0, 255),
     base_commit: ordered.map(({ target, range }) => `${target.id}:${(range.base || 'init').slice(0, 8)}`).join(',').slice(0, 128),
     head_commit: ordered.map(({ target, range }) => `${target.id}:${range.head.slice(0, 8)}`).join(',').slice(0, 128),
-    idempotency_key: stableReportKey(config, env, JSON.stringify(ordered.map(({ target, range }) => [target.id, range.head]))),
+    idempotency_key: stableReportKey(config, env, JSON.stringify(ordered.map(({ target, range }) => [target.id, range.head])), branch),
   }
 }

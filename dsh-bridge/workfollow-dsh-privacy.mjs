@@ -1,10 +1,22 @@
 import { basename, dirname, isAbsolute, resolve } from 'node:path';
 
 export const ROOT_ACTIONS = Object.freeze([
-  'settings/describe', 'settings/update', 'settings/replace', 'settings/mutate',
+  'settings/describe', 'settings/update', 'settings/replace', 'settings/mutate', 'settings/openSettingsDocument',
   'credentials/describe', 'credentials/set', 'credentials/unset',
+  'llm/listConfigurableProviders', 'llm/listProviders', 'llm/discoverModels',
+  'web/listProviders',
+  'mcpManager/watch', 'mcpManager/probe', 'mcpManager/restart',
+  'connectors/watchServers', 'connectors/saveServer', 'connectors/removeServer', 'connectors/setServerEnabled',
+  'connectorAccounts/watch', 'connectorAccounts/start', 'connectorAccounts/cancel',
+  'pluginEvents/follow', 'pluginInventory/list',
+  'directoryPicker/pick', 'directoryPicker/list', 'directoryPicker/createDirectory',
+  'workspace/create', 'workspace/rename', 'workspace/delete', 'workspace/insertBefore', 'workspace/initializeDefault',
   'schedule/deliveryLimits', 'schedule/create', 'schedule/list', 'schedule/catalog',
   'schedule/view', 'schedule/history', 'schedule/run', 'schedule/deleteInactive', 'schedule/edit',
+  'readAloud/follow', 'readAloud/configure', 'readAloud/plan', 'readAloud/sample', 'readAloud/synthesize',
+  'speech/catalog', 'speech/follow', 'speech/configure', 'speech/prepare', 'speech/transcribe', 'speech/cancelPreparation',
+  'cotTranslation/limits', 'cotTranslation/translate',
+  'officeKit/generation', 'officeKit/render', 'officePreview/availability', 'officePreview/events',
 ]);
 
 export const SCHEDULE_USER = '__schedule__';
@@ -31,15 +43,109 @@ function failure({ code, message, details }) {
   return { ok: false, error: { code, message, details } };
 }
 
+function isPlainRecord(value) {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function exactKeys(value, expected) {
+  const keys = Reflect.ownKeys(value);
+  return keys.length === expected.length && expected.every((key) => Object.hasOwn(value, key));
+}
+
+function parseEventRejection(value) {
+  if (!isPlainRecord(value) || typeof value.name !== 'string' || !value.name || typeof value.message !== 'string') {
+    return undefined;
+  }
+  const keys = Reflect.ownKeys(value);
+  if (keys.some((key) => typeof key !== 'string' || !['name', 'message', 'code', 'details'].includes(key))) {
+    return undefined;
+  }
+  if (Object.hasOwn(value, 'code') && typeof value.code !== 'string') return undefined;
+  return {
+    name: value.name,
+    message: value.message,
+    ...(typeof value.code === 'string' ? { code: value.code } : {}),
+    ...(Object.hasOwn(value, 'details') ? { details: value.details } : {}),
+  };
+}
+
+function parseEventResultPayload(payload) {
+  if (!isPlainRecord(payload) || !exactKeys(payload, ['args'])) return undefined;
+  const args = payload.args;
+  if (!isPlainRecord(args) || !exactKeys(args, ['clientId', 'eventId', 'outcome'])) return undefined;
+  if (typeof args.clientId !== 'string' || !args.clientId || typeof args.eventId !== 'string' || !args.eventId) {
+    return undefined;
+  }
+  const outcome = args.outcome;
+  if (!isPlainRecord(outcome)) return undefined;
+  if (outcome.kind === 'next' && exactKeys(outcome, ['kind'])) {
+    return { clientId: args.clientId, eventId: args.eventId, outcome: { kind: 'next' } };
+  }
+  if (outcome.kind === 'result' && (exactKeys(outcome, ['kind']) || exactKeys(outcome, ['kind', 'value']))) {
+    return {
+      clientId: args.clientId,
+      eventId: args.eventId,
+      outcome: Object.hasOwn(outcome, 'value') ? { kind: 'result', value: outcome.value } : { kind: 'result' },
+    };
+  }
+  if (outcome.kind === 'rejected' && exactKeys(outcome, ['kind', 'error'])) {
+    const error = parseEventRejection(outcome.error);
+    if (!error) return undefined;
+    return { clientId: args.clientId, eventId: args.eventId, outcome: { kind: 'rejected', error } };
+  }
+  return undefined;
+}
+
 // Alpha.3 dispatches HTTP and multiplexed WebSocket RPC through this Gateway.
 // The real admin peer still owns the page and vetted management calls. All
 // other work uses the scoped peer so DSH also filters list and stream results.
 export function protectGateway(gateway, {
-  actorForPeer, scopedPeer, requestContext, owners, readAttachment, fileFence, acquire,
+  actorForPeer, scopedPeer, requestContext, owners, readAttachment, fileFence, acquire, onWorkspaceChanged,
 }) {
-  const { prepareInvocation, dispatchRpc, openWireStream, claimsEndpoint } = gateway;
+  const { prepareInvocation, dispatchRpc, openWireStream, claimsEndpoint, startRemoteEvent } = gateway;
   if ([prepareInvocation, dispatchRpc, openWireStream, claimsEndpoint].some((method) => typeof method !== 'function')) {
     throw new Error('WorkFollow 需要支持会话隔离的 DSH Gateway（0.2.3-alpha.3）。');
+  }
+
+  function canAnswerWaterfall(actor, pending) {
+    if (!actor || !pending?.frame) return false;
+    const { event, agentId } = pending.frame;
+    const record = owners.get(agentId);
+    if (!record || record.isScheduled) return false;
+    if (record.userId !== actor.userId) return false;
+    if (!actor.isOwner && !actor.allowedEnvs.has(record.envCode)) return false;
+    if (event === 'user-questions/request') return true;
+    if (event === 'approval/request') return actor.isOwner;
+    return false;
+  }
+
+  function deliverScopedWaterfalls(client, onlyEventIds) {
+    if (!client || client.answers || !gateway.pendingRemoteEvents || typeof gateway.deliverRemoteEvent !== 'function') {
+      return;
+    }
+    const actor = actorForPeer(client.peer);
+    if (!actor) return;
+    for (const [id, pending] of gateway.pendingRemoteEvents) {
+      if (onlyEventIds && !onlyEventIds.has(id)) continue;
+      if (pending.deliveries?.has(client)) continue;
+      if (canAnswerWaterfall(actor, pending)) gateway.deliverRemoteEvent(pending, client);
+    }
+  }
+
+  if (typeof startRemoteEvent === 'function' && gateway.pendingRemoteEvents instanceof Map && gateway.remoteEventClients instanceof Map) {
+    gateway.startRemoteEvent = function (source) {
+      const before = new Set(gateway.pendingRemoteEvents.keys());
+      const out = startRemoteEvent.call(this, source);
+      const added = new Set([...gateway.pendingRemoteEvents.keys()].filter((id) => !before.has(id)));
+      if (added.size > 0) {
+        for (const client of gateway.remoteEventClients.values()) {
+          deliverScopedWaterfalls(client, added);
+        }
+      }
+      return out;
+    };
   }
 
   gateway.claimsEndpoint = function (endpoint) {
@@ -54,6 +160,12 @@ export function protectGateway(gateway, {
 
     let args = request.args;
     let fileTarget;
+    if (request.namespace === 'commands' && !canAccessSession(actor, owners.get(args?.agentId), action)) {
+      throw denied(action, 'session-owner');
+    }
+    if (action === 'commands/execute' && !actor.isOwner && /^\s*\/permission(?:\s|$)/u.test(args?.line)) {
+      throw denied(action, 'admin-permission-command');
+    }
     const beforeSessionId = args?.request?.beforeSessionId;
     if (action === 'workspace/insertSessionBefore' && beforeSessionId !== undefined &&
         !canAccessSession(actor, owners.get(beforeSessionId), action)) {
@@ -107,7 +219,25 @@ export function protectGateway(gateway, {
   gateway.dispatchRpc = async function (action, payload, signal, peer) {
     const actor = actorForPeer(peer);
     if (!actor) return failure(denied(action, 'workfollow-peer'));
-    if (action === '$events/result') return failure(denied(action, 'host-events'));
+    if (action === '$events/result') {
+      const parsed = parseEventResultPayload(payload);
+      if (!parsed) return failure(denied(action, 'invalid-event-result'));
+      const client = gateway.remoteEventClients?.get(parsed.clientId);
+      if (!client || actorForPeer(client.peer)?.userId !== actor.userId) {
+        return failure(denied(action, 'event-client-owner'));
+      }
+      const pending = gateway.pendingRemoteEvents?.get(parsed.eventId);
+      if (pending) {
+        if (!pending.deliveries?.has(client) || !canAnswerWaterfall(actor, pending)) {
+          return failure(denied(action, 'session-owner'));
+        }
+        if (typeof gateway.receiveRemoteEventResult !== 'function') {
+          return failure(denied(action, 'host-events'));
+        }
+        gateway.receiveRemoteEventResult(client, parsed);
+      }
+      return { ok: true, value: undefined };
+    }
     if (action === 'session/inspect') {
       const sessionId = payload?.args?.request?.sessionId;
       if (!canAccessSession(actor, owners.get(sessionId), action)) return failure(denied(action, 'session-owner'));
@@ -128,6 +258,12 @@ export function protectGateway(gateway, {
     try {
       result = await requestContext.run({ ...actor, action }, () => dispatchRpc.call(this, action, payload, signal, peer));
       if (result.ok) {
+        if ((action === 'workspace/create' || action === 'workspace/delete') && actor.isOwner) {
+          onWorkspaceChanged?.(actor);
+        }
+        if (action === 'commands/list' && !actor.isOwner) {
+          return { ...result, value: result.value.filter(({ name }) => name !== 'permission') };
+        }
         const visible = (id) => canAccessSession(actor, owners.get(id), 'session/list');
         const field = WORKSPACE_SESSION_SETS.get(action);
         if (field) return { ...result, value: { ...result.value, [field]: result.value[field].filter(visible) } };
@@ -142,14 +278,26 @@ export function protectGateway(gateway, {
     }
   };
 
-  gateway.openWireStream = function (action, payload, uplink, peer, ...rest) {
+  gateway.openWireStream = async function (action, payload, uplink, peer, ...rest) {
     const actor = actorForPeer(peer);
     if (!actor) throw denied(action, 'workfollow-peer');
     const eventPeer = action === '$events' ? scopedPeer(actor) : peer;
-    return requestContext.run({ ...actor, action }, () => openWireStream.call(this, action, payload, uplink, eventPeer, ...rest));
+    const iterable = await requestContext.run({ ...actor, action }, () => openWireStream.call(this, action, payload, uplink, eventPeer, ...rest));
+    if (action !== '$events') return iterable;
+    return (async function* () {
+      for await (const item of iterable) {
+        if (item?.type === 'ready' && typeof item.clientId === 'string') {
+          deliverScopedWaterfalls(gateway.remoteEventClients?.get(item.clientId));
+        }
+        yield item;
+      }
+    })();
   };
 
-  return () => Object.assign(gateway, { prepareInvocation, dispatchRpc, openWireStream, claimsEndpoint });
+  return () => Object.assign(gateway, {
+    prepareInvocation, dispatchRpc, openWireStream, claimsEndpoint,
+    ...(typeof startRemoteEvent === 'function' ? { startRemoteEvent } : {}),
+  });
 }
 
 export function protectSearchProcess(subprocess, searchExclusions) {

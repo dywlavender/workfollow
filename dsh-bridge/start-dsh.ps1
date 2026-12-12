@@ -15,7 +15,7 @@ $env:DSH_HOME = if ($env:WF_DSH_HOME) { $env:WF_DSH_HOME } else { Join-Path $Dir
 $env:DSH_PERMISSION_MODE = "read-only"
 
 if (-not (Test-Path $env:WF_DSH_BRIDGE_CONFIG)) {
-  Write-Error "未找到配置文件：$($env:WF_DSH_BRIDGE_CONFIG)。请先复制 bridge.example.json 为 bridge.json 并修改内网 IP、令牌与四个环境目录路径。"
+  Write-Error "未找到配置文件：$($env:WF_DSH_BRIDGE_CONFIG)。请先复制 bridge.example.json 为 bridge.json 并修改内网 IP、令牌与实际工作区的目录路径。"
 }
 
 $cfg = Get-Content -Raw -Encoding UTF8 $env:WF_DSH_BRIDGE_CONFIG | ConvertFrom-Json

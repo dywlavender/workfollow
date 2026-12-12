@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import { setImmediate as yieldToEvents } from 'node:timers/promises'
-import { isMain, isSameOrInsideReal, loadConfig, logger, readJson, sameDirectory, writeJson } from './config.mjs'
+import { isMain, isSameOrInsideReal, loadConfig, logger, readJson, sameDirectory, validateGitBranch, writeJson } from './config.mjs'
 import { loadBridge, resolveEnvironmentRoot } from './dsh-client.mjs'
-import { collectEnvironmentReviewMaterial, environmentReviewEvidence, prepareReviewRanges, reviewEntry } from './review-material.mjs'
+import { collectEnvironmentReviewMaterial, environmentReviewEvidence, prepareReviewRanges, reviewCursorKey, reviewEntry } from './review-material.mjs'
 import { deliverPendingReport, loadPendingReport, mergeTeamIds, queueReport, reviewReportMetadata,
   reviewRunPath, reviewStatePath, saveReviewEntries, standaloneReportMetadata } from './report-delivery.mjs'
 import { syncRepos, withSyncLock } from './sync-repos.mjs'
@@ -32,9 +32,9 @@ function publicationResult(published) {
   }
 }
 
-async function tryDelivery(config, env, pending, teams, state, credentials, signal, log) {
+async function tryDelivery(config, env, pending, teams, state, credentials, signal, log, branch) {
   try {
-    const published = await deliverPendingReport(config, env, pending, teams, state, credentials.internalToken, signal)
+    const published = await deliverPendingReport(config, env, pending, teams, state, credentials.internalToken, signal, branch)
     if (published.length) {
       log(`${env} 已确认发布至 ${published.length} 个团队`)
       return publicationResult(published)
@@ -48,20 +48,21 @@ async function tryDelivery(config, env, pending, teams, state, credentials, sign
   }
 }
 
-async function syncTargets(config, targets, signal) {
+async function syncTargets(config, targets, signal, branch) {
   const log = logger(config, 'sync', false)
   const results = new Map()
   // Yield between mirrors so an abort can be received while the worker holds the lock.
   for (const target of targets) {
     await yieldToEvents()
     signal?.throwIfAborted()
-    results.set(target.id, syncRepos(config, [target], { log }).get(target.id))
+    results.set(target.id, syncRepos(config, [target], { log, branches: branch ? [branch] : [] }).get(target.id))
   }
   return results
 }
 
 export async function syncAndDiff(config, args, session, signal) {
   const { env_code: env, sync_only: syncOnly = false, force = false } = args
+  const branch = args.branch === undefined ? undefined : validateGitBranch(args.branch)
   if (typeof syncOnly !== 'boolean' || typeof force !== 'boolean' || (env === 'ALL' && !syncOnly)) {
     throw new Error('ALL 只能用于单纯同步')
   }
@@ -74,7 +75,7 @@ export async function syncAndDiff(config, args, session, signal) {
   if (!syncOnly && !selected.reviewTargets.length) throw new Error('该环境没有启用代码评审')
 
   return withSyncLock(config, async () => {
-    const synced = await syncTargets(config, targets, signal)
+    const synced = await syncTargets(config, targets, signal, branch)
     const failed = [...synced].filter(([, item]) => item.status !== 'ok')
       .map(([id, item]) => ({ id, error: item.error }))
     if (syncOnly) {
@@ -87,9 +88,9 @@ export async function syncAndDiff(config, args, session, signal) {
 
     const state = readJson(reviewStatePath(config), {})
     const log = logger(config, 'review', false)
-    const pending = loadPendingReport(config, env, selected.reviewTargets)
+    const pending = loadPendingReport(config, env, selected.reviewTargets, branch)
     if (pending) {
-      const retry = await tryDelivery(config, env, pending, selected.teams, state, credentials, signal, log)
+      const retry = await tryDelivery(config, env, pending, selected.teams, state, credentials, signal, log, branch)
       if (!retry.ok) return retry
     }
     const required = new Set(targets.filter((target) => !target.envCode || target.reviewEnabled).map((target) => target.id))
@@ -97,26 +98,27 @@ export async function syncAndDiff(config, args, session, signal) {
       return { ok: false, message: '代码或 Skill 同步未完成', failed_repos: failed }
     }
 
-    const { items, initial, baselines } = prepareReviewRanges(config, selected.reviewTargets, synced, state, { force, log })
+    const { items, initial, baselines, matched } = prepareReviewRanges(config, selected.reviewTargets, synced, state, { force, log, branch })
     saveReviewEntries(config, state, initial)
-    if (!items.length) return { ok: true, has_changes: false, message: '无新增提交，无需评审' }
+    if (!items.length) return { ok: true, has_changes: false, message: matched ? '无新增提交，无需评审' :
+      '当前工作区没有微服务包含分支 ' + branch }
 
     saveReviewEntries(config, state, baselines)
     signal?.throwIfAborted()
-    const collected = await collectEnvironmentReviewMaterial(selected.root, items, config)
+    const collected = await collectEnvironmentReviewMaterial(selected.root, items, config, signal)
     signal?.throwIfAborted()
     const runId = randomUUID()
     const changedServices = items.map(({ target }) => target.id)
     writeJson(reviewRunPath(config, runId), {
-      session_id: session.id, env_code: env,
-      metadata: reviewReportMetadata(config, env, items),
+      session_id: session.id, env_code: env, branch,
+      metadata: reviewReportMetadata(config, env, items, branch),
       team_ids: selected.teams,
-      cursors: Object.fromEntries(items.map(({ target, range }) => [target.id, range.head])),
+      cursors: Object.fromEntries(items.map(({ target, range }) => [reviewCursorKey(target, branch), range.head])),
       previous: Object.fromEntries(items.map(({ target, previous }) => [target.id, previous])),
       changed_services: changedServices,
     })
     return {
-      ok: true, has_changes: true, run_id: runId, env_code: env,
+      ok: true, has_changes: true, run_id: runId, env_code: env, branch,
       changed_services: changedServices,
       total_commits: collected.reduce((total, item) => total + item.range.count, 0),
       material_text: environmentReviewEvidence(collected, config.review.commitLimit),
@@ -140,6 +142,7 @@ function resolveTeams(requested, configured, run) {
 
 export async function publishPatrolReport(config, args, session, signal) {
   const { env_code: env, run_id: runId, has_issues: hasIssues } = args
+  const branch = args.branch === undefined ? undefined : validateGitBranch(args.branch)
   if (typeof hasIssues !== 'boolean') throw new Error('请明确本次巡检是否有问题')
   const summary = reportText(args.summary, '摘要', 120)
   const markdown = typeof args.markdown === 'string' ? args.markdown.trim() : ''
@@ -147,37 +150,37 @@ export async function publishPatrolReport(config, args, session, signal) {
   const credentials = loadBridge(config)
   const selected = environment(config, credentials, env, session)
   const day = SHANGHAI_DAY.format()
-  const title = reportText(args.title ?? `【每日质量巡检】${env}（${day} · ${hasIssues ? '发现问题' : '正常'}）`, '标题', 200)
+  const title = reportText(args.title ?? `【每日质量巡检】${branch ?? env}（${day} · ${hasIssues ? '发现问题' : '正常'}）`, '标题', 200)
   const category = reportText(args.category_name ?? config.review.categoryName, '分类', 120)
 
   return withSyncLock(config, async () => {
     const state = readJson(reviewStatePath(config), {})
     const log = logger(config, 'review', false)
-    const existing = loadPendingReport(config, env, selected.reviewTargets)
-    if (existing) {
-      const retry = await tryDelivery(config, env, existing, selected.teams, state, credentials, signal, log)
-      if (!retry.ok || (runId && runId === existing.run_id)) return retry
-    }
+    const existing = loadPendingReport(config, env, selected.reviewTargets, branch)
     const run = runId === undefined ? null : readJson(reviewRunPath(config, runId), null)
-    if (runId !== undefined && (!run || run.session_id !== session.id || run.env_code !== env)) {
-      throw new Error('找不到当前定时任务的评审批次，请重新获取增量变更')
+    if (runId !== undefined && (!run || run.session_id !== session.id || run.env_code !== env || run.branch !== branch)) {
+      throw new Error('找不到当前定时任务和分支的评审批次，请重新获取增量变更')
+    }
+    if (existing) {
+      const retry = await tryDelivery(config, env, existing, selected.teams, state, credentials, signal, log, branch)
+      if (!retry.ok || (runId && runId === existing.run_id)) return retry
     }
     if (run) {
       const current = new Map(selected.reviewTargets.map((target) => [target.id, target]))
       if (Object.entries(run.previous).some(([id, previous]) => !current.has(id) ||
-          (reviewEntry(state, selected.reviewTargets, current.get(id)).last_reviewed_commit ?? null) !== previous)) {
+          (reviewEntry(state, selected.reviewTargets, current.get(id), branch).last_reviewed_commit ?? null) !== previous)) {
         throw new Error('另一任务已更新评审进度，请重新获取增量变更')
       }
     }
     const teams = resolveTeams(args.team_ids, selected.teams, run)
     const report = {
-      ...(run?.metadata ?? standaloneReportMetadata(config, env, day, title)),
+      ...(run?.metadata ?? standaloneReportMetadata(config, env, day, title, branch)),
       env_code: env, title, summary, markdown, category_name: category,
-      tags: ['质量巡检', env], notify_members: hasIssues,
+      tags: [...new Set(['质量巡检', env, ...(branch ? [branch.slice(0, 120)] : [])])], notify_members: hasIssues,
     }
     const pending = { report, team_ids: teams, cursors: run?.cursors ?? {}, ...(runId ? { run_id: runId } : {}) }
-    queueReport(config, env, day, pending)
-    return tryDelivery(config, env, pending, selected.teams, state, credentials, signal, log)
+    queueReport(config, env, day, pending, branch)
+    return tryDelivery(config, env, pending, selected.teams, state, credentials, signal, log, branch)
   }, { signal })
 }
 

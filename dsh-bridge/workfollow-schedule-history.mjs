@@ -2,9 +2,23 @@ import { isSafeId } from './workfollow-user-files.mjs';
 
 const path = '/workfollow-schedule-history';
 const scheduleBundle = '@deepseek-ai/dsh-client-ui-schedule/client.js';
-const bundleParameter = '&wf-schedule-history=1';
+const bundleParameter = '&wf-schedule-history=3';
 const nativeHistoryAction = 'disabled:!availableSessionIds.includes(record.targetSessionId),onClick:()=>{onOpenSession(record.targetSessionId)}';
 const readOnlyHistoryAction = `onClick:()=>{window.open(new URL(${JSON.stringify(path.slice(1) + '/')}+encodeURIComponent(record.targetSessionId),location.href),"_blank","noopener")}`;
+
+// This is the same pinned Alpha.3 editor used by the native manager and task tabs.
+const targetRow = 'draft.target!==`session`&&(0,react_jsx_runtime.jsx)(RuleSelectRow,';
+const permissionRow = '(0,react_jsx_runtime.jsx)("p",{className:TaskManagerPage_module_css_default.detailNotice,role:"status",children:draft.target==="session"?"执行权限 · 沿用目标对话，完全权限下可写入文件并执行脚本":"执行权限 · 独立只读会话，不能修改代码或执行脚本"}),';
+
+export function renderScheduleBundle(script) {
+  if (!script.includes(nativeHistoryAction) || !script.includes(targetRow)) {
+    throw new Error('不支持当前 DSH 定时任务界面，请检查 DSH 版本。');
+  }
+  return script
+    .replace(nativeHistoryAction, readOnlyHistoryAction)
+    .replace(targetRow, permissionRow + targetRow)
+    .replace('请根据需求创建一个自动化任务。', '请创建自动化任务，并说明执行权限。独立会话只读，复用当前会话时沿用当前权限。');
+}
 
 export function connectScheduleHistory(clientModules) {
   const { graphFor, fetchBundle } = clientModules;
@@ -24,9 +38,7 @@ export function connectScheduleHistory(clientModules) {
     if (!response.ok || request.method !== 'GET') return response;
     const script = await response.text();
     // Alpha.3 enables the history button only for IDs in the ordinary chat list.
-    // Replace that one action in the served bundle, leaving installed files intact.
-    if (!script.includes(nativeHistoryAction)) throw new Error('不支持当前 DSH 定时历史按钮，请检查 DSH 版本。');
-    return new Response(script.replace(nativeHistoryAction, readOnlyHistoryAction), {
+    return new Response(renderScheduleBundle(script), {
       headers: { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'private, no-store' },
     });
   };

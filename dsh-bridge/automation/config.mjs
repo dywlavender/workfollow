@@ -18,7 +18,7 @@ export function readJson(path, fallback) {
 
 export function writePrivate(path, contents) {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
-  const temporary = `${path}.${randomUUID()}.tmp`
+  const temporary = join(dirname(path), `.workfollow-${randomUUID()}.tmp`)
   try {
     writeFileSync(temporary, contents, { mode: 0o600, flag: 'wx' })
     renameSync(temporary, path)
@@ -50,6 +50,16 @@ export function isSameOrInsideReal(child, parent) {
   return isInside(realpathSync(child), realpathSync(parent))
 }
 
+export function validateGitBranch(branch) {
+  if (typeof branch !== 'string' || !branch || Buffer.byteLength(branch) > 128 || branch.startsWith('-') ||
+      branch === 'HEAD' || branch === '@' || branch.includes('..') || branch.includes('@{') || branch.endsWith('.') ||
+      /[\s~^:*?\[\\\u0000-\u001f\u007f]/u.test(branch) ||
+      branch.split('/').some((part) => !part || part.startsWith('.') || part.endsWith('.lock'))) {
+    throw new Error('Git 分支名无效')
+  }
+  return branch
+}
+
 function requiredText(value, name) {
   if (typeof value !== 'string' || !value.trim()) throw new Error(`配置项 ${name} 不能为空`)
   return value.trim()
@@ -71,6 +81,18 @@ function positiveInteger(value, fallback, name) {
   const number = value ?? fallback
   if (!Number.isSafeInteger(number) || number < 1) throw new Error(`配置项 ${name} 必须是正整数`)
   return number
+}
+
+export function gitSettings(raw = {}, file) {
+  const authMode = raw.auth_mode ?? 'credential_manager'
+  if (!['credential_manager', 'askpass_file'].includes(authMode)) throw new Error('未知的 Git 认证方式')
+  return {
+    authMode,
+    credentialsFile: resolve(dirname(file), requiredText(raw.credentials_file ?? '../.secrets/git-credentials.json', 'git.credentials_file')),
+    allowInsecureHttp: raw.allow_insecure_http === true,
+    timeoutMs: positiveInteger(raw.timeout_seconds, 120, 'git.timeout_seconds') * 1000,
+    fetchAllBranches: raw.fetch_all_branches,
+  }
 }
 
 function probeGitValue(cwd, args) {
@@ -176,6 +198,7 @@ function discoverTargetsFromBridge(bridgePath, autoDiscover, rawGit, manualPaths
         reviewEnabled: reviewEnvs ? reviewEnvs.has(envCode) : true,
         teamIds: envTeamIds,
         hardReset: defaultHardReset,
+        fetchAllBranches: rawGit?.fetch_all_branches ?? true,
         discovered: true,
       })
     }
@@ -188,12 +211,14 @@ export function loadConfig(path = DEFAULT_CONFIG) {
   const raw = readJson(file)
   const fromConfig = (value, name) => resolve(dirname(file), requiredText(value, name))
   const stateDir = fromConfig(raw.state_dir ?? '../.automation-state', 'state_dir')
-  const authMode = raw.git?.auth_mode ?? 'credential_manager'
-  if (!['credential_manager', 'askpass_file'].includes(authMode)) throw new Error('未知的 Git 认证方式')
-  const credentialsFile = fromConfig(raw.git?.credentials_file ?? '../.secrets/git-credentials.json', 'git.credentials_file')
+  const git = gitSettings(raw.git ?? {}, file)
+  const { authMode, credentialsFile } = git
   const bridgePath = fromConfig(raw.bridge_config_path ?? '../bridge.json', 'bridge_config_path')
   const autoDiscover = raw.auto_discover && typeof raw.auto_discover === 'object' ? raw.auto_discover : {}
   const autoDiscoverEnabled = autoDiscover.enabled === true
+  const reviewBranches = autoDiscover.review_branches ?? []
+  if (!Array.isArray(reviewBranches)) throw new Error('auto_discover.review_branches 必须是 Git 分支名列表')
+  if (git.fetchAllBranches !== undefined && typeof git.fetchAllBranches !== 'boolean') throw new Error('git.fetch_all_branches 必须为布尔值')
   const rawTargets = Array.isArray(raw.sync_targets) ? raw.sync_targets : []
   if (!rawTargets.length && !autoDiscoverEnabled) throw new Error('请设置 sync_targets 或启用 auto_discover')
   const ids = new Set()
@@ -208,6 +233,7 @@ export function loadConfig(path = DEFAULT_CONFIG) {
       reviewEnabled: item.review_enabled === true,
       teamIds: item.team_ids ?? [],
       hardReset: (item.reset_hard ?? raw.git?.reset_hard) === true,
+      fetchAllBranches: item.fetch_all_branches ?? (item.env_code ? git.fetchAllBranches ?? true : false),
     }
     const pathKey = pathComparisonKey(target.path)
     if (!TARGET_ID.test(target.id) || ids.has(target.id) || paths.has(pathKey)) {
@@ -218,6 +244,7 @@ export function loadConfig(path = DEFAULT_CONFIG) {
     if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(target.remote) || target.branch.startsWith('-')) {
       throw new Error(`${target.id} 的 Git 远端名或分支名无效`)
     }
+    if (typeof target.fetchAllBranches !== 'boolean') throw new Error(`${target.id} 的 fetch_all_branches 必须为布尔值`)
     if (isInside(stateDir, target.path) || isInside(bridgePath, target.path)
         || (authMode === 'askpass_file' && isInside(credentialsFile, target.path))) {
       throw new Error(`${target.id} 的状态和凭据文件必须置于 Git 工作树之外`)
@@ -268,13 +295,9 @@ export function loadConfig(path = DEFAULT_CONFIG) {
     bridgePath,
     workfollowUrl: httpUrl(raw.workfollow_api_url ?? 'http://127.0.0.1:8123', 'workfollow_api_url'),
     dshUrl: httpUrl(raw.dsh_bridge_url ?? 'http://127.0.0.1:3089', 'dsh_bridge_url'),
-    git: {
-      authMode,
-      credentialsFile,
-      allowInsecureHttp: raw.git?.allow_insecure_http === true,
-      timeoutMs: positiveInteger(raw.git?.timeout_seconds, 120, 'git.timeout_seconds') * 1000,
-    },
+    git,
     review: {
+      branches: [...new Set(reviewBranches.map(validateGitBranch))],
       lookbackHours: positiveInteger(review.initial_lookback_hours, 24, 'review.initial_lookback_hours'),
       commitLimit: positiveInteger(review.max_commits_per_run, 50, 'review.max_commits_per_run'),
       diffLimit: positiveInteger(review.max_diff_bytes, 120_000, 'review.max_diff_bytes'),
@@ -294,10 +317,12 @@ export function parseOptions(args, review = false) {
     if (option === '--help' || option === '-h') options.help = true
     else if (option === '--dry-run') options.dryRun = true
     else if (option === '--force' && review) options.force = true
-    else if (option === '--config' || option === '--env') {
+    else if (option === '--config' || option === '--env' || (review && option === '--branch')) {
       const value = args[++index]
       if (!value || value.startsWith('--')) throw new Error(`${option} 缺少参数`)
-      options[option === '--env' ? 'env' : 'configPath'] = value
+      if (option === '--config') options.configPath = value
+      if (option === '--env') options.env = value
+      if (option === '--branch') options.branch = validateGitBranch(value)
     } else throw new Error(`未知选项：${option}`)
   }
   return options

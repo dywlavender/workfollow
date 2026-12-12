@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import json
 
 import httpx
 
 from app.api.routes import dsh_proxy
-from app.api.routes.dsh_proxy import _build_bridge_headers, resolve_allowed_envs
+from app.api.routes.dsh_proxy import DshAccess, _build_bridge_headers, resolve_access
 from app.core.config import Settings, get_settings
 from app.main import app
 from app.models.auth import SystemRole, User, UserStatus
@@ -24,9 +25,10 @@ def test_build_bridge_headers_strips_spoofed_and_cookie_headers() -> None:
         ("X-WF-User-Role", "ROOT"),
         ("X-WF-Allowed-Envs", "SITA,SITB,SITC,UAT"),
         ("X-WF-Internal-Token", "forged"),
+        ("X-WF-Log-Envs", "UAT"), ("X-WF-Database-Envs", "UAT"),
         ("Content-Type", "application/json"),
     ]
-    headers = _build_bridge_headers(incoming, user, ["SITA"], settings)
+    headers = _build_bridge_headers(incoming, user, DshAccess(("SITA",), ("SITA",)), settings)
     assert "Cookie" not in headers and "cookie" not in headers
     assert "Authorization" not in headers
     assert "Host" not in headers and "Origin" not in headers
@@ -34,6 +36,8 @@ def test_build_bridge_headers_strips_spoofed_and_cookie_headers() -> None:
     assert headers["X-WF-Internal-Token"] == "secret-token-12345678"
     assert headers["X-WF-User-Id"] == "user-1"
     assert headers["X-WF-User-Role"] == "NORMAL"
+    assert headers["X-WF-Log-Envs"] == "SITA"
+    assert headers["X-WF-Database-Envs"] == ""
     assert headers["X-WF-Allowed-Envs"] == "SITA"
 
 
@@ -42,7 +46,6 @@ def test_resolve_allowed_envs_respects_team_grants_and_revocation(db) -> None:
         dsh_web_url="http://127.0.0.1:3089",
         dsh_internal_token="secret-token-12345678",
         dsh_environments=["SITA", "SITB", "SITC", "UAT"],
-        dsh_default_open_all_envs=True,
     )
     root = User(id="root-1", username="root_u", nickname="Root", password_hash="x", system_role=SystemRole.ROOT, status=UserStatus.ACTIVE)
     alice = User(id="alice-1", username="alice_u", nickname="Alice", password_hash="x", system_role=SystemRole.NORMAL, status=UserStatus.ACTIVE)
@@ -54,21 +57,38 @@ def test_resolve_allowed_envs_respects_team_grants_and_revocation(db) -> None:
     db.add(membership)
     db.commit()
 
-    # Before any grant exists, default_open_all_envs opens all configured environments.
-    assert resolve_allowed_envs(alice, db, settings) == ["SITA", "SITB", "SITC", "UAT"]
-    assert resolve_allowed_envs(bob, db, settings) == ["SITA", "SITB", "SITC", "UAT"]
-
-    # Once a grant is configured for Team A -> SITA only:
-    db.add(DshTeamEnvironmentGrant(team_id=team_a.id, env_code="SITA", created_by=root.id))
+    assert resolve_access(alice, db, settings) == resolve_access(bob, db, settings) == DshAccess(())
+    grant = DshTeamEnvironmentGrant(team_id=team_a.id, env_code="SITA", created_by=root.id, allow_logs=True)
+    db.add(grant)
     db.commit()
-    assert resolve_allowed_envs(root, db, settings) == ["SITA", "SITB", "SITC", "UAT"]
-    assert resolve_allowed_envs(alice, db, settings) == ["SITA"]
-    assert resolve_allowed_envs(bob, db, settings) == []
-
-    # After removing Alice from Team A, Alice immediately loses access.
+    all_codes = tuple(settings.dsh_environments)
+    assert resolve_access(root, db, settings) == DshAccess(all_codes, all_codes, all_codes)
+    assert resolve_access(alice, db, settings) == DshAccess(("SITA",), ("SITA",))
+    assert resolve_access(bob, db, settings) == DshAccess(())
     membership.status = TeamMemberStatus.REMOVED
     db.commit()
-    assert resolve_allowed_envs(alice, db, settings) == []
+    assert resolve_access(alice, db, settings) == DshAccess(())
+    db.delete(grant)
+    db.commit()
+    assert resolve_access(alice, db, settings) == resolve_access(bob, db, settings) == DshAccess(())
+
+
+def test_dsh_grants_separate_diagnostics_and_clear_with_code(client, db, user_id, monkeypatch):
+    mock_bridge(monkeypatch, lambda _: httpx.Response(200, json={}))
+    user = db.get(User, user_id)
+    team = Team(id="team", name="Demo", owner_id=user.id)
+    db.add(team)
+    db.commit()
+    path = "/api/dsh/grants/team"
+    payload = {"environments": ["SITA"], "log_envs": [], "database_envs": ["SITA"]}
+    assert client.put(path, json=payload).status_code == 403
+    user.system_role = SystemRole.ROOT
+    db.commit()
+    assert client.put(path, json={**payload, "environments": []}).status_code == 400
+    assert client.put(path, json=payload).json()["database_envs"] == ["SITA"]
+    assert client.get("/api/dsh/grants").json()["teams"][0]["log_envs"] == []
+    assert client.put(path, json={"environments": []}).json()["database_envs"] == []
+    assert not client.get("/api/dsh/grants").json()["has_any_grants"]
 
 
 def test_dsh_disabled_returns_disabled_status_and_404_proxy(client) -> None:
@@ -168,3 +188,54 @@ def test_dsh_user_file_uses_authenticated_identity_and_forces_download(client, u
     assert response.headers["Content-Disposition"].startswith("attachment; filename*=UTF-8''")
     assert response.headers["X-Content-Type-Options"] == "nosniff"
     assert client.get("/api/dsh/user-files/session-1/bad%5Cname.html").status_code == 400
+
+def test_personal_files_bound_to_authenticated_account(client, user_id, monkeypatch):
+    def upstream(request):
+        assert request.headers["x-wf-user-id"] == user_id
+        assert request.url.path == "/internal/workfollow/files"
+        assert json.loads(request.content)["action"] == "download"
+        return httpx.Response(200, content=b"# personal")
+
+    mock_bridge(monkeypatch, upstream)
+    action = {"action": "download", "path": "notes/report.md"}
+    assert client.post("/api/dsh/files", json={**action, "user_id": "other"}).status_code == 422
+    result = client.post("/api/dsh/files", json=action)
+    assert result.content == b"# personal"
+    assert result.headers["content-disposition"].endswith("report.md")
+    assert "no-store" in result.headers["cache-control"]
+
+
+def test_websocket_rechecks_role_before_forwarding(client, db, user_id, monkeypatch):
+    settings = get_settings().model_copy(update={"dsh_web_url": "http://127.0.0.1:3089"})
+    monkeypatch.setattr(dsh_proxy, "get_settings", lambda: settings)
+    monkeypatch.setattr(dsh_proxy, "SessionLocal", lambda: type(db)(bind=db.get_bind()))
+    forwarded = []
+
+    class Upstream:
+        subprotocol = None
+
+        async def send(self, value):
+            forwarded.append(value)
+
+        async def close(self):
+            pass
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            await asyncio.Future()
+
+    async def connect(*args, **kwargs):
+        return Upstream()
+
+    monkeypatch.setattr(dsh_proxy.websockets, "connect", connect)
+    admin = db.get(User, user_id)
+    admin.system_role = SystemRole.ROOT
+    db.commit()
+    with client.websocket_connect("/dsh/socket") as ws:
+        admin.system_role = SystemRole.NORMAL
+        db.commit()
+        ws.send_text("new request")
+        assert ws.receive()["type"] == "websocket.close"
+    assert not forwarded

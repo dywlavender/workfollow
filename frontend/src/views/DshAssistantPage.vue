@@ -1,26 +1,26 @@
 <script setup lang="ts">
-import { IconRefresh, IconShieldLock } from '@tabler/icons-vue'
+import { IconFolder, IconRefresh, IconShieldLock } from '@tabler/icons-vue'
 import {
   NButton,
   NCheckbox,
-  NCheckboxGroup,
   NDivider,
   NDrawer,
   NDrawerContent,
   NEmpty,
   NInputNumber,
-  NSpace,
   NTag,
   useMessage,
 } from 'naive-ui'
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 
-import { dshPoolLoad, useDshAssistantStore, type DshGrantsResponse } from '@/stores/dshAssistant'
+import DshFilesDrawer from '@/components/DshFilesDrawer.vue'
+import { dshPoolLoad, type DshTeamGrant, useDshAssistantStore, type DshGrantsResponse } from '@/stores/dshAssistant'
 
+const props = withDefaults(defineProps<{ visible?: boolean }>(), { visible: true })
 const dsh = useDshAssistantStore()
 const message = useMessage()
 
-const iframeKey = ref(0)
+const filesOpen = ref(false)
 const drawerOpen = ref(false)
 const drawerLoading = ref(false)
 const savingLimits = ref(false)
@@ -38,6 +38,11 @@ const isEnabled = computed(() => Boolean(dsh.status?.enabled))
 const isOnline = computed(() => Boolean(dsh.status?.online))
 const isAdmin = computed(() => Boolean(dsh.status?.is_admin))
 const allowedEnvs = computed(() => dsh.status?.allowed_envs ?? [])
+// A failed load probe says nothing about an already connected Harness tab.
+const showFrame = computed<boolean>((alreadyOpen) => isEnabled.value && (isOnline.value || alreadyOpen === true))
+const accessKey = computed(() => isAdmin.value ? 'root' : JSON.stringify(
+  [allowedEnvs.value, dsh.status?.log_envs, dsh.status?.database_envs].map(items => [...(items ?? [])].sort()),
+))
 const loadSummary = computed(() => {
   const limits = dsh.status?.limits
   const load = dsh.status?.load
@@ -48,13 +53,6 @@ const loadSummary = computed(() => {
   const draining = !adminCapacity && adminRunning ? `（${adminRunning} 轮运行中）` : ''
   return `普通池 ${standardRunning}/${limits.max_concurrent} · ${reserved}${draining} · 排队 ${standardQueued + adminQueued}`
 })
-
-async function reloadStatus() {
-  await dsh.refresh()
-  if (dsh.status?.online) {
-    iframeKey.value += 1
-  }
-}
 
 async function openAdminDrawer() {
   drawerOpen.value = true
@@ -97,18 +95,30 @@ async function onSaveLimits() {
   }
 }
 
-async function onUpdateTeamEnvs(teamId: string, nextEnvs: (string | number)[]) {
+const permissions = [
+  { key: 'environments', label: '代码' },
+  { key: 'log_envs', label: '日志' },
+  { key: 'database_envs', label: '数据库' },
+] as const
+
+async function updateGrant(team: DshTeamGrant, env: string, key: typeof permissions[number]['key'], checked: boolean) {
+  const teamId = team.team_id
+  const next = { ...team, [key]: checked ? [...team[key], env] : team[key].filter(code => code !== env) }
+  if (key === 'environments' && !checked) {
+    next.log_envs = team.log_envs.filter(code => code !== env)
+    next.database_envs = team.database_envs.filter(code => code !== env)
+  }
   savingTeamId.value = teamId
   try {
-    const updated = await dsh.saveTeamGrants(teamId, nextEnvs.map(String))
+    const updated = await dsh.saveTeamGrants(next)
     if (grantsData.value) {
       grantsData.value = {
         ...grantsData.value,
-        has_any_grants: true,
+        has_any_grants: grantsData.value.teams.some(item => (item.team_id === teamId ? updated : item).environments.length > 0),
         teams: grantsData.value.teams.map((item) => (item.team_id === teamId ? updated : item)),
       }
     }
-    message.success(`已更新「${updated.team_name}」可用环境`)
+    message.success(`已更新「${updated.team_name}」权限`)
     await dsh.refresh()
   } catch {
     message.error('保存环境权限失败')
@@ -117,16 +127,21 @@ async function onUpdateTeamEnvs(teamId: string, nextEnvs: (string | number)[]) {
   }
 }
 
-onMounted(() => {
-  void dsh.refresh()
+watch(() => props.visible, (visible) => {
+  if (visible) void dsh.refresh()
+  else { drawerOpen.value = false; filesOpen.value = false }
+}, { immediate: true })
+watch(isAdmin, (admin) => {
+  if (!admin) drawerOpen.value = false
 })
 </script>
 
 <template>
-  <section class="dsh-page">
+  <section v-show="visible" class="dsh-page">
     <header v-if="isEnabled" class="dsh-topbar">
       <div class="dsh-topbar-left">
         <span class="dsh-title">代码助手</span>
+        <span v-if="!isAdmin" class="dsh-hint" title="可读写个人文件，代码环境仅可查看">个人工作区</span>
         <span v-if="allowedEnvs.length" class="dsh-envs">
           <NTag v-for="env in allowedEnvs" :key="env" size="small" :bordered="false">
             {{ env }}
@@ -136,9 +151,13 @@ onMounted(() => {
       </div>
       <div class="dsh-topbar-actions">
         <span v-if="isOnline && loadSummary" class="dsh-load">{{ loadSummary }}</span>
-        <NButton v-if="!isOnline" size="small" secondary @click="reloadStatus">
+        <NButton v-if="!isOnline" size="small" secondary :loading="dsh.loading" @click="dsh.refresh()">
           <template #icon><IconRefresh :size="15" /></template>
           重试连接
+        </NButton>
+        <NButton v-if="isOnline" size="small" secondary @click="filesOpen = true">
+          <template #icon><IconFolder :size="16" /></template>
+          我的文件
         </NButton>
         <NButton v-if="isAdmin" size="small" secondary @click="openAdminDrawer">
           <template #icon><IconShieldLock :size="15" /></template>
@@ -147,27 +166,30 @@ onMounted(() => {
       </div>
     </header>
 
-    <div v-if="!isEnabled" class="dsh-empty-wrap">
-      <NEmpty description="代码助手未启用，请在服务端配置 WORKFOLLOW_DSH_WEB_URL" />
-    </div>
-
-    <div v-else-if="!isOnline" class="dsh-empty-wrap">
-      <NEmpty description="DeepSeek Harness 服务暂不可用，请确认目标机 dsh web 已启动">
-        <template #extra>
-          <NButton size="small" type="primary" @click="reloadStatus">重新检测</NButton>
-        </template>
-      </NEmpty>
-    </div>
-
     <iframe
-      v-else
-      :key="iframeKey"
+      v-if="showFrame"
+      :key="accessKey"
       class="dsh-frame"
       src="/dsh/"
       title="DeepSeek Harness 代码助手"
     />
+    <div v-else-if="!dsh.status && dsh.loading" class="dsh-empty-wrap">
+      <span class="dsh-hint">正在连接代码助手…</span>
+    </div>
+    <div v-else-if="dsh.status?.enabled === false" class="dsh-empty-wrap">
+      <NEmpty description="代码助手未启用，请在服务端配置 WORKFOLLOW_DSH_WEB_URL" />
+    </div>
 
-    <NDrawer v-model:show="drawerOpen" :width="460" placement="right">
+    <div v-else class="dsh-empty-wrap">
+      <NEmpty description="DeepSeek Harness 服务暂不可用，请确认目标机 dsh web 已启动">
+        <template #extra>
+          <NButton size="small" type="primary" :loading="dsh.loading" @click="dsh.refresh()">重新检测</NButton>
+        </template>
+      </NEmpty>
+    </div>
+
+    <DshFilesDrawer v-model:open="filesOpen" />
+    <NDrawer v-model:show="drawerOpen" width="min(480px, 100vw)" placement="right">
       <NDrawerContent title="代码助手管理" closable>
         <div v-if="drawerLoading" class="dsh-drawer-empty">加载中…</div>
         <template v-else>
@@ -212,7 +234,7 @@ onMounted(() => {
           <section class="dsh-section">
             <h3 class="dsh-section-title">团队环境访问权限</h3>
             <p class="dsh-drawer-note">
-              系统管理员默认可访问全部环境。为任意团队配置授权后，普通成员仅可见并操作所属团队已授权的环境工作区与自己的会话。
+              先勾选代码，再按需开放日志和数据库。取消代码权限会同时撤销该团队在此环境的两项查询权限。多团队成员的权限取并集。
             </p>
 
             <div v-if="!grantsData || grantsData.teams.length === 0" class="dsh-drawer-empty">
@@ -221,15 +243,27 @@ onMounted(() => {
             <div v-else class="dsh-team-list">
               <div v-for="team in grantsData.teams" :key="team.team_id" class="dsh-team-card">
                 <div class="dsh-team-name">{{ team.team_name }}</div>
-                <NCheckboxGroup
-                  :value="team.environments"
-                  :disabled="savingTeamId === team.team_id"
-                  @update:value="(val) => onUpdateTeamEnvs(team.team_id, val)"
-                >
-                  <NSpace>
-                    <NCheckbox v-for="env in grantsData.environments" :key="env" :value="env" :label="env" />
-                  </NSpace>
-                </NCheckboxGroup>
+                <table class="grant-grid">
+                  <thead>
+                    <tr>
+                      <th scope="col">环境</th>
+                      <th v-for="item in permissions" :key="item.key" scope="col">{{ item.label }}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="env in grantsData.environments" :key="env">
+                      <th scope="row">{{ env }}</th>
+                      <td v-for="item in permissions" :key="item.key">
+                        <NCheckbox
+                          :aria-label="[team.team_name, env, item.label].join(' ')"
+                          :checked="team[item.key]?.includes(env) ?? false"
+                          :disabled="!!savingTeamId || (item.key !== 'environments' && !team.environments.includes(env))"
+                          @update:checked="checked => updateGrant(team, env, item.key, checked)"
+                        />
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
               </div>
             </div>
           </section>
@@ -264,6 +298,7 @@ onMounted(() => {
 
 .dsh-topbar-left {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-2);
   min-width: 0;
@@ -369,4 +404,18 @@ onMounted(() => {
   font-weight: var(--font-weight-medium);
   color: var(--color-text-primary);
 }
+.grant-grid {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+  font-size: var(--font-size-caption);
+  color: var(--color-text-secondary);
+}
+.grant-grid th, .grant-grid td {
+  padding-block: var(--space-2);
+  font-weight: var(--font-weight-medium);
+  text-align: center;
+}
+.grant-grid th:first-child { text-align: left; overflow-wrap: anywhere; }
+.grant-grid tbody tr { border-top: 1px solid var(--color-border-subtle); }
 </style>

@@ -108,6 +108,7 @@ def test_report_publishes_once_per_granted_team_and_notifies_active_members(clie
     }
     for row in rows:
         assert row.notification_type == NotificationType.CODE_REVIEW_REPORT
+        assert row.message.startswith(f"【代码评审｜{row.data_json['teamName']}｜SITA】")
         url = row.data_json["url"]
         query = parse_qs(urlsplit(external_notification_service._external_url(
             dsh_settings.notification_http_url, row.username, row.message, url,
@@ -115,6 +116,21 @@ def test_report_publishes_once_per_granted_team_and_notifies_active_members(clie
         assert query == {"userIds": [row.username], "msg": [row.message], "url": [url]}
         assert PAYLOAD["summary"].rstrip("。") in row.message and url in row.message
     assert len(db.scalars(select(Notification).where(Notification.type == NotificationType.CODE_REVIEW_REPORT)).all()) == 4
+
+
+def test_branch_reports_share_a_workspace_and_have_separate_notifications(unauthed_client, db, dsh_settings, review_teams):
+    dsh_settings.dsh_environments = ["MASTER"]
+    for branch in ("SITA", "UAT"):
+        report = {**PAYLOAD, "env_code": "MASTER", "branch": branch, "team_ids": ["a"],
+                  "idempotency_key": f"fixture-master-{branch}"}
+        created = unauthed_client.post(REPORT, json=report, headers=HEADERS)
+        assert created.status_code == 200, created.text
+        repeated = unauthed_client.post(REPORT, json=report, headers=HEADERS)
+        assert repeated.json()["published"][0]["deduplicated"] is True
+    assert len(db.scalars(select(TeamNote)).all()) == 2
+    messages = [row.message for row in db.scalars(select(ExternalNotificationDelivery))]
+    for branch in ("SITA", "UAT"):
+        assert sum(message.startswith(f"【代码评审｜团队 A｜MASTER/{branch}】") for message in messages) == 2
 
 
 def test_normal_patrol_is_archived_without_any_notifications(unauthed_client, db, dsh_settings, review_teams):

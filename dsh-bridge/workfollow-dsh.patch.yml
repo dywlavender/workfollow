@@ -1,7 +1,7 @@
 # WorkFollow <-> Official DeepSeek Harness Web Bridge Overlay
 # Load via: dsh <profile> --patch ./workfollow-dsh.patch.yml ...
 
-# 1. Lock default permission preset to read-only.
+# 1. Keep the shared default read-only. The bridge selects the admin default per Session.
 - id: permission
   config:
     defaultPreset: read-only
@@ -9,24 +9,20 @@
       read-only:
         sandbox: read-only
         approval: ask
+      danger-full-access:
+        sandbox: danger-full-access
+        approval: never
+        name: 完全权限
 
 - id: session-query-sqlite
   config:
     path: ':memory:'
     openAt: first-search
 
-# 2. Disable dangerous write / shell / host-control plugins.
-- id: tool-bash
-  disabled: true
-- id: tool-pwsh
-  disabled: true
-- id: tool-jobs
-  disabled: true
+# 2. The bridge gates native writes and script tools to system administrators.
 - id: tool-fs
   config:
     readImage: false
-    write: false
-    edit: false
 - id: skill-filesystem
   config:
     includeDefaultRoots: false
@@ -46,8 +42,6 @@
 - id: ui-settings-account
   disabled: true
 - id: ui-plugin-manager
-  disabled: true
-- id: tool-schedule
   disabled: true
 - id: cordis-client-runner
   disabled: true

@@ -49,7 +49,6 @@ class Settings(BaseSettings):
     dsh_web_url: str = ""
     dsh_internal_token: str = ""
     dsh_environments: list[str] = ["SITA", "SITB", "SITC", "UAT"]
-    dsh_default_open_all_envs: bool = True
 
     model_config = SettingsConfigDict(
         env_file=(PROJECT_DIR / ".env", BACKEND_DIR / ".env"),

@@ -37,6 +37,8 @@ export interface DshStatus {
   is_admin: boolean
   environments: string[]
   allowed_envs: string[]
+  log_envs?: string[]
+  database_envs?: string[]
   limits: DshConcurrencyLimits | null
   load: DshLoad | null
 }
@@ -80,6 +82,8 @@ function loadUserDetails(users: DshActiveUser[], adminLabel: string) {
 export interface DshTeamGrant {
   team_id: string
   team_name: string
+  log_envs: string[]
+  database_envs: string[]
   environments: string[]
 }
 
@@ -99,7 +103,7 @@ export const useDshAssistantStore = defineStore('dshAssistant', () => {
   const status = ref<DshStatus | null>(null)
   const loading = ref(false)
 
-  let inFlight = false
+  let inFlight: AbortController | null = null
   let pollConsumers = 0
   let pollIntervalMs = 5000
   let pollTimer: number | null = null
@@ -215,26 +219,36 @@ export const useDshAssistantStore = defineStore('dshAssistant', () => {
 
   async function refresh(options?: { silent?: boolean }) {
     if (inFlight) return status.value
-    inFlight = true
+    const controller = new AbortController()
+    inFlight = controller
     const silent = Boolean(options?.silent)
     if (!silent) loading.value = true
     try {
-      const { data } = await axios.get<DshStatus>('/api/dsh/status', { withCredentials: true })
+      const { data } = await axios.get<DshStatus>('/api/dsh/status', {
+        withCredentials: true,
+        signal: controller.signal,
+        timeout: 10000,
+      })
+      if (controller.signal.aborted) return null
       status.value = data
       if (!data.enabled) {
         clearPollTimer()
       }
       return data
-    } catch {
-      if (status.value?.enabled) {
+    } catch (error) {
+      if (controller.signal.aborted) return null
+      const code = axios.isAxiosError(error) ? error.response?.status : undefined
+      if (status.value?.enabled && code !== 401 && code !== 403) {
         status.value = { ...status.value, online: false, load: null }
       } else {
         status.value = null
       }
       return status.value
     } finally {
-      inFlight = false
-      if (!silent) loading.value = false
+      if (inFlight === controller) {
+        inFlight = null
+        loading.value = false
+      }
     }
   }
 
@@ -270,11 +284,8 @@ export const useDshAssistantStore = defineStore('dshAssistant', () => {
       document.addEventListener('visibilitychange', handleVisibilityChange)
       visibilityBound = true
     }
-    void refresh({ silent: status.value !== null }).then((data) => {
-      if (pollConsumers > 0 && data?.enabled) {
-        ensurePollTimer()
-      }
-    })
+    ensurePollTimer()
+    void refresh({ silent: status.value !== null })
   }
 
   function stopPolling() {
@@ -293,10 +304,10 @@ export const useDshAssistantStore = defineStore('dshAssistant', () => {
     return data
   }
 
-  async function saveTeamGrants(teamId: string, environments: string[]): Promise<DshTeamGrant> {
+  async function saveTeamGrants({ team_id: teamId, environments, log_envs, database_envs }: DshTeamGrant): Promise<DshTeamGrant> {
     const { data } = await axios.put<DshTeamGrant>(
       `/api/dsh/grants/${encodeURIComponent(teamId)}`,
-      { environments },
+      { environments, log_envs, database_envs },
       { withCredentials: true },
     )
     return data
@@ -316,6 +327,9 @@ export const useDshAssistantStore = defineStore('dshAssistant', () => {
   }
 
   function reset() {
+    inFlight?.abort()
+    inFlight = null
+    loading.value = false
     clearPollTimer()
     status.value = null
   }

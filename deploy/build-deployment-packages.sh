@@ -77,6 +77,30 @@ if [ "$CODE_ONLY" -eq 0 ]; then
   require_command unzip
 fi
 
+if [ -d "$ROOT_DIR/dsh-bridge" ]; then
+  node - "$ROOT_DIR/dsh-bridge" <<'NODE' || fail "DSH Windows 启动脚本编码检查失败"
+const { isAscii, isUtf8 } = require('node:buffer');
+const { readFileSync } = require('node:fs');
+const { join } = require('node:path');
+
+const bridgeDir = process.argv[2];
+const batch = readFileSync(join(bridgeDir, 'start-dsh.bat'));
+if (!isAscii(batch)) {
+  console.error('start-dsh.bat 必须使用纯 ASCII 编码');
+  process.exitCode = 1;
+}
+
+const bom = Buffer.from([0xef, 0xbb, 0xbf]);
+for (const psFile of ['start-dsh.ps1', 'install-dsh-task.ps1']) {
+  const powershell = readFileSync(join(bridgeDir, psFile));
+  if (!powershell.subarray(0, bom.length).equals(bom) || !isUtf8(powershell)) {
+    console.error(`${psFile} 必须使用带 BOM 的 UTF-8 编码`);
+    process.exitCode = 1;
+  }
+}
+NODE
+fi
+
 has_wheels() {
   find "$1" -maxdepth 1 -type f -name '*.whl' -print -quit 2>/dev/null | grep -q .
 }
@@ -212,9 +236,9 @@ copy_app() {
 copy_dsh_bridge() {
   local target="$1"
   tar -C "$ROOT_DIR/dsh-bridge" -cf - \
-    README.md bridge.example.json start-dsh.sh start-dsh.ps1 start-dsh.bat \
+    README.md UPGRADE-NOTES.md bridge.example.json start-dsh.sh start-dsh.ps1 start-dsh.bat install-dsh-task.ps1 \
     workfollow-bridge.mjs workfollow-dsh-privacy.mjs workfollow-user-files.mjs workfollow-schedule-history.mjs \
-    workfollow-concurrency.mjs \
+    workfollow-concurrency.mjs workfollow-git-branch.mjs workfollow-diagnostics.mjs \
     workfollow-patrol-tools.mjs workfollow-dsh.patch.yml \
     automation/README.md automation/automation.example.json \
     automation/config.mjs automation/git-auth-helper.mjs automation/sync-repos.mjs \

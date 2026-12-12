@@ -1,0 +1,257 @@
+# WorkFollow × DSH Bridge 变动与资料迁移说明
+
+> 本文档面向**已有旧版部署的升级迁移**，可直接交给管理员或 AI 助手对照执行：完成目录整理、资料移动、配置文件填写、定时任务更新与上线验收。
+
+---
+
+## 一、相对早期版本的核心变动一览
+
+1. **工作区与分支管理重构（核心变化）**
+   - 前台推荐精简为**单个主干工作区 `MASTER`**（每个微服务只检出 1 份 `master` 放在 `MASTER/<微服务目录>` 下），**不再需要在磁盘克隆 4 套 `SITA/SITB/SITC/UAT` 工作目录**。
+   - 新增 6 个受控只读 Git 分支工具（`wf_git_list_branches`、`wf_git_use_branch`、`wf_git_diff`、`wf_git_read`、`wf_git_grep`、`wf_git_tree`），普通用户和管理员均可在对话中直接指定任意开发/测试分支（如 `feature/*`、`SITA`、`UAT`）或对比两个分支；带会话级防误读 `master` 护栏，零 `checkout`、多人并发完全隔离。
+2. **后台同步与夜间质量巡检升级为「单仓多分支」**
+   - `automation.json` 新增 `git.fetch_all_branches: true`，每小时同步 `MASTER` 时顺带拉齐全部远端分支引用（`origin/*`），磁盘和拉取耗时大幅下降。
+   - DSH 原生定时巡检工具 `wf_sync_and_diff` 与 `wf_publish_patrol_report` 新增可选参数 `branch`（如 `"SITA"`、`"UAT"`），同一份 `MASTER` 仓库按「微服务@分支」独立维护增量游标、待发队列和幂等键；发现问题才通知团队成员，正常结果静默归档到「团队知识 → 每日质量巡检」。
+3. **普通用户全面可用只读日志检索与只读查库**
+   - 新增 4 个受控只读诊断工具（`wf_diag_list_log_sources`、`wf_diag_search_logs`、`wf_diag_describe_db`、`wf_diag_query_db`），不放开 `bash`/`pwsh`，直接安全调用 `knowledge-log-analysis/scripts/diagnostics.py`。
+   - `kb-env.json` 与 `.kb-local` 已纳入文件围栏黑名单，模型无法直接读取原始配置文件或密码。
+   - **注意**：`知识底座` 仓库中的 `knowledge-log-analysis/scripts/`（`diagnostics.py`、`runtime/log_search.py`、`runtime/database_query.py`）已补充原生 Windows 兼容，请同步更新目标机上的 Skill 目录。
+4. **全员会话隐私隔离 + 追问弹框修复**
+   - 所有人的对话（含多个 `ROOT` 管理员之间）严格按账号隔离，互不可见。
+   - 已修复对话追问弹框（`ask_user_question`）定向路由与断线重连回放：普通用户和管理员都能正常弹出并提交本人会话的弹框，且不会泄露给他人。
+5. **个人文档与分享副本**
+   - 个人原文保存在 `DSH_HOME/user-workspaces/<用户 ID>/`，不再定期删除，默认每人 1024 MiB。新导出的报告原文保存在该用户的「报告」目录。
+   - 分享副本仍受 `user_files_ttl_days` 约束，默认 7 天。升级前只有临时副本的报告，请在过期前下载保存。
+   - 在「我的文件」中管理文档，Markdown 可以直接导入个人笔记。
+6. **双并发池与实时在线状态**
+   - 支持普通池（`max_concurrent`）+ 管理员专属池（`admin_reserved_concurrent`，普通池满时仅管理员可用），可在「助手管理」实时热调。
+   - WorkFollow 侧边栏展示 AI 空闲/繁忙/排队状态以及当前正在对话的用户列表。
+7. **Windows 运行时自动发现**
+   - `start-dsh.ps1` 自动优先查找系统 npm 安装的 `@deepseek-ai/dsh@0.2.3-alpha.3`（避开单文件 `dsh.exe` 的 `koffi.node` 加载失败）。
+
+---
+
+## 二、标准目录规划（资料移动目标结构）
+
+请按以下目录结构整理目标机（以 `D:/` 为例，路径请避免中文和空格）：
+
+```text
+D:/
+├─ dsh-bridge/                        # 解压 WorkFollow-DSH-Bridge-<版本>.zip 到这里
+│  ├─ bridge.json                     # 【需按下方填写】桥接主配置（保留原 internal_token 等）
+│  ├─ start-dsh.bat / start-dsh.ps1   # 启动入口
+│  ├─ .dsh-home/                      # 【升级时保留】DSH 数据、模型配置、定时任务、会话与个人文件
+│  ├─ .automation-state/              # 【自动生成】同步状态、各分支评审游标、待发报告与日志
+│  ├─ .secrets/                       # 【新建，权限仅运行账号可读】敏感凭据目录（严禁放进代码仓库）
+│  │  ├─ git-credentials.json         # 可选：仅 git.auth_mode="askpass_file" 时需要
+│  │  └─ kb-env.json                  # 可选：开启只读日志/查库时需要
+│  └─ automation/
+│     └─ automation.json              # 【需按下方填写】自动同步与夜间巡检配置
+│
+├─ kb-workspaces/
+│  └─ MASTER/                         # 【唯一推荐代码工作区】各微服务主干仓库放在一级子目录
+│     ├─ service-order/               # 检出 master 分支，保持干净无本地修改
+│     ├─ service-pay/
+│     └─ ...
+│
+└─ kb-skills/                         # 【统一 Skill 目录】独立于代码工作区
+   ├─ knowledge-base/                 # 知识底座仓库（含 .agents/skills/ 下的通用方法论 Skill）
+   └─ system-knowledge/               # 本系统专属业务知识 Skill（如 <系统>-knowledge）
+```
+
+### 旧资料怎么迁移？
+- **代码仓库**：
+  - 把原先 `SITA/SITB/SITC/UAT` 下的各微服务，整理成一份干净的 `MASTER/<微服务名>`（切到 `master` 分支并执行一次 `git fetch --prune`）。
+  - 确认新配置验证通过后，旧的 `SITA/SITB/SITC/UAT` 重复克隆目录即可归档或删除（如暂时仍想保留多环境目录，本版本也向下兼容）。
+- **私有凭据与配置**：
+  - 将原散落在工作区里的 `kb-env.json`、`git-credentials.json` 统一移动到 `D:/dsh-bridge/.secrets/`（工作树之外）。
+- **Skill 资料**：
+  - 将 `知识底座` 仓库更新到最新版本（确保 `.agents/skills/knowledge-log-analysis/scripts/` 包含原生 Windows 适配），放到 `D:/kb-skills/knowledge-base/`。
+  - 将系统业务知识 Skill 放到 `D:/kb-skills/system-knowledge/`（若已直接放在 `knowledge-base/.agents/skills/` 下，填一个路径即可）。
+- **必须保留不删的目录**：
+  - `D:/dsh-bridge/.dsh-home/`（保留已有模型 API Key、历史会话和 DSH 设置）。
+
+---
+
+## 三、配置文件填写模板
+
+### 1. `D:/dsh-bridge/bridge.json`
+由 `bridge.example.json` 复制并填写（若已有旧 `bridge.json`，保留原有 `internal_token`、`bind_host`、`public_url`、`trusted_hosts`、`allowed_client_ips`，按以下结构补全/更新）：
+
+```json
+{
+  "bind_host": "127.0.0.1",
+  "port": 3089,
+  "public_url": "http://<WorkFollow访问IP或域名>:8123/dsh/",
+  "trusted_hosts": ["<WorkFollow访问IP或域名>:8123"],
+  "dsh_bin": "",
+  "internal_token": "<与WorkFollow .env 中 WORKFOLLOW_DSH_INTERNAL_TOKEN 完全一致，至少32位>",
+  "allowed_client_ips": ["127.0.0.1", "::1", "<WorkFollow服务器内网IP>"],
+  "root_as_owner": true,
+  "custom_skill_dirs": [
+    "D:/kb-skills/knowledge-base/.agents/skills",
+    "D:/kb-skills/system-knowledge"
+  ],
+  "user_files_ttl_days": 7,
+  "diagnostics": {
+    "enabled": true,
+    "python_bin": "",
+    "python_args": [],
+    "script_path": "",
+    "env_file": "./.secrets/kb-env.json",
+    "env_files_by_env": {},
+    "timeout_seconds": 60,
+    "extra_env": {
+      "PORTAL_LOG_READ_TOKEN": "",
+      "LOAN_ORACLE_PASSWORD": ""
+    }
+  },
+  "limits": {
+    "max_concurrent": 3,
+    "admin_reserved_concurrent": 1,
+    "max_per_user": 1,
+    "max_queue_size": 10,
+    "queue_wait_timeout_ms": 120000
+  },
+  "environments": {
+    "MASTER": { "label": "MASTER", "path": "D:/kb-workspaces/MASTER" }
+  }
+}
+```
+
+关键字段说明：
+- `bind_host`：**严禁填 `0.0.0.0`**；同机部署填 `127.0.0.1`，跨机部署填本机具体局域网 IP。
+- `dsh_bin`：留空自动查找 npm 安装的 `@deepseek-ai/dsh@0.2.3-alpha.3`。
+- `diagnostics.script_path`：留空会自动在 `custom_skill_dirs` 中查找 `knowledge-log-analysis/scripts/diagnostics.py`。
+- `diagnostics.python_bin`：Windows 已把 Python 3.11+ 加入 PATH 可留空；否则填具体路径如 `"C:/Python312/python.exe"`。
+- `diagnostics.extra_env`：按 `kb-env.json` 实际引用的环境变量名填写日志 Token、Oracle 只读密码或 SFTP 密钥路径（不用的键直接删掉，不要留空字符串占无效凭据）。暂不启用日志/查库时可设 `"enabled": false`。
+
+### 2. `D:/dsh-bridge/automation/automation.json`
+由 `automation/automation.example.json` 复制并填写：
+
+```json
+{
+  "workfollow_api_url": "http://<WorkFollow服务器IP>:8123",
+  "dsh_bridge_url": "http://<本机bind_host>:3089",
+  "bridge_config_path": "../bridge.json",
+  "state_dir": "../.automation-state",
+  "git": {
+    "auth_mode": "credential_manager",
+    "credentials_file": "../.secrets/git-credentials.json",
+    "allow_insecure_http": true,
+    "timeout_seconds": 120,
+    "fetch_all_branches": true,
+    "reset_hard": false
+  },
+  "auto_discover": {
+    "enabled": true,
+    "review_envs": ["MASTER"],
+    "review_branches": [],
+    "exclude_dirs": [".agents", ".git", "node_modules"],
+    "team_ids_by_env": {}
+  },
+  "sync_targets": [
+    {
+      "id": "SKILLS",
+      "env_code": null,
+      "path": "D:/kb-skills/knowledge-base",
+      "remote": "origin",
+      "branch": "main",
+      "review_enabled": false
+    }
+  ],
+  "review": {
+    "initial_lookback_hours": 24,
+    "max_commits_per_run": 50,
+    "max_diff_bytes": 120000,
+    "ignore_globs": ["**/*.lock", "**/package-lock.json", "**/pnpm-lock.yaml", "**/*.min.js", "**/*.min.css", "**/*.map", "dist/**", "build/**"],
+    "prompt_timeout_seconds": 600,
+    "category_name": "每日质量巡检",
+    "reviewer_user_id": "system-code-review",
+    "preferred_model": ""
+  }
+}
+```
+
+说明：
+- 若使用密码文件认证，将 `git.auth_mode` 改为 `"askpass_file"`，并在 `D:/dsh-bridge/.secrets/git-credentials.json` 填写：
+  ```json
+  {
+    "git.example.local": {
+      "username": "只读账号",
+      "password": "密码或访问令牌"
+    }
+  }
+  ```
+- 若 `kb-skills/knowledge-base` 不是 Git 仓库（纯手工复制），把 `sync_targets` 设为 `[]` 即可，不影响 `auto_discover` 自动发现 `MASTER` 下的所有微服务。
+
+### 3. `D:/dsh-bridge/.secrets/kb-env.json`（开启只读日志/查库时填写）
+按 [知识底座日志手册] 格式填写本系统应用、日志来源与只读数据库连接（示例结构）：
+
+```json
+{
+  "system": "<系统ID>",
+  "apps": {
+    "service-order": { "path": "service-order" }
+  },
+  "logs": {
+    "storage_dir": ".kb-local/logs",
+    "sources": {}
+  },
+  "databases": {}
+}
+```
+
+### 4. WorkFollow 服务器 `.env`
+确认以下配置与 `bridge.json` 一致（若从旧四环境迁移到单 `MASTER`，同步更新 `WORKFOLLOW_DSH_ENVIRONMENTS`）：
+
+```env
+WORKFOLLOW_DSH_WEB_URL=http://<DSH机器IP>:3089
+WORKFOLLOW_DSH_INTERNAL_TOKEN=<与bridge.json一致>
+WORKFOLLOW_DSH_ENVIRONMENTS=["MASTER"]
+# DSH 环境仅按团队授权，空授权不会开放任何环境。
+WORKFOLLOW_SERVER_URL=http://<用户访问WorkFollow的地址>:8123
+```
+
+---
+
+## 四、升级执行步骤
+
+1. **停服与备份**：停止现有 `dsh-bridge`（和 WorkFollow，若同时升级 WorkFollow 更新包）；备份原 `bridge.json`、`automation/automation.json` 和 `.dsh-home/`。
+2. **覆盖新包代码**：
+   - 将 `WorkFollow-DSH-Bridge-<版本>.zip` 解压覆盖到 `D:/dsh-bridge/`（不会覆盖你的 `bridge.json`、`.dsh-home/`、`.secrets/`）。
+   - 同步升级 WorkFollow 后端与前端。按 `DEPLOYMENT_MANUAL.md` 解压 `WorkFollow-<版本>-*-update.*` 覆盖。启动时运行数据库迁移 0037，既有团队保留代码权限，新增的日志和数据库权限默认关闭。
+3. **整理目录与配置文件**：按第二节移动代码、Skill 和凭据，按第三节更新 `bridge.json`、`automation/automation.json` 和 WorkFollow `.env`。
+4. **启动服务（调试启动或后台常驻）**：
+   - **首次调试启动**：运行 `D:/dsh-bridge/start-dsh.bat`，确认终端打印 `DSH_BIN=...`、`[workfollow-dsh-bridge] loaded v0.1.14` 且出现 `[workfollow-dsh-bridge] session isolation ready`；
+   - **正式去黑窗后台常驻（推荐）**：关闭调试黑窗，在 PowerShell 中注册 Windows 后台计划任务（异常退出后每分钟自动拉起，日志输出至 `.dsh-home/bridge-service.log`）：
+     ```powershell
+     cd D:\dsh-bridge
+     # 推荐（需管理员权限、开机免登录自动运行）：
+     powershell -ExecutionPolicy Bypass -File .\install-dsh-task.ps1 -RunLoggedOff -StartNow
+     # 或仅在当前账号登录时后台启动：
+     powershell -ExecutionPolicy Bypass -File .\install-dsh-task.ps1 -StartNow
+     # 查看状态 / 卸载：
+     powershell -ExecutionPolicy Bypass -File .\install-dsh-task.ps1 -Status
+     powershell -ExecutionPolicy Bypass -File .\install-dsh-task.ps1 -Uninstall
+     ```
+   - 重启 WorkFollow 服务（升级含 `0037` 数据库迁移，首次启动会自动为 `dsh_team_environment_grants` 补齐 `allow_logs` / `allow_database` 列）。
+5. **更新团队授权与定时任务**：
+   - 以 `ROOT` 登录 WorkFollow → 「助手 → 助手管理」，为需要使用的团队勾选代码环境，再按需开启日志、数据库查询。取消代码访问也会清除该团队在此环境的两类诊断授权。空授权不开放任何环境。
+   - 在 DSH「自动化任务」中配置/更新定时任务（均关联 `MASTER` 工作区，错峰执行）：
+     - **每小时同步**（`0 * * * *`）：
+       `调用 wf_sync_and_diff，参数 env_code="MASTER"、sync_only=true。简短汇总同步、变更和失败的仓库。`
+     - **每晚增量评审**（如 `SITA` 设 `15 22 * * *`，`UAT` 设 `35 22 * * *`，将提示词中的 `SITA` 替换为对应分支名）：
+       见 [automation/README.md](automation/README.md) 的标准四步提示词模板（明确传 `env_code="MASTER"` 与 `branch="SITA"`）。
+
+---
+
+## 五、升级后快速验收清单
+
+- [ ] **启动健康与版本确认**：日志中出现 `[workfollow-dsh-bridge] loaded v0.1.14` 与 `session isolation ready`，WorkFollow 左侧边栏显示「AI 有空位」；若使用 `install-dsh-task.ps1 -StartNow`，关闭命令行后服务仍持续在线；
+- [ ] **入口与管理员设置页**：普通用户可见「新会话」按钮（无设置/添加工作区）；`ROOT` 管理员同时可见「新会话」「添加工作区」「自动化任务」与「设置 → 模型」，打开模型配置页不再报 `llm/listConfigurableProviders` 拒绝；
+- [ ] **追问弹框**：普通用户与管理员发起含歧义提问触发 `ask_user_question` 时，本人页面正常弹出交互卡片并可提交答案，且他人收不到；
+- [ ] **指定分支问答**：普通用户提问「查看 `<服务>` 的 `SITA`（或某 `feature/*`）分支相对 `master` 的改动」，能正常调用 `wf_git_*` 返回差异且不改动磁盘 `master`；
+- [ ] **个人文件与笔记闭环**：普通用户要求「保存为 `测试报告.md`」，在页面右上角「我的文件」抽屉中可搜索、下载、生成 7 天分享链接、重命名/删除以及一键导入 WorkFollow 个人笔记；另一用户直接访问该会话文件或对话历史均不可见；
+- [ ] **只读日志/查库与三列权限**（若已配置 `kb-env.json`）：先在「助手管理」仅开「代码」不开「日志/数据库」，验证普通用户调用诊断工具被拦截；再勾选「日志」「数据库」，提问「列出已登记的日志源 / 查询 `<应用>` 的 `<环境>` 库表结构」，能直接通过 `wf_diag_*` 返回结果且无法用 `read` 直接读 `kb-env.json`；
+- [ ] **定时巡检闭环**：`ROOT` 在 DSH「自动化任务」点击「立即执行」试跑 `SITA` 巡检，报告正确归入「团队知识 → 每日质量巡检」，仅在 `has_issues=true` 时触发通知。

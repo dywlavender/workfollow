@@ -8,7 +8,19 @@
   "allowed_client_ips": ["127.0.0.1", "::1"],
   "root_as_owner": true,
   "custom_skill_dirs": [],
+  "user_workspace_quota_mib": 1024,
   "user_files_ttl_days": 7,
+  "diagnostics": {
+    "enabled": true,
+    "python_bin": "",
+    "python_args": [],
+    "script_path": "",
+    "env_file": "",
+    "env_files_by_env": {},
+    "database_environments_by_env": {},
+    "timeout_seconds": 60,
+    "extra_env": {}
+  },
   "limits": {
     "max_concurrent": 3,
     "admin_reserved_concurrent": 1,
@@ -17,9 +29,6 @@
     "queue_wait_timeout_ms": 120000
   },
   "environments": {
-    "SITA": { "label": "SITA", "path": "D:/kb-workspaces/SITA" },
-    "SITB": { "label": "SITB", "path": "D:/kb-workspaces/SITB" },
-    "SITC": { "label": "SITC", "path": "D:/kb-workspaces/SITC" },
-    "UAT":  { "label": "UAT",  "path": "D:/kb-workspaces/UAT" }
+    "MASTER": { "label": "MASTER", "path": "D:/kb-workspaces/MASTER" }
   }
 }

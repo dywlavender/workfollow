@@ -1,10 +1,12 @@
 import { defineStore } from 'pinia'
 
 import { fetchCurrentUser, login, logout, register, updateCurrentUser, type User } from '@/services/api'
+import { useDshAssistantStore } from '@/stores/dshAssistant'
 import { useTodoStore } from '@/stores/todos'
 import { useWorkspaceStore } from '@/stores/workspace'
 
 function clearAccountScopedState() {
+  useDshAssistantStore().reset()
   useTodoStore().reset()
   useWorkspaceStore().reset()
 }

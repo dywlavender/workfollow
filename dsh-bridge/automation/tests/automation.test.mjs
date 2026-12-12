@@ -2,29 +2,31 @@ import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { delimiter, join } from 'node:path'
 import test from 'node:test'
 import { loadConfig, pathComparisonKey, readJson, writeJson } from '../config.mjs'
 import { loadBridge, reviewWithDsh } from '../dsh-client.mjs'
-import { withGitCredentials } from '../git-auth-helper.mjs'
+import { withGitCredentials, withGitCredentialsAsync } from '../git-auth-helper.mjs'
 import { nightlyReview } from '../nightly-review.mjs'
 import { publishPatrolReport, syncAndDiff } from '../patrol.mjs'
 import { syncRepos, withSyncLock } from '../sync-repos.mjs'
 import { authorizePatrolTool } from '../../workfollow-patrol-tools.mjs'
+import { createGitBranchService } from '../../workfollow-git-branch.mjs'
+import { scopeKey } from '../report-delivery.mjs'
 
 function git(cwd, ...args) {
   return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
 }
 
-function fixture(t, { initialAgeHours = 48, diffLimit = 120_000 } = {}) {
+function fixture(t, { initialAgeHours = 48, diffLimit = 120_000, trunk = 'main' } = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'workfollow-automation-test-'))
   t.after(() => rmSync(directory, { recursive: true, force: true }))
   const upstream = join(directory, 'upstream')
   const origin = join(directory, 'origin.git')
   const mirror = join(directory, 'mirror')
   mkdirSync(upstream)
-  git(directory, 'init', '--bare', '--initial-branch=main', origin)
-  git(upstream, 'init', '--initial-branch=main')
+  git(directory, 'init', '--bare', '--initial-branch=' + trunk, origin)
+  git(upstream, 'init', '--initial-branch=' + trunk)
   git(upstream, 'config', 'user.name', 'Synthetic review')
   git(upstream, 'config', 'user.email', 'review@example.test')
   git(upstream, 'remote', 'add', 'origin', origin)
@@ -36,7 +38,7 @@ function fixture(t, { initialAgeHours = 48, diffLimit = 120_000 } = {}) {
     execFileSync('git', ['commit', '-m', 'Synthetic change'], {
       cwd: upstream, stdio: 'ignore', env: { ...process.env, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date },
     })
-    git(upstream, 'push', 'origin', 'main')
+    git(upstream, 'push', 'origin', trunk)
     return git(upstream, 'rev-parse', 'HEAD')
   }
   const initial = update('original line\n', {}, initialAgeHours)
@@ -50,7 +52,7 @@ function fixture(t, { initialAgeHours = 48, diffLimit = 120_000 } = {}) {
     dsh_bridge_url: 'http://dsh.example.test',
     workfollow_api_url: 'http://workfollow.example.test',
     git: { auth_mode: 'credential_manager' },
-    sync_targets: [{ id: 'SITA', path: mirror, env_code: 'SITA', branch: 'main', review_enabled: true }],
+    sync_targets: [{ id: 'SITA', path: mirror, env_code: 'SITA', branch: trunk, review_enabled: true }],
     review: { ignore_globs: ['*.lock'], max_diff_bytes: diffLimit },
   })
   const config = loadConfig(settingsPath)
@@ -60,7 +62,7 @@ function fixture(t, { initialAgeHours = 48, diffLimit = 120_000 } = {}) {
   return { config, target, mirror, directory, update, initial, review, cursor }
 }
 
-function mockServices(t) {
+function mockServices(t, { env = 'SITA' } = {}) {
   const calls = { methods: [], prompts: [], publications: [] }
   let publication = 200
   let hold = false
@@ -85,7 +87,7 @@ function mockServices(t) {
     assert.equal(url, 'http://dsh.example.test/api/' + method)
     assert.equal(request.type, 'client-request')
     assert.equal(options.headers['x-wf-user-id'], 'system-code-review')
-    assert.equal(options.headers['x-wf-allowed-envs'], 'SITA')
+    assert.equal(options.headers['x-wf-allowed-envs'], env)
     assert.equal(options.headers['x-wf-user-role'], 'USER')
     assert.equal(options.headers['x-wf-automation'], 'code-review')
     calls.methods.push(method)
@@ -607,4 +609,200 @@ test('auto_discover scans bridge workspace repos without listing microservices i
   assert.match(service.prompts[0], /service-gamma/)
   assert.doesNotMatch(service.prompts[0], /service-beta/)
   assert.equal(service.publications[0].title.includes('2 个服务变更'), true)
+})
+
+function branchWorkspace(t) {
+  const first = fixture(t, { trunk: 'master' })
+  const second = fixture(t, { trunk: 'master' })
+  const root = join(first.directory, 'MASTER')
+  mkdirSync(root)
+  const sources = new Map()
+  for (const [name, source] of [['svc-a', first], ['svc-b', second]]) {
+    sources.set(name, join(source.directory, 'upstream'))
+    renameSync(source.mirror, join(root, name))
+  }
+  function push(repo, branch, content) {
+    const upstream = sources.get(repo)
+    const exists = git(upstream, 'branch', '--list', branch)
+    if (exists) git(upstream, 'switch', branch)
+    else git(upstream, 'switch', '-c', branch, 'master')
+    writeFileSync(join(upstream, 'project.txt'), content)
+    for (const path of ['.env', '.env.prod', 'bridge.json']) {
+      writeFileSync(join(upstream, path), 'PRIVATE_TEST_MARKER')
+    }
+    git(upstream, 'add', '-f', 'project.txt', '.env', '.env.prod', 'bridge.json')
+    git(upstream, 'commit', '-m', 'Synthetic branch changes')
+    git(upstream, 'push', 'origin', branch)
+  }
+  push('svc-a', 'SITA', 'SITA-only change\n')
+  push('svc-a', 'UAT', 'UAT-only change A\n')
+  push('svc-a', 'feature/refund', 'feature-only change\nsecond line\n')
+  push('svc-b', 'UAT', 'UAT-only change B\n')
+  const bridgePath = join(first.directory, 'bridge.json')
+  writeJson(bridgePath, { internal_token: 'synthetic-internal-token', environments: { MASTER: { path: root } } })
+  const automationPath = join(first.directory, 'automation', 'automation.json')
+  writeJson(automationPath, {
+    bridge_config_path: bridgePath,
+    state_dir: '../state',
+    dsh_bridge_url: 'http://dsh.example.test',
+    workfollow_api_url: 'http://workfollow.example.test',
+    auto_discover: { enabled: true, review_envs: ['MASTER'], review_branches: ['SITA', 'UAT'] },
+  })
+  return { root, configPath: bridgePath, automationPath, push, config: loadConfig(automationPath) }
+}
+
+test('branch queries use isolated sessions, merge five fetches and filter private files', async t => {
+  const { root, configPath, config, push } = branchWorkspace(t)
+  let fetchLog
+  if (process.platform !== 'win32') {
+    const path = process.env.PATH
+    const original = path.split(delimiter).map(directory => join(directory, 'git')).find(existsSync)
+    const bin = join(config.stateDir, 'bin')
+    mkdirSync(bin, { recursive: true })
+    fetchLog = join(config.stateDir, 'fetch.log')
+    const env = { PATH: bin + delimiter + path, WF_TEST_GIT_BINARY: original, WF_TEST_GIT_FETCH_LOG: fetchLog }
+    const previous = Object.entries(env).map(([key]) => [key, process.env[key]])
+    t.after(() => {
+      for (const [key, value] of previous) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+    })
+    Object.assign(process.env, env)
+    writeFileSync(join(bin, 'git'), [
+      '#!/bin/sh', 'for arg in "$@"; do',
+      '  if [ "$arg" = fetch ]; then printf "fetch\\n" >> "$WF_TEST_GIT_FETCH_LOG"; break; fi',
+      'done', 'exec "$WF_TEST_GIT_BINARY" "$@"', '',
+    ].join('\n'), { mode: 0o700 })
+  }
+  let clock = Date.now()
+  const statePath = join(config.stateDir, 'workfollow-session-branches.json')
+  const build = () => createGitBranchService({
+    configPath, now: () => clock,
+    bindings: new Map(Object.entries(readJson(statePath, {}))),
+    persist: state => writeJson(statePath, Object.fromEntries(state)),
+  })
+  const first = { sessionId: 'alpha', root }, second = { sessionId: 'beta', root }, third = { sessionId: 'gamma', root }
+  const service = build()
+  const refreshes = await Promise.all(Array.from({ length: 5 }, () =>
+    service.wf_git_list_branches(first, { repo: 'svc-a', refresh: true, keyword: 'refund' })))
+  assert.equal(refreshes.filter(result => !result.refreshed[0].cached).length, 1)
+  if (fetchLog) assert.equal(readFileSync(fetchLog, 'utf8'), 'fetch\n')
+  assert.deepEqual(refreshes[0].branches.map(({ branch }) => branch), ['feature/refund'])
+  push('svc-a', 'feature/refund', 'feature-only change updated\nsecond line\n')
+  assert.equal((await service.wf_git_list_branches(first, { repo: 'svc-a', refresh: true })).refreshed[0].cached, true)
+  if (fetchLog) assert.equal(readFileSync(fetchLog, 'utf8'), 'fetch\n')
+  const readFeature = { repo: 'svc-a', file_path: 'project.txt', ref: 'feature/refund' }
+  assert.match((await service.wf_git_read(first, readFeature)).text, /^feature-only change\n/)
+  clock += 30_001
+  await service.wf_git_list_branches(first, { repo: 'svc-a', refresh: true })
+  assert.match((await service.wf_git_read(first, readFeature)).text, /updated/)
+
+  const [feature, uat] = await Promise.all([
+    service.wf_git_use_branch(first, { branch: 'feature/refund' }),
+    service.wf_git_use_branch(second, { branch: 'UAT' }),
+  ])
+  assert.deepEqual(feature.matchedRepos, ['svc-a'])
+  assert.deepEqual(feature.fallbackRepos, ['svc-b'])
+  assert.deepEqual(uat.matchedRepos, ['svc-a', 'svc-b'])
+  assert.match(service.blockedWorkingTree(first.sessionId, root, join(root, 'svc-a', 'project.txt')), /feature\/refund/)
+  assert.match(service.blockedWorkingTree(first.sessionId, root, root), /feature\/refund/)
+  assert.equal(service.blockedWorkingTree(first.sessionId, root, join(root, 'svc-b', 'project.txt')), undefined)
+
+  const restarted = build()
+  const [featureRead, uatRead, trunk, grep, diff, tree, privateGrep] = await Promise.all([
+    restarted.wf_git_read(first, { repo: 'svc-a', file_path: 'project.txt', start_line: 2, end_line: 2 }),
+    restarted.wf_git_read(second, { repo: 'svc-a', file_path: 'project.txt' }),
+    restarted.wf_git_read(third, { repo: 'svc-a', file_path: 'project.txt' }),
+    restarted.wf_git_grep(first, { pattern: 'original line', fixed_string: true }),
+    restarted.wf_git_diff(second, { target_ref: 'UAT', mode: 'two-dot' }),
+    restarted.wf_git_tree(first, { repo: 'svc-a', recursive: true }),
+    restarted.wf_git_grep(second, { pattern: 'PRIVATE_TEST_MARKER', fixed_string: true }),
+  ])
+  assert.deepEqual([featureRead.text, featureRead.total_lines, uatRead.text, trunk.text],
+    ['second line\n', 2, 'UAT-only change A\n', 'original line\n'])
+  assert.deepEqual(grep.matches.map(({ repo, ref }) => [repo, ref]), [['svc-b', 'origin/master']])
+  assert.equal(grep.searched.find(({ repo }) => repo === 'svc-b').fallback, true)
+  assert.equal(diff.repos.length, 2)
+  assert.match(diff.repos[0].patch, /UAT-only change A/)
+  assert.doesNotMatch(JSON.stringify(diff), /PRIVATE_TEST_MARKER|\.env|bridge\.json/)
+  assert.deepEqual(tree.entries.map(entry => entry.path), ['project.txt'])
+  assert.deepEqual(privateGrep.matches, [])
+  push('svc-a', 'master', 'new change on master\n')
+  await restarted.wf_git_list_branches(third, { repo: 'svc-a', refresh: true })
+  const compare = { repo: 'svc-a', target_ref: 'UAT', base_ref: 'master' }
+  const [introduced, deployed] = await Promise.all([
+    restarted.wf_git_diff(third, compare),
+    restarted.wf_git_diff(third, { ...compare, mode: 'two-dot' }),
+  ])
+  assert.doesNotMatch(introduced.repos[0].patch, /new change on master/)
+  assert.match(deployed.repos[0].patch, /-new change on master/)
+  for (const branch of ['-x', '../invalid', 'a..b']) {
+    await assert.rejects(restarted.wf_git_use_branch(first, { branch }), /分支名无效/)
+  }
+  for (const path of ['.env', '.env.prod', 'bridge.json', '../outside']) {
+    await assert.rejects(restarted.wf_git_read(first, { repo: 'svc-a', file_path: path }), /路径/)
+  }
+  await restarted.wf_git_use_branch(first, { branch: '' })
+  assert.equal(restarted.blockedWorkingTree(first.sessionId, root, root), undefined)
+  for (const name of ['svc-a', 'svc-b']) {
+    assert.equal(git(join(root, name), 'branch', '--show-current'), 'master')
+    assert.equal(git(join(root, name), 'status', '--porcelain'), '')
+  }
+})
+
+test('native and CLI reviews keep branch reports, retries and cursors separate on one checkout', async t => {
+  const { root, config } = branchWorkspace(t)
+  const services = mockServices(t, { env: 'MASTER' })
+  const session = { id: 'branch-patrol', cwd: root }
+  const prepare = branch => syncAndDiff(config, { env_code: 'MASTER', branch }, session)
+  const publish = (branch, runId) => publishPatrolReport(config, {
+    env_code: 'MASTER', branch, run_id: runId, has_issues: true, summary: '合成巡检', markdown: '合成正文',
+  }, session)
+  const sita = await prepare('SITA')
+  const uat = await prepare('UAT')
+  assert.deepEqual(sita.changed_services, ['MASTER-svc-a'])
+  assert.deepEqual(uat.changed_services, ['MASTER-svc-a', 'MASTER-svc-b'])
+  assert.match(sita.material_text, /SITA-only change/)
+  assert.doesNotMatch(sita.material_text, /UAT-only|PRIVATE_TEST_MARKER/)
+  assert.deepEqual((await prepare('not-present')).has_changes, false)
+  await assert.rejects(publish('UAT', sita.run_id), /分支的评审批次/)
+  services.status = 503
+  assert.equal((await publish('SITA', sita.run_id)).pending, true)
+  services.status = 200
+  const sitaQueue = join(config.stateDir, 'pending', scopeKey('MASTER', 'SITA') + '.json')
+  assert(existsSync(sitaQueue))
+  assert.equal((await publish('UAT', uat.run_id)).ok, true)
+  assert(existsSync(sitaQueue))
+  const state = () => readJson(join(config.stateDir, 'review-state.json'))
+  assert(state()['MASTER-svc-a@UAT'].last_reviewed_commit)
+  assert.equal(state()['MASTER-svc-a@SITA'].last_reviewed_commit, undefined)
+  assert.equal((await publish('SITA', sita.run_id)).ok, true)
+  assert(!existsSync(sitaQueue))
+  assert(state()['MASTER-svc-a@SITA'].last_reviewed_commit)
+  assert.equal(state()['MASTER-svc-b@SITA'], undefined)
+  const [firstReport, secondReport, retry] = services.publications
+  assert.equal(firstReport.idempotency_key, retry.idempotency_key)
+  assert.notEqual(firstReport.idempotency_key, secondReport.idempotency_key)
+  assert.match(firstReport.title, /SITA/)
+  assert.match(secondReport.title, /UAT/)
+  assert(firstReport.tags.includes('SITA') && secondReport.tags.includes('UAT'))
+  assert(existsSync(join(config.stateDir, 'report-keys', scopeKey('MASTER', 'UAT') + '.json')))
+  assert.notEqual(scopeKey('MASTER', 'feature/a'), scopeKey('MASTER', 'feature_A'))
+  const cli = await nightlyReview(config, { log: () => {} })
+  assert.deepEqual(cli.results.map(({ branch, status }) => [branch, status]), [['SITA', 'skipped'], ['UAT', 'skipped']])
+  assert.equal(services.prompts.length, 0)
+})
+
+test('async askpass wrapper stays until the caller settles', async t => {
+  const { config, directory } = fixture(t)
+  const credentialsFile = join(directory, 'credentials.json')
+  writeJson(credentialsFile, { default: { username: 'fixture' } })
+  let wrapper
+  await withGitCredentialsAsync({ ...config.git, authMode: 'askpass_file', credentialsFile }, async (_, env) => {
+    wrapper = env.GIT_ASKPASS
+    await new Promise(resolve => setImmediate(resolve))
+    assert(existsSync(wrapper))
+  })
+  assert.equal(existsSync(wrapper), false)
 })

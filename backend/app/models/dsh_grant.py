@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, String, UniqueConstraint
+from sqlalchemy import Boolean, DateTime, false, ForeignKey, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
@@ -20,6 +20,8 @@ class DshTeamEnvironmentGrant(Base):
         ForeignKey("teams.id", ondelete="CASCADE"), nullable=False, index=True,
     )
     env_code: Mapped[str] = mapped_column(String(32), nullable=False)
+    allow_logs: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), nullable=False)
+    allow_database: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), nullable=False)
     created_by: Mapped[str | None] = mapped_column(
         ForeignKey("users.id", ondelete="SET NULL"), nullable=True,
     )

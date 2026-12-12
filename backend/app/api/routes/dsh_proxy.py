@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from dataclasses import dataclass
+from typing import Literal
 from urllib.parse import quote, urlparse
 
 import httpx
@@ -44,6 +46,8 @@ HOP_BY_HOP_HEADERS = frozenset({
 class UpdateTeamGrantsPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
     environments: list[str]
+    log_envs: list[str] | None = None
+    database_envs: list[str] | None = None
 
 
 class UpdateConcurrencyLimitsPayload(BaseModel):
@@ -83,17 +87,20 @@ def _user_from_cookie(token: str | None, db: Session) -> User | None:
     return user
 
 
-def resolve_allowed_envs(user: User, db: Session, settings: Settings) -> list[str]:
-    configured = list(settings.dsh_environments)
-    if user.system_role == SystemRole.ROOT:
-        return configured
+@dataclass(frozen=True)
+class DshAccess:
+    code: tuple[str, ...]
+    logs: tuple[str, ...] = ()
+    database: tuple[str, ...] = ()
 
-    has_any_grants = db.scalar(select(DshTeamEnvironmentGrant.id).limit(1)) is not None
-    if not has_any_grants and settings.dsh_default_open_all_envs:
-        return configured
+
+def resolve_access(user: User, db: Session, settings: Settings) -> DshAccess:
+    configured = tuple(settings.dsh_environments)
+    if user.system_role == SystemRole.ROOT:
+        return DshAccess(configured, configured, configured)
 
     rows = db.scalars(
-        select(DshTeamEnvironmentGrant.env_code)
+        select(DshTeamEnvironmentGrant)
         .join(Team, Team.id == DshTeamEnvironmentGrant.team_id)
         .join(TeamMember, TeamMember.team_id == Team.id)
         .where(
@@ -102,14 +109,25 @@ def resolve_allowed_envs(user: User, db: Session, settings: Settings) -> list[st
             TeamMember.status == TeamMemberStatus.ACTIVE,
         )
     ).all()
-    granted_set = set(rows)
-    return [env for env in configured if env in granted_set]
+    return _granted_access(rows, configured)
+
+
+def _granted_access(rows, configured) -> DshAccess:
+    def ordered(codes):
+        granted = set(codes)
+        return tuple(env for env in configured if env in granted)
+
+    return DshAccess(
+        ordered(row.env_code for row in rows),
+        ordered(row.env_code for row in rows if row.allow_logs),
+        ordered(row.env_code for row in rows if row.allow_database),
+    )
 
 
 def _build_bridge_headers(
     incoming_headers: dict[str, str] | list[tuple[str, str]],
     user: User,
-    allowed_envs: list[str],
+    allowed_envs: DshAccess,
     settings: Settings,
     *,
     is_websocket: bool = False,
@@ -134,7 +152,9 @@ def _build_bridge_headers(
     out["X-WF-Internal-Token"] = settings.dsh_internal_token
     out["X-WF-User-Id"] = user.id
     out["X-WF-User-Role"] = user.system_role.value
-    out["X-WF-Allowed-Envs"] = ",".join(allowed_envs)
+    out["X-WF-Allowed-Envs"] = ",".join(allowed_envs.code)
+    out["X-WF-Log-Envs"] = ",".join(allowed_envs.logs)
+    out["X-WF-Database-Envs"] = ",".join(allowed_envs.database)
     return out
 
 
@@ -205,7 +225,7 @@ async def dsh_status(user: CurrentUser, db: DbSession, settings: CurrentSettings
             "load": None,
         }
 
-    allowed = resolve_allowed_envs(user, db, settings)
+    allowed = resolve_access(user, db, settings)
     online = False
     limits = None
     load = None
@@ -229,7 +249,9 @@ async def dsh_status(user: CurrentUser, db: DbSession, settings: CurrentSettings
         "online": online,
         "is_admin": is_admin,
         "environments": list(settings.dsh_environments),
-        "allowed_envs": allowed,
+        "allowed_envs": allowed.code,
+        "log_envs": allowed.logs,
+        "database_envs": allowed.database,
         "limits": limits,
         "load": load,
     }
@@ -239,7 +261,7 @@ async def dsh_status(user: CurrentUser, db: DbSession, settings: CurrentSettings
 async def get_concurrency_limits(user: CurrentUser, db: DbSession, settings: CurrentSettings) -> dict:
     _require_enabled(settings)
     _require_root(user)
-    allowed = resolve_allowed_envs(user, db, settings)
+    allowed = resolve_access(user, db, settings)
     headers = _build_bridge_headers({}, user, allowed, settings)
     try:
         async with httpx.AsyncClient(
@@ -264,7 +286,7 @@ async def update_concurrency_limits(
 ) -> dict:
     _require_enabled(settings)
     _require_root(user)
-    allowed = resolve_allowed_envs(user, db, settings)
+    allowed = resolve_access(user, db, settings)
     headers = _build_bridge_headers({"Content-Type": "application/json"}, user, allowed, settings)
     try:
         async with httpx.AsyncClient(
@@ -284,6 +306,41 @@ async def update_concurrency_limits(
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="DSH 服务暂不可用") from exc
 
 
+class PersonalFileAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["list", "download", "rename", "delete", "share"]
+    path: str = Field(default="", max_length=4096)
+    name: str | None = Field(default=None, max_length=255)
+
+
+@api_router.post("/files")
+async def personal_file(
+    payload: PersonalFileAction, user: CurrentUser, db: DbSession, settings: CurrentSettings,
+) -> Response:
+    _require_enabled(settings)
+    headers = _build_bridge_headers({}, user, resolve_access(user, db, settings), settings)
+    try:
+        async with httpx.AsyncClient(timeout=15, trust_env=False) as client:
+            upstream = await client.post(
+                _upstream_http_url(settings, "internal/workfollow/files", ""),
+                headers=headers, json=payload.model_dump(),
+            )
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail="无法连接助手文件服务") from exc
+    if upstream.status_code != 200:
+        try:
+            message = upstream.json().get("detail")
+        except (ValueError, AttributeError):
+            message = None
+        raise HTTPException(status_code=upstream.status_code, detail=message or "请检查 DSH 桥接版本和文件状态")
+    response_headers = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
+    if payload.action == "download":
+        name = quote(payload.path.rsplit("/", 1)[-1], safe="")
+        response_headers["Content-Disposition"] = f"attachment; filename*=UTF-8''{name}"
+        return Response(upstream.content, media_type="application/octet-stream", headers=response_headers)
+    return Response(upstream.content, media_type="application/json", headers=response_headers)
+
+
 @api_router.get("/user-files/{session_id}/{filename}")
 async def download_user_file(
     session_id: str, filename: str, user: CurrentUser, db: DbSession, settings: CurrentSettings,
@@ -299,7 +356,7 @@ async def download_user_file(
 
     encoded_name = quote(filename, safe="")
     upstream = _upstream_http_url(settings, f"internal/workfollow/user-files/{session_id}/{encoded_name}", "")
-    headers = _build_bridge_headers({}, user, resolve_allowed_envs(user, db, settings), settings)
+    headers = _build_bridge_headers({}, user, resolve_access(user, db, settings), settings)
     client = httpx.AsyncClient(timeout=10.0, trust_env=False, follow_redirects=False)
     try:
         response = await client.send(client.build_request("GET", upstream, headers=headers), stream=True)
@@ -332,27 +389,30 @@ async def download_user_file(
     )
 
 
+def _team_grant(team: Team, access: DshAccess) -> dict:
+    return {
+        "team_id": team.id, "team_name": team.name,
+        "environments": access.code, "log_envs": access.logs, "database_envs": access.database,
+    }
+
+
 @api_router.get("/grants")
 def list_team_grants(user: CurrentUser, db: DbSession, settings: CurrentSettings) -> dict:
     _require_enabled(settings)
     _require_root(user)
     teams = db.scalars(select(Team).where(Team.status == TeamStatus.ACTIVE).order_by(Team.name)).all()
     all_grants = db.scalars(select(DshTeamEnvironmentGrant)).all()
-    by_team: dict[str, list[str]] = {}
+    by_team: dict[str, list[DshTeamEnvironmentGrant]] = {}
     for grant in all_grants:
-        by_team.setdefault(grant.team_id, []).append(grant.env_code)
+        by_team.setdefault(grant.team_id, []).append(grant)
 
     configured = list(settings.dsh_environments)
     return {
         "environments": configured,
         "has_any_grants": bool(all_grants),
-        "default_open_all_envs": settings.dsh_default_open_all_envs,
+        "default_open_all_envs": False,
         "teams": [
-            {
-                "team_id": team.id,
-                "team_name": team.name,
-                "environments": [env for env in configured if env in set(by_team.get(team.id, []))],
-            }
+            _team_grant(team, _granted_access(by_team.get(team.id, []), configured))
             for team in teams
         ],
     }
@@ -378,11 +438,24 @@ def update_team_grants(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"未知环境：{', '.join(invalid)}")
 
     ordered = [code for code in settings.dsh_environments if code in set(payload.environments)]
+    selected = set(ordered)
+    previous = db.scalars(select(DshTeamEnvironmentGrant).where(DshTeamEnvironmentGrant.team_id == team.id)).all()
+    existing = _granted_access(previous, ordered)
+    # Code-only updates from older clients keep the grants of retained environments.
+    logs = set(payload.log_envs if payload.log_envs is not None else existing.logs)
+    database = set(payload.database_envs if payload.database_envs is not None else existing.database)
+    if (logs | database) - selected:
+        raise HTTPException(status_code=400, detail="请先授权对应的代码环境")
     db.execute(delete(DshTeamEnvironmentGrant).where(DshTeamEnvironmentGrant.team_id == team.id))
     for env_code in ordered:
-        db.add(DshTeamEnvironmentGrant(team_id=team.id, env_code=env_code, created_by=user.id))
+        db.add(DshTeamEnvironmentGrant(
+            team_id=team.id, env_code=env_code, created_by=user.id,
+            allow_logs=env_code in logs, allow_database=env_code in database,
+        ))
     db.commit()
-    return {"team_id": team.id, "team_name": team.name, "environments": ordered}
+    return _team_grant(team, DshAccess(
+        tuple(ordered), tuple(env for env in ordered if env in logs), tuple(env for env in ordered if env in database),
+    ))
 
 
 @proxy_router.api_route("/dsh", methods=["GET", "HEAD"])
@@ -403,7 +476,7 @@ async def dsh_http_proxy(
     settings: CurrentSettings,
 ) -> Response:
     _require_enabled(settings)
-    allowed_envs = resolve_allowed_envs(user, db, settings)
+    allowed_envs = resolve_access(user, db, settings)
     upstream_url = _upstream_http_url(settings, path, request.url.query)
     headers = _build_bridge_headers(list(request.headers.items()), user, allowed_envs, settings)
     body = await request.body()
@@ -456,12 +529,13 @@ async def dsh_ws_proxy(websocket: WebSocket, path: str) -> None:
         await websocket.close(code=1008, reason="DSH disabled")
         return
 
+    cookie = websocket.cookies.get(SESSION_COOKIE_NAME)
     with SessionLocal() as db:
-        user = _user_from_cookie(websocket.cookies.get(SESSION_COOKIE_NAME), db)
+        user = _user_from_cookie(cookie, db)
         if user is None:
             await websocket.close(code=1008, reason="Unauthorized")
             return
-        allowed_envs = resolve_allowed_envs(user, db, settings)
+        allowed_envs = resolve_access(user, db, settings)
 
     query = websocket.url.query
     upstream_url = _upstream_ws_url(settings, path, query)
@@ -495,11 +569,26 @@ async def dsh_ws_proxy(websocket: WebSocket, path: str) -> None:
 
     await websocket.accept(subprotocol=upstream_ws.subprotocol)
 
+    def authorized() -> bool:
+        with SessionLocal() as db:
+            current = _user_from_cookie(cookie, db)
+            return bool(current and current.id == user.id and current.system_role == user.system_role
+                        and resolve_access(current, db, settings) == allowed_envs)
+
+    async def watch_access() -> None:
+        # A hidden tab may not poll status. Revoke idle sockets too.
+        while True:
+            await asyncio.sleep(3)
+            if not await asyncio.to_thread(authorized):
+                return
+
     async def client_to_upstream() -> None:
         try:
             while True:
                 msg = await websocket.receive()
                 if msg["type"] == "websocket.disconnect":
+                    break
+                if not await asyncio.to_thread(authorized):
                     break
                 if msg.get("text") is not None:
                     await upstream_ws.send(msg["text"])
@@ -521,6 +610,7 @@ async def dsh_ws_proxy(websocket: WebSocket, path: str) -> None:
     tasks = [
         asyncio.create_task(client_to_upstream()),
         asyncio.create_task(upstream_to_client()),
+        asyncio.create_task(watch_access()),
     ]
     try:
         done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)

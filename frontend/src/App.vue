@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, shallowRef, watch, type Component } from 'vue'
 import { useRoute } from 'vue-router'
 import {
   darkTheme,
@@ -27,6 +27,8 @@ const realtime = useRealtimeStore()
 appStore.initializeAppearance()
 const route = useRoute()
 const isAuthenticatedPage = computed(() => Boolean(route.meta.requiresAuth))
+const assistantVisible = computed(() => route.name === 'assistant')
+const assistantPage = shallowRef<Component>()
 const resolvedMode = computed(() => resolveAppearanceMode(appStore.appearanceMode, appStore.systemDark))
 const naiveTheme = computed(() => resolvedMode.value === 'dark' ? darkTheme : null)
 const themeOverrides = computed(() => createNaiveThemeOverrides(
@@ -66,8 +68,15 @@ type IdleWindow = Window & {
 }
 
 watch(() => auth.user?.id, (userId) => {
+  assistantPage.value = undefined
   if (userId) realtime.connect(userId)
   else realtime.disconnect()
+}, { immediate: true })
+
+// Moving an iframe to KeepAlive's detached container destroys its document.
+// Retain the lazily resolved page in place for this signed-in account.
+watch([assistantVisible, () => auth.user?.id], ([visible, userId]) => {
+  if (visible && userId) assistantPage.value = route.matched.at(-1)?.components?.default
 }, { immediate: true })
 
 watch(() => appStore.routeLoadingVisible, updateAmbientPlayback)
@@ -134,9 +143,15 @@ onBeforeUnmount(() => {
               <div class="route-content-frame">
                 <RouterView v-slot="{ Component }">
                   <KeepAlive :include="cachedPageNames">
-                    <component :is="Component" />
+                    <component :is="Component" v-if="!assistantVisible" />
                   </KeepAlive>
                 </RouterView>
+                <component
+                  :is="assistantPage"
+                  v-if="assistantPage"
+                  :key="auth.user?.id"
+                  :visible="assistantVisible"
+                />
                 <RouteLoadingFrame v-if="appStore.routeLoadingVisible" :kind="appStore.routeLoadingKind" />
               </div>
             </main>

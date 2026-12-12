@@ -1,6 +1,6 @@
-import { isMain, loadConfig, localDay, logger, parseOptions, readJson } from './config.mjs'
+import { isMain, loadConfig, localDay, logger, parseOptions, readJson, validateGitBranch } from './config.mjs'
 import { loadBridge, resolveEnvironmentRoot, reviewWithDsh } from './dsh-client.mjs'
-import { collectEnvironmentReviewMaterial, multiRepoReviewPrompt, prepareReviewRanges } from './review-material.mjs'
+import { collectEnvironmentReviewMaterial, multiRepoReviewPrompt, prepareReviewRanges, reviewCursorKey } from './review-material.mjs'
 import { selectTargets, syncRepos, withSyncLock } from './sync-repos.mjs'
 import { deliverPendingReport, loadPendingReport, mergeTeamIds, queueReport, reviewReportMetadata,
   reviewStatePath, saveReviewEntries } from './report-delivery.mjs'
@@ -25,12 +25,13 @@ export async function nightlyReview(config, options = {}) {
   const { dryRun = false, force = false } = options
   const log = options.log ?? logger(config, 'review', dryRun)
   const targets = selectTargets(config, options.env, true)
+  const branches = options.branch ? [validateGitBranch(options.branch)] : config.review.branches ?? []
   const statePath = reviewStatePath(config)
   let credentials
   const getCredentials = () => (credentials ??= loadBridge(config))
 
   const run = async () => {
-    const sync = syncRepos(config, targets, { dryRun, log: logger(config, 'sync', dryRun) })
+    const sync = syncRepos(config, targets, { dryRun, log: logger(config, 'sync', dryRun), branches })
     const skillsReady = targets.every((target) => target.envCode || sync.get(target.id).status === 'ok')
     const state = readJson(statePath, {})
     const results = []
@@ -41,21 +42,25 @@ export async function nightlyReview(config, options = {}) {
       envGroups.set(target.envCode, list)
     }
 
-    for (const [env, envTargets] of envGroups.entries()) {
+    const groups = [...envGroups.entries()].flatMap(([env, envTargets]) =>
+      (branches.length ? branches : [undefined]).map(branch => ({ env, envTargets, branch })))
+    for (const { env, envTargets, branch } of groups) {
+      const scope = branch ? { env, branch } : { env }
+      const label = branch ? env + '/' + branch : env
       const teamIds = mergeTeamIds(envTargets)
       const deliver = async (pending) => {
-        const teams = await deliverPendingReport(config, env, pending, teamIds, state, getCredentials().internalToken)
-        log(teams.length ? `${env} 已确认发布至 ${teams.length} 个团队` : `${env} 暂无接收团队，保留报告和原游标`)
+        const teams = await deliverPendingReport(config, env, pending, teamIds, state, getCredentials().internalToken, undefined, branch)
+        log(teams.length ? `${label} 已确认发布至 ${teams.length} 个团队` : `${label} 暂无接收团队，保留报告和原游标`)
         return teams.length > 0
       }
 
       try {
-        const pending = loadPendingReport(config, env, envTargets)
+        const pending = loadPendingReport(config, env, envTargets, branch)
         if (pending) {
           if (dryRun) {
-            log(`${env} 有一份待发报告`)
+            log(`${label} 有一份待发报告`)
           } else if (!await deliver(pending)) {
-            results.push({ env, status: 'pending' })
+            results.push({ ...scope, status: 'pending' })
             continue
           }
         }
@@ -65,12 +70,12 @@ export async function nightlyReview(config, options = {}) {
           throw new Error('代码或 Skill 同步未完成')
         }
 
-        const { items: changedItems, initial, baselines } = prepareReviewRanges(config, envTargets, sync, state, { force, log })
+        const { items: changedItems, initial, baselines, matched } = prepareReviewRanges(config, envTargets, sync, state, { force, log, branch })
         if (!dryRun) saveReviewEntries(config, state, initial)
 
         if (!changedItems.length) {
-          log(`${env} 没有新提交`)
-          results.push({ env, status: 'skipped' })
+          log(`${label} ${matched ? '没有新提交' : '没有微服务包含该分支'}`)
+          results.push({ ...scope, status: 'skipped' })
           continue
         }
 
@@ -86,15 +91,15 @@ export async function nightlyReview(config, options = {}) {
           const totalCommits = collected.reduce((sum, item) => sum + item.range.count, 0)
           const services = collected.map((item) => item.target.id).join(', ')
           const truncated = collected.some((item) => item.material.diff.truncated) ? '，代码差异已按上限截断' : ''
-          log(`${env} 待评审 ${collected.length} 个服务（${services}），共 ${totalCommits} 个提交${truncated}`)
-          results.push({ env, status: 'dry-run' })
+          log(`${label} 待评审 ${collected.length} 个服务（${services}），共 ${totalCommits} 个提交${truncated}`)
+          results.push({ ...scope, status: 'dry-run' })
           continue
         }
 
         // Keep comparison windows stable across model failures and restarts.
         saveReviewEntries(config, state, baselines)
 
-        const prompt = multiRepoReviewPrompt(env, collected, config.review.commitLimit)
+        const prompt = multiRepoReviewPrompt(env, collected, config.review.commitLimit, branch)
         const response = await reviewWithDsh(
           config,
           { envCode: env, targets: changedItems.map((item) => item.target) },
@@ -103,22 +108,22 @@ export async function nightlyReview(config, options = {}) {
         )
         const { summary, markdown } = splitReport(response)
         const day = localDay()
-        const title = changedItems.length > 1
-          ? `【夜间代码评审】${env}（${day} · ${changedItems.length} 个服务变更）`
-          : `【夜间代码评审】${targetLabel(env, changedItems[0].target)}（${day}）`
+        const name = branch ?? (changedItems.length > 1 ? env : targetLabel(env, changedItems[0].target))
+        const detail = changedItems.length > 1 ? ` · ${changedItems.length} 个服务变更` : ''
+        const title = `【夜间代码评审】${name}（${day}${detail}）`
         const report = {
-          ...reviewReportMetadata(config, env, changedItems),
+          ...reviewReportMetadata(config, env, changedItems, branch),
           env_code: env, summary, markdown, title: title.slice(0, 200),
-          category_name: config.review.categoryName, tags: ['代码评审', env],
+          category_name: config.review.categoryName, tags: [...new Set(['代码评审', env, ...(branch ? [branch.slice(0, 120)] : [])])],
         }
-        const cursors = Object.fromEntries(changedItems.map(({ target, range }) => [target.id, range.head]))
+        const cursors = Object.fromEntries(changedItems.map(({ target, range }) => [reviewCursorKey(target, branch), range.head]))
         const pendingItem = { report, team_ids: teamIds, cursors }
-        queueReport(config, env, day, pendingItem)
+        queueReport(config, env, day, pendingItem, branch)
         const delivered = await deliver(pendingItem)
-        results.push({ env, status: delivered ? 'published' : 'pending' })
+        results.push({ ...scope, status: delivered ? 'published' : 'pending' })
       } catch (error) {
-        log(`${env} 评审未完成：${error.code ? '本地文件或服务操作失败' : error.message}`)
-        results.push({ env, status: 'failed' })
+        log(`${label} 评审未完成：${error.code ? '本地文件或服务操作失败' : error.message}`)
+        results.push({ ...scope, status: 'failed' })
       }
     }
     return {
@@ -133,7 +138,7 @@ export async function nightlyReview(config, options = {}) {
 if (isMain(import.meta.url)) {
   try {
     const options = parseOptions(process.argv.slice(2), true)
-    if (options.help) console.log('用法：node nightly-review.mjs [--config 文件] [--env 环境] [--dry-run] [--force]')
+    if (options.help) console.log('用法：node nightly-review.mjs [--config 文件] [--env 环境] [--branch 分支] [--dry-run] [--force]')
     else if ((await nightlyReview(loadConfig(options.configPath), options)).failed) process.exitCode = 1
   } catch (error) {
     console.error(error.message)

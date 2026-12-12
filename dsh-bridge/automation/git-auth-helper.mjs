@@ -4,8 +4,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isMain, readJson } from './config.mjs'
 
-export function withGitCredentials(config, fetch) {
-  if (config.authMode === 'credential_manager') return fetch([], {})
+function createAskpass(config) {
   const directory = mkdtempSync(join(tmpdir(), 'workfollow-git-askpass-'))
   const windows = process.platform === 'win32'
   const askpass = join(directory, windows ? 'askpass.cmd' : 'askpass')
@@ -14,13 +13,35 @@ export function withGitCredentials(config, fetch) {
       ? '@echo off\r\nsetlocal DisableDelayedExpansion\r\n"%WF_DSH_ASKPASS_NODE%" "%WF_DSH_ASKPASS_SCRIPT%" %*\r\nexit /b %errorlevel%\r\n'
       : '#!/bin/sh\nexec "$WF_DSH_ASKPASS_NODE" "$WF_DSH_ASKPASS_SCRIPT" "$@"\n',
     { mode: 0o700 })
-    return fetch(['-c', 'credential.helper=', '-c', 'http.followRedirects=false'], {
+    const env = {
       GIT_ASKPASS: askpass,
       WF_DSH_ASKPASS_NODE: process.execPath,
       WF_DSH_ASKPASS_SCRIPT: fileURLToPath(import.meta.url),
       WF_DSH_ASKPASS_CREDENTIALS: config.credentialsFile,
       WF_DSH_ASKPASS_ALLOW_HTTP: config.allowInsecureHttp ? '1' : '0',
-    })
+    }
+    return { directory, env, gitOptions: ['-c', 'credential.helper=', '-c', 'http.followRedirects=false'] }
+  } catch (error) {
+    rmSync(directory, { recursive: true, force: true })
+    throw error
+  }
+}
+
+export function withGitCredentials(config, fn) {
+  if (config.authMode === 'credential_manager') return fn([], {})
+  const { directory, gitOptions, env } = createAskpass(config)
+  try {
+    return fn(gitOptions, env)
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+}
+
+export async function withGitCredentialsAsync(config, fn) {
+  if (config.authMode === 'credential_manager') return fn([], {})
+  const { directory, gitOptions, env } = createAskpass(config)
+  try {
+    return await fn(gitOptions, env)
   } finally {
     rmSync(directory, { recursive: true, force: true })
   }

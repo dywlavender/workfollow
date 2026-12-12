@@ -1,5 +1,6 @@
+import axios from 'axios'
 import { createPinia, setActivePinia } from 'pinia'
-import { beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { useDshAssistantStore, type DshStatus } from './dshAssistant'
 
 function fixture(isAdmin: boolean): DshStatus {
@@ -16,6 +17,31 @@ function fixture(isAdmin: boolean): DshStatus {
 
 describe('DSH pool availability', () => {
   beforeEach(() => setActivePinia(createPinia()))
+  afterEach(() => { vi.restoreAllMocks() })
+
+  it('preserves the current account on a failed probe but clears it when access expires', async () => {
+    const store = useDshAssistantStore()
+    store.status = fixture(true)
+    vi.spyOn(axios, 'get')
+      .mockRejectedValueOnce(new Error('timeout'))
+      .mockRejectedValueOnce({ isAxiosError: true, response: { status: 401 } })
+    await store.refresh({ silent: true })
+    expect(store.status).toMatchObject({ enabled: true, is_admin: true, online: false, load: null })
+    await store.refresh({ silent: true })
+    expect(store.status).toBeNull()
+  })
+
+  it('discards an old account probe that completes after a user switch', async () => {
+    const store = useDshAssistantStore()
+    vi.spyOn(axios, 'get')
+      .mockResolvedValueOnce({ data: fixture(true) })
+      .mockResolvedValueOnce({ data: fixture(false) })
+    const previous = store.refresh()
+    store.reset()
+    await store.refresh()
+    expect(await previous).toBeNull()
+    expect(store.status?.is_admin).toBe(false)
+  })
 
   it('only offers a reserved seat to an administrator when the standard pool is full', () => {
     const store = useDshAssistantStore()

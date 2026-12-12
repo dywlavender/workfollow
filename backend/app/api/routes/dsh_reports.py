@@ -149,6 +149,9 @@ def publish_code_review(
             if payload.notify_members:
                 url = _knowledge_url(settings, team.id, note_id)
                 event_key = f"{payload.idempotency_key}:{team.id}"
+                environment_label = payload.env_code
+                if payload.branch and payload.branch not in {"patrol", payload.env_code}:
+                    environment_label = f"{environment_label}/{payload.branch}"
                 dispatched = notification_dispatcher.dispatch_event(
                     db,
                     event=EVENT.value,
@@ -159,7 +162,7 @@ def publish_code_review(
                     external_type=EVENT,
                     title=payload.title,
                     body=payload.summary,
-                    external_message=f"【代码评审｜{team.name}｜{payload.env_code}】{payload.summary}",
+                    external_message=f"【代码评审｜{team.name}｜{environment_label}】{payload.summary}",
                     data_json={
                         "eventType": EVENT.value, "eventKey": event_key, "teamId": team.id, "teamName": team.name,
                         "envCode": payload.env_code, "noteId": note_id, "teamNoteId": note_id,

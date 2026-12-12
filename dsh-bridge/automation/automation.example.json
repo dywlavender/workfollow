@@ -8,11 +8,13 @@
     "credentials_file": "../.secrets/git-credentials.json",
     "allow_insecure_http": true,
     "timeout_seconds": 120,
+    "fetch_all_branches": true,
     "reset_hard": false
   },
   "auto_discover": {
     "enabled": true,
-    "review_envs": ["SITA", "SITB", "SITC", "UAT"],
+    "review_envs": ["MASTER"],
+    "review_branches": [],
     "exclude_dirs": [".agents", ".git", "node_modules"],
     "team_ids_by_env": {}
   },

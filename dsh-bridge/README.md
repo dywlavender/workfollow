@@ -4,15 +4,17 @@
 
 1. **单点登录**：仅信任 WorkFollow 反向代理注入的内部签名头与来源 IP 白名单，浏览器永远不接触 DSH 启动令牌。
 2. **原生 `remoteAccess` 权限与会话隔离**：
-   - 系统管理员（WorkFollow `ROOT`）：以 `owner` 身份进入，可在原生 DSH 左下角「设置」中统一配置模型与 API Key，并可在右上角「助手管理」中实时调整全局并发与团队环境授权；
+   - 系统管理员（WorkFollow `ROOT`）以 `owner` 身份进入。普通对话默认选择「完全权限」，可使用原生工具读写文件、执行本机 Bash 或 PowerShell 脚本，权限以 DSH 进程的系统账号为准。可在原生 DSH 设置中配置模型，也可在「助手管理」调整并发和团队授权。
    - 普通用户：界面源头隐藏 DSH 设置与「添加工作区」，自动复用管理员配置的模型，仅可见所属团队获授权的环境工作区与自己的会话；撤权实时生效。
-3. **只读安全、全局并发与侧边栏空闲提醒**：
-   - 默认锁定 `read-only` 权限，禁用 `tool-bash` / `tool-pwsh` / `terminal-controller` / `tool-web` 等危险插件；
+3. **个人文件、全局并发与侧边栏空闲提醒**：
+   - 在「助手管理」按团队和环境分别勾选代码、日志和数据库。日志与数据库需要先开通同一环境的代码权限，多个团队取并集。未授权时只能管理自己的文件。旧的 WORKFOLLOW_DSH_DEFAULT_OPEN_ALL_ENVS 不再生效。
+   - 普通用户可在 `DSH_HOME/user-workspaces/<WorkFollow 用户 ID>/` 创建和编辑个人文本文件，支持 `notes/report.md` 等相对路径。个人文件包括新导出报告的原文长期保留，默认每人 1024 MiB，可通过 user_workspace_quota_mib 调整。可在「我的文件」下载、改名、删除、分享，或将 Markdown 导入个人笔记。分享副本独立过期，删除原文不会撤销已发链接。专用质量巡检预设以只读方式运行。
+   - 输入框「＋」可添加附件，也可调用当前会话支持的指令。
    - 实时统计活跃 Agent 并发，WorkFollow 左侧边栏醒目展示 AI 空闲/繁忙/排队/离线状态。
 
 ---
 
-## 一、Windows 机器（运行 DSH + 存放 4 个环境代码）部署步骤
+## 一、Windows 机器部署 DSH 桥接
 
 前提：Windows 机器已安装 Node.js（推荐 22+），并通过 npm 安装 DeepSeek Harness CLI（推荐 `npm i -g @deepseek-ai/dsh@0.2.3-alpha.3`）。
 > **自动查找 npm 运行时**：`start-dsh.ps1` / `start-dsh.sh` 启动时会自动按优先级查找本机 npm 安装的 `@deepseek-ai/dsh`（`DSH_BIN` 环境变量 → `bridge.json` 的 `dsh_bin` → 本地 `node_modules/.bin/dsh` → 系统 `npm prefix -g` / `npm root -g` → PATH 中的 `.cmd`/`.ps1` shim），优先避开单文件打包版 `dsh.exe`（避免触发 `D:\snapshot\...\koffi.node` 加载失败）。
@@ -41,17 +43,14 @@
        "queue_wait_timeout_ms": 120000
      },
      "environments": {
-       "SITA": { "label": "SITA", "path": "D:/kb-workspaces/SITA" },
-       "SITB": { "label": "SITB", "path": "D:/kb-workspaces/SITB" },
-       "SITC": { "label": "SITC", "path": "D:/kb-workspaces/SITC" },
-       "UAT":  { "label": "UAT",  "path": "D:/kb-workspaces/UAT" }
+       "MASTER": { "label": "MASTER", "path": "D:/kb-workspaces/MASTER" }
      }
    }
    ```
    - `bind_host`：**不要填 `0.0.0.0`**（DSH 要求具体 IPv4/IPv6 地址）；WorkFollow 与 DSH 同机填 `127.0.0.1`，跨机填 Windows 本机局域网 IP。
    - `dsh_bin`：可留空，留空时自动查找系统 npm 全局或本地安装的 `@deepseek-ai/dsh`。
-   - `environments.*.path`：4 个环境各自的外层工作区目录（多微服务场景下把该环境的多个微服务仓库放在这个目录内部，如 `D:/kb-workspaces/SITA/service-order`、`service-pay`；建议路径统一用正斜杠 `/`）。
-   - `custom_skill_dirs`：统一维护的通用方法论 Skill 目录与系统业务知识 Skill 目录（4 个环境自动共享，无需复制到各分支目录）。
+   - `environments.*.path` 填工作区目录。推荐使用一个 `MASTER` 工作区，每个微服务只检出一份主干，放在一级子目录，例如 `D:/kb-workspaces/MASTER/service-order`。单仓库可直接用仓库根目录。已有多环境配置仍可沿用。
+   - `custom_skill_dirs` 填通用方法论 Skill 和业务知识 Skill 目录，配置后供各工作区共享。
    - `allowed_client_ips`：填入 **WorkFollow 服务器的内网 IP**。启用评审自动化时，同时放行代码机访问 Bridge 所用的本机地址。
    - `max_concurrent` 是普通池席位数。系统管理员优先使用普通池，满后可用 `admin_reserved_concurrent` 个专属席位，填 `0` 关闭。两条队列各自使用 `max_queue_size` 上限，正在运行的对话保留原席位直到结束。原生巡检运行时计入普通池。可在「助手管理」热调，配置保存到 `workfollow-limits.json`。
    - **运行版本**：会话隔离和原生定时巡检使用官方 DeepSeek Harness `0.2.3-alpha.3`。使用 `0.2.1` 的环境须先升级 DSH。
@@ -72,23 +71,43 @@
    ```env
    WORKFOLLOW_DSH_WEB_URL=http://<Windows机器局域网IP>:3089
    WORKFOLLOW_DSH_INTERNAL_TOKEN=<与bridge.json中internal_token完全一致>
-   WORKFOLLOW_DSH_ENVIRONMENTS=["SITA","SITB","SITC","UAT"]
-   WORKFOLLOW_DSH_DEFAULT_OPEN_ALL_ENVS=true
+   WORKFOLLOW_DSH_ENVIRONMENTS=["MASTER"]
+   # DSH 环境仅按团队授权，空授权不会开放任何环境。
    ```
-3. 重启 WorkFollow（`deploy/linux/stop.sh && deploy/linux/start.sh` 或 Windows `stop.bat` / `start.bat`）。
+3. 将 `WORKFOLLOW_DSH_ENVIRONMENTS` 填为桥接实际使用的环境码，并在「助手管理」给团队授权相应工作区。重启 WorkFollow（`deploy/linux/stop.sh && deploy/linux/start.sh` 或 Windows `stop.bat` / `start.bat`）。
 4. 使用 WorkFollow **系统管理员（ROOT）** 账号登录，点击左侧「助手」：
    - 在左下角 DSH 原生「设置」中配置模型与 API Key（保存后所有普通用户自动复用）；
    - 点击右上角「助手管理」按需热调整全局并发上限与各团队可见环境。
 
 ---
 
-## 三、macOS / Linux 本地快速启动
+### 诊断授权和文件保留
+
+后端启动时执行迁移 0037。请一起更新前端、后端和 DSH 桥接。旧团队的代码授权保留，日志和数据库权限默认关闭。团队环境表中的修改立即保存。撤销团队权限、停用账号、退出登录或变更角色后，桥接代理在转发下一条客户端消息前检查授权，空闲连接每 3 秒检查一次。重新授权可以找回原对话。
+
+日志和数据库访问沿用各工作区的诊断配置。多个工作区连接不同数据源时，使用 diagnostics.env_files_by_env 分开配置。普通用户默认只能查询与工作区代码同名的数据库环境（忽略大小写）。若单个 MASTER 工作区对应多个数据库环境，在 bridge.json 的 diagnostics 中明确列出允许的名称，例如
+
+~~~json
+"database_environments_by_env": { "MASTER": ["sita", "uat"] }
+~~~
+
+获得该工作区数据库权限的团队可查询所列环境。若两组成员只能查不同的库，分别配置工作区与对应的诊断文件。系统管理员可使用已配置的所有诊断环境。
+
+个人工作区原文长期保留，分享链接指向生成时的独立副本。之前仅存于临时目录的旧报告仍按原期限过期，请在升级前保存有用的旧报告。
+
+## 三、对话查询 Git 分支
+
+日常问答读取工作区主干。在对话中可说「查看订单服务的 feature/refund 分支」或「对比 SITA 和 UAT 的订单接口」。助手可以绑定当前会话的目标分支，也可以显式指定分支来读文件、搜索或看差异。刷新远端引用后，同一仓库在 30 秒内会复用结果。
+
+会话分支在刷新或服务重启后保留。跨仓库搜索若使用某个服务的主干，会标注实际来源。读取单个文件时可明确指定主干。用 `three-dot` 看开发分支相对基准引入的变化，用 `two-dot` 对比两个环境的实际内容。
+
+## 四、macOS / Linux 本地快速启动
 
 ```bash
 cp bridge.example.json bridge.json
 ./start-dsh.sh
 ```
 
-## 四、代码同步与夜间评审
+## 五、代码同步与夜间评审
 
-以 WorkFollow `ROOT` 管理员打开「助手」里的 DSH「自动化任务」。原生质量巡检使用独立的只读预设。确认有问题才向团队通知，正常结果保存在团队知识库。任务配置、提示词和 CLI 排障见[自动化部署说明](automation/README.md)。
+WorkFollow `ROOT` 管理员可以在「助手 → 自动化任务」手动创建任务，也可以在管理员自己的对话中创建。原生质量巡检使用独立的只读预设。复用管理员已有对话的任务沿用该会话的执行权限，完全权限下能写文件和运行脚本。确认有问题才向团队通知，正常结果保存在团队知识库。任务配置、提示词和 CLI 排障见[自动化部署说明](automation/README.md)。

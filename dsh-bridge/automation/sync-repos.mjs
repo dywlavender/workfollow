@@ -1,9 +1,9 @@
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { isMain, loadConfig, logger, parseOptions, readJson, sameDirectory, writeJson } from './config.mjs'
+import { isMain, loadConfig, logger, parseOptions, readJson, sameDirectory, validateGitBranch, writeJson } from './config.mjs'
 import { withGitCredentials } from './git-auth-helper.mjs'
 
 export const GIT_OPTIONS = [
@@ -15,9 +15,10 @@ export const GIT_OPTIONS = [
 export function gitEnvironment(extra = {}) {
   const env = { ...process.env }
   for (const name of Object.keys(env)) {
-    if (/^(GIT_TRACE|GCM_TRACE)/.test(name)) delete env[name]
+    if (/^(GIT_TRACE|GCM_TRACE|GIT_CONFIG_(COUNT|KEY_|VALUE_|PARAMETERS))/.test(name)) delete env[name]
   }
-  for (const name of ['GIT_ASKPASS', 'SSH_ASKPASS', 'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR']) {
+  for (const name of ['GIT_ASKPASS', 'SSH_ASKPASS', 'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR',
+    'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_NAMESPACE']) {
     delete env[name]
   }
   return {
@@ -47,15 +48,48 @@ export function git(target, config, args, { allowMissing = false, env, gitOption
   throw new Error(`Git ${args[0]} ${reason}`)
 }
 
-function safeRemote(target, config) {
-  const remote = git(target, config, ['remote', 'get-url', target.remote])
+export function gitAsync(target, config, args, { signal, maxBytes = 64 * 1024, onChunk, allowMissing = false, env, gitOptions = [] } = {}) {
+  signal?.throwIfAborted()
+  return new Promise((resolve, reject) => {
+    const child = spawn('git', [...GIT_OPTIONS, ...gitOptions, ...args], {
+      cwd: target.path, env: gitEnvironment(env), stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: config.git.timeoutMs, killSignal: 'SIGKILL', windowsHide: true, shell: false, signal,
+    })
+    let remaining = maxBytes
+    const chunks = []
+    let truncated = false
+    let spawnError
+    child.on('error', (error) => { spawnError = error })
+    child.stdout.on('data', (chunk) => {
+      if (onChunk) return onChunk(chunk)
+      if (truncated) return
+      if (remaining) chunks.push(chunk.subarray(0, remaining))
+      if (chunk.length > remaining) {
+        truncated = true
+        child.kill('SIGKILL')
+      }
+      remaining -= chunk.length
+    })
+    child.on('close', (code, killedBy) => {
+      if (signal?.aborted) return reject(signal.reason)
+      if (!spawnError && (code === 0 || truncated)) return resolve({ output: Buffer.concat(chunks), truncated })
+      const missingStatuses = allowMissing === true ? [1, 128] : allowMissing || []
+      if (!spawnError && missingStatuses.includes(code)) return resolve(null)
+      reject(new Error(`Git ${args[0]} ${killedBy ? '超时' : '失败'}`))
+    })
+  })
+}
+
+export function validateGitRemote(remote, settings) {
+  if (!remote || remote.startsWith('-') || /[\r\n\u0000]/u.test(remote)) throw new Error('Git 远端配置无效')
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(remote)) {
-    const url = new URL(remote)
+    let url
+    try { url = new URL(remote) } catch { throw new Error('Git 远端地址无效') }
     if (!['https:', 'http:', 'ssh:', 'file:'].includes(url.protocol)
         || url.password || (url.username && url.protocol !== 'ssh:') || url.search || url.hash) {
       throw new Error('Git 远端 URL 必须使用支持的协议且不含内嵌凭据')
     }
-    if (config.git.authMode === 'askpass_file' && url.protocol === 'http:' && !config.git.allowInsecureHttp) {
+    if (settings.authMode === 'askpass_file' && url.protocol === 'http:' && !settings.allowInsecureHttp) {
       throw new Error('文件凭据模式访问 HTTP Git 远端需要显式启用 git.allow_insecure_http')
     }
   } else if (remote.includes('::')) {
@@ -63,7 +97,15 @@ function safeRemote(target, config) {
   }
 }
 
-function syncTarget(target, config, dryRun) {
+export function remoteBranchRef(remote, branch) {
+  return `refs/remotes/${remote}/${validateGitBranch(branch)}`
+}
+
+export function fetchRefspec(remote, branch) {
+  return branch ? `+refs/heads/${branch}:${remoteBranchRef(remote, branch)}` : `+refs/heads/*:refs/remotes/${remote}/*`
+}
+
+function syncTarget(target, config, dryRun, branches) {
   const run = (args, options) => git(target, config, args, options)
   if (!target.branch) {
     throw new Error('镜像未检出分支（可能处于游离 HEAD），请先检出目标分支')
@@ -76,13 +118,14 @@ function syncTarget(target, config, dryRun) {
     throw new Error('请先在镜像中检出配置的分支')
   }
   if (run(['status', '--porcelain', '--untracked-files=all'])) throw new Error('Git 工作树有本地改动，已跳过同步')
-  safeRemote(target, config)
+  validateGitRemote(run(['remote', 'get-url', target.remote]), config.git)
   const previous = run(['rev-parse', 'HEAD'])
   const remoteRef = `refs/remotes/${target.remote}/${target.branch}`
   if (!dryRun) {
-    const refspec = `+refs/heads/${target.branch}:${remoteRef}`
+    const fetchAll = (target.fetchAllBranches ?? Boolean(target.envCode)) || Boolean(target.envCode && branches.length)
     withGitCredentials(config.git, (gitOptions, env) => {
-      run(['fetch', '--no-recurse-submodules', '--prune', target.remote, refspec], { gitOptions, env })
+      run(['fetch', '--no-recurse-submodules', '--prune', target.remote,
+        fetchRefspec(target.remote, fetchAll ? undefined : target.branch)], { gitOptions, env })
     })
     const fetched = run(['rev-parse', '--verify', remoteRef])
     if (previous !== fetched) {
@@ -113,14 +156,14 @@ export function selectTargets(config, env, includeSkills = false) {
   return config.targets.filter((target) => selected.includes(target) || (includeSkills && !target.envCode))
 }
 
-export function syncRepos(config, targets, { dryRun = false, log } = {}) {
+export function syncRepos(config, targets, { dryRun = false, branches = [], log } = {}) {
   const statePath = join(config.stateDir, 'sync-status.json')
   const state = dryRun ? {} : readJson(statePath, {})
   const results = new Map()
   for (const target of targets) {
     let result
     try {
-      result = syncTarget(target, config, dryRun)
+      result = syncTarget(target, config, dryRun, branches)
       log(`${target.id} ${dryRun ? '镜像检查通过' : result.changed ? '已同步新提交' : '已与远端对齐'}`)
     } catch (error) {
       // Filesystem errors can contain arbitrary paths, including a configured remote.
