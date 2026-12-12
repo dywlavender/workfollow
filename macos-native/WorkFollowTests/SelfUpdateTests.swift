@@ -109,6 +109,150 @@ final class SelfUpdateTests: XCTestCase {
         XCTAssertEqual(process.terminationStatus, 0)
     }
 
+    func testCloudCheckStagesFullUpdateInOneAction() async throws {
+        let build = SelfUpdateModel.currentBuild + 1
+        let channel = newDirectory()
+        let manifest = makeManifest(build: build, fromBuild: SelfUpdateModel.currentBuild)
+        let name = manifest.packages.full.file
+        try publishZip(channel, zipName: name, content: "云端更新")
+        let zipURL = channel.appendingPathComponent(name)
+        let content = try Data(contentsOf: zipURL)
+        let verified = try makeManifest(build: build, fromBuild: SelfUpdateModel.currentBuild,
+                                    sha256: SelfUpdateHashing.sha256(ofFileAt: zipURL))
+        let manifestData = try JSONEncoder().encode(verified)
+        DriveURLProtocol.stub = { request in
+            guard let url = request.url else { return nil }
+            let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            let resourceKeys = request.value(forHTTPHeaderField: "X-Goog-Drive-Resource-Keys")
+            guard request.value(forHTTPHeaderField: "X-Goog-Api-Key") == "test-key",
+                  resourceKeys?.contains("public-folder/folder-key") == true else { return nil }
+            switch url.lastPathComponent {
+            case "files":
+                let filter = query.first { $0.name == "q" }?.value ?? ""
+                if filter.contains("name = 'manifest.json'") {
+                    return Data(#"{"files":[{"id":"manifest-id","resourceKey":"file-key"}]}"#.utf8)
+                }
+                if filter.contains("name = '\(name)'") {
+                    return Data(#"{"files":[{"id":"package-id"}]}"#.utf8)
+                }
+                return nil
+            case "manifest-id" where resourceKeys?.contains("manifest-id/file-key") == true:
+                return manifestData
+            case "package-id":
+                return content
+            default:
+                return nil
+            }
+        }
+        defer { DriveURLProtocol.stub = nil }
+
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [DriveURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let folder = try XCTUnwrap(URL(string: "https://drive.google.com/drive/folders/public-folder?resourcekey=folder-key"))
+        let source = try XCTUnwrap(SelfUpdateDriveSource(folderURL: folder, apiKey: "test-key", session: session))
+        let helper = newDirectory().appendingPathComponent("workfollowctl")
+        try Data("#!/bin/sh\n".utf8).write(to: helper)
+        let dataRoot = newDirectory()
+        let model = SelfUpdateModel(dataRoot: dataRoot, helperURL: helper, driveSource: source)
+
+        var ready = false
+        await model.checkAndStageCloudUpdate { ready = true }
+        XCTAssertTrue(ready, "\(model.phase)")
+        let staging = dataRoot.appendingPathComponent("selfupdate")
+        XCTAssertEqual(try Data(contentsOf: staging.appendingPathComponent("update.zip")), content)
+        let request = try JSONSerialization.jsonObject(with: Data(contentsOf:
+            staging.appendingPathComponent("update-request.json"))) as? [String: Any]
+        XCTAssertEqual(request?["mode"] as? String, "full")
+        XCTAssertEqual(request?["build"] as? Int, build)
+    }
+
+    func testCloudDeltaStagesPatchAndMissingBaseline() async throws {
+        let build = SelfUpdateModel.currentBuild + 3
+        let channel = newDirectory()
+        let baselineName = makeManifest(build: build - 2).packages.full.file
+        try publishZip(channel, zipName: baselineName, content: "差量测试")
+        let archive = channel.appendingPathComponent(baselineName)
+        let fixture = try Data(contentsOf: archive)
+        let baseline = try makeManifest(build: build - 2, sha256: SelfUpdateHashing.sha256(ofFileAt: archive))
+        var patch = baseline.packages.full
+        patch.file = "release-delta.zip"
+        var manifest = makeManifest(build: build - 1)
+        manifest.cloudDelta = .init(version: manifest.version, build: build, notes: nil,
+                                    baseline: .init(build: baseline.build, package: baseline.packages.full),
+                                    package: patch)
+        let manifestData = try JSONEncoder().encode(manifest)
+
+        let patchName = patch.file
+        DriveURLProtocol.stub = { request in
+            guard let url = request.url else { return nil }
+            let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            switch url.lastPathComponent {
+            case "files":
+                let filter = query.first { $0.name == "q" }?.value ?? ""
+                let id: String
+                if filter.contains("name = 'manifest.json'") { id = "manifest-file" }
+                else if filter.contains("name = '\(patchName)'") { id = "delta-file" }
+                else if filter.contains("name = '\(baselineName)'") { id = "baseline-file" }
+                else { return nil }
+                return Data(#"{"files":[{"id":"\#(id)"}]}"#.utf8)
+            case "manifest-file":
+                return manifestData
+            case "delta-file", "baseline-file":
+                return fixture
+            default:
+                return nil
+            }
+        }
+        defer { DriveURLProtocol.stub = nil }
+
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [DriveURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let folder = try XCTUnwrap(URL(string: "https://drive.google.com/drive/folders/public-folder"))
+        let source = try XCTUnwrap(SelfUpdateDriveSource(folderURL: folder, apiKey: "test-key", session: session))
+        let helper = newDirectory().appendingPathComponent("workfollowctl")
+        try Data("#!/bin/sh\n".utf8).write(to: helper)
+        let dataRoot = newDirectory()
+        let model = SelfUpdateModel(dataRoot: dataRoot, backupRoot: newDirectory(),
+                                    helperURL: helper, driveSource: source, targetApp: newDirectory())
+
+        var ready = false
+        await model.checkAndStageCloudUpdate { ready = true }
+        XCTAssertTrue(ready, "\(model.phase)")
+        let staging = dataRoot.appendingPathComponent("selfupdate")
+        XCTAssertEqual(try Data(contentsOf: staging.appendingPathComponent("update.zip")), fixture)
+        let baselineZip = staging.appendingPathComponent("baseline.zip")
+        XCTAssertEqual(try Data(contentsOf: baselineZip), fixture)
+        let request = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(contentsOf:
+            staging.appendingPathComponent("update-request.json"))) as? [String: Any])
+        XCTAssertEqual(request["mode"] as? String, "delta")
+        XCTAssertEqual(request["build"] as? Int, build)
+        let base = try XCTUnwrap(request["baseline"] as? [String: Any])
+        XCTAssertEqual(base["build"] as? Int, baseline.build)
+        XCTAssertEqual(base["zip"] as? String, baselineZip.path)
+    }
+
+    private final class DriveURLProtocol: URLProtocol, @unchecked Sendable {
+        nonisolated(unsafe) static var stub: ((URLRequest) -> Data?)?
+
+        override class func canInit(with request: URLRequest) -> Bool { true }
+        override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+        override func startLoading() {
+            guard let url = request.url, let data = Self.stub?(request),
+                  let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil) else {
+                client?.urlProtocol(self, didFailWithError: URLError(.resourceUnavailable))
+                return
+            }
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        }
+        override func stopLoading() {}
+    }
+
     func testCheckRejectsOlderManifestBuild() throws {
         let channel = newDirectory()
         try publishZip(channel, zipName: "full.zip", content: "x")

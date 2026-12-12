@@ -328,7 +328,9 @@ private struct SettingsGeneralView: View {
                         .padding(.bottom, 10)
                 }
             }
-            SettingsGroup("软件更新", footnote: "更新目录指向另一台电脑同步过来的发布目录（含 manifest.json）；应用会校验哈希后自动落位并重启。") {
+            SettingsGroup("软件更新", footnote: environment.selfUpdate.usesCloudChannel
+                          ? "发现新版后自动下载、安装并重启。"
+                          : "选择包含 manifest.json 的更新目录，然后检查更新。") {
                 SelfUpdateSettingsSection(model: environment.selfUpdate)
             }
             SettingsGroup("编辑", footnote: "只改变编辑栏里没有单独设置字号的“正文”；已选“正文 1/2/3”、标题、代码与列表保持原样，存量笔记立即生效。") {

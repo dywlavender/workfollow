@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { Schema } from '@tiptap/pm/model';
 import { EditorState, TextSelection } from '@tiptap/pm/state';
 import { history, undo } from '@tiptap/pm/history';
-import { adjustBlockIndent, clearFormatting, convertBlock, currentBlock, currentParagraphStyle, editorIndent, findMatches, indentableBackspaceOrEnter, indentCode, moveParagraph, noteRuleEnter, pasteMatchingStyle, setParagraphStyle } from '../src/editing.js';
+import { adjustBlockIndent, clearFormatting, convertBlock, currentBlock, currentParagraphStyle, editorIndent, findMatches, indentableBackspaceOrEnter, indentCode, moveParagraph, noteRuleEnter, pasteMatchingStyle, serializeClipboardText, setParagraphStyle } from '../src/editing.js';
 import { applyBlockBatch, moveSelectedBlocks, multiBlockPlugin, selectBlocks } from '../src/multi-select.js';
 import { reattachSourceMetadata } from '../src/source-mode.js';
 
@@ -259,4 +259,61 @@ test('list indent shifts whole list on first item, nests second item, and outden
     assert.equal(view.state.doc.child(1).type.name, listType);
     assert.equal(view.state.doc.child(1).attrs.nativeIndent, null);
   }
+});
+
+test('clipboard text serializer avoids extra blank lines and formats list prefixes cleanly', () => {
+  const intro = paragraph('背景说明');
+  const subList = schema.node('bulletList', null, [
+    schema.node('listItem', null, paragraph('子项一')),
+    schema.node('listItem', null, paragraph('子项二')),
+  ]);
+  const ordered = schema.node('orderedList', null, [
+    schema.node('listItem', null, [paragraph('第一项'), subList]),
+    schema.node('listItem', null, paragraph('第二项')),
+    schema.node('listItem', null, paragraph('第三项')),
+  ]);
+  const tasks = schema.node('taskList', null, [
+    schema.node('taskItem', { checked: false }, paragraph('待处理')),
+    schema.node('taskItem', { checked: true }, paragraph('已完成')),
+  ]);
+  const empty = paragraph('');
+  const outro = paragraph('收尾总结');
+  const doc = body(intro, ordered, tasks, empty, outro);
+
+  // 1. Multi-block selection spanning paragraph, nested lists, tasks, intentional blank line, and trailing paragraph.
+  const fullView = viewOf(doc, title.nodeSize + 1, doc.content.size - 1);
+  assert.equal(
+    serializeClipboardText(fullView.state.selection.content(), fullView),
+    [
+      '背景说明',
+      '1. 第一项',
+      '  - 子项一',
+      '  - 子项二',
+      '2. 第二项',
+      '3. 第三项',
+      '- [ ] 待处理',
+      '- [x] 已完成',
+      '',
+      '收尾总结',
+    ].join('\n'),
+  );
+
+  // 2. Partial ordered list selection (items 2..3) keeps real numbering 2. / 3.
+  let pos2, pos3End;
+  doc.descendants((node, pos) => {
+    if (node.isTextblock && node.textContent === '第二项') pos2 = pos + 1;
+    if (node.isTextblock && node.textContent === '第三项') pos3End = pos + 1 + node.content.size;
+  });
+  const partialListView = viewOf(doc, pos2, pos3End);
+  assert.equal(
+    serializeClipboardText(partialListView.state.selection.content(), partialListView),
+    '2. 第二项\n3. 第三项',
+  );
+
+  // 3. Single-item inline selection does not prepend a list marker.
+  const inlineView = viewOf(doc, pos2, pos2 + 2);
+  assert.equal(
+    serializeClipboardText(inlineView.state.selection.content(), inlineView),
+    '第二',
+  );
 });

@@ -192,6 +192,25 @@ final class FloatingEditorIntegrationTests: XCTestCase {
         XCTAssertEqual(restored.document.plainText, "切出组合回到主页后保留")
     }
 
+    func testFloatingNoteSwitchBackRemainsEditable() async throws {
+        let (environment, _) = try fixture()
+        let notes = environment.notesWorkspace
+        let first = notes.create(title: "新建笔记", document: NativeDocument(plainText: "初始草稿"), select: false)
+        let second = notes.create(title: "参考文档", document: NativeDocument(plainText: "需要复制的内容"), select: false)
+        FloatingNoteWindowController.shared.open(noteID: first)
+        let editor = try await floatingNote(first, in: environment)
+        defer { FloatingNoteWindowController.shared.closeAll() }
+        XCTAssertTrue(editor.permitsEditing)
+
+        FloatingNoteWindowController.shared.switchNote(from: first, to: second)
+        try await wait("浮窗未切换到参考文档") { editor.presentedNoteID == second && editor.permitsEditing }
+
+        FloatingNoteWindowController.shared.switchNote(from: second, to: first)
+        try await wait("浮窗切回原笔记后仍应可编辑") { editor.presentedNoteID == first && editor.permitsEditing }
+        let editable = try await editor.evaluateJavaScript("document.querySelector('.note-body')?.getAttribute('contenteditable')") as? String
+        XCTAssertEqual(editable, "true", "切回曾经切出过的浮窗笔记不应停留在只读态")
+    }
+
     func testNoteCloseCommitsSourceAndPersistsRichDocument() async throws {
         let (environment, directory) = try fixture()
         let id = environment.notesWorkspace.create(title: "标题",

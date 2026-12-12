@@ -9,6 +9,20 @@ struct SelfUpdateManifest: Codable, Equatable {
     var notes: String?
     var releasedAt: String?
     var packages: Packages
+    var cloudDelta: CloudDelta? = nil
+
+    struct CloudDelta: Codable, Equatable {
+        var version: String
+        var build: Int
+        var notes: String?
+        var baseline: Baseline
+        var package: Package
+    }
+
+    struct Baseline: Codable, Equatable {
+        var build: Int
+        var package: Package
+    }
 
     struct Packages: Codable, Equatable {
         var full: Package
@@ -53,7 +67,7 @@ extension SelfUpdateManifest {
 }
 
 enum SelfUpdateMode: String, Equatable {
-    case hot, full
+    case hot, full, delta
 }
 
 extension SelfUpdateManifest.HotPackage {

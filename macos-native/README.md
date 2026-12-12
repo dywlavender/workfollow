@@ -49,6 +49,24 @@ python3 macos-native/scripts/package-release.py --app /Applications/WorkFollow.a
 
 可用 `--output-dir` 指定输出目录，源码构建时也可用 `--build-number` 指定构建号。另一台 Mac 解压后，将 `WorkFollow.app` 拖到“应用程序”中打开；AI 引擎随应用安装，模型和登录信息使用该 Mac 自己的 Pi 配置。
 
+## 一键云端更新
+
+发布构建时，通过环境变量 `WORKFOLLOW_UPDATE_DRIVE_FOLDER_URL` 配置固定的 Google Drive 公开文件夹，`WORKFOLLOW_UPDATE_DRIVE_API_KEY` 配置仅启用 Drive API 的项目密钥。密钥随 App 分发，使用独立的 Drive API 项目密钥。原有打包命令读取这两个值，每次发布构建时都应传入。
+
+用户从「设置 → 通用 → 软件更新」点击「检查」即可下载安装。原版 161 的云端更新器需要先安装一次支持差量的兼容版。在公开目录保留 161 的全量基线和用于旧客户端过渡的全量包。清单顶层保留兼容版信息，支持差量的客户端通过 `cloudDelta` 读取最新版本。
+
+常规发布时，先从源码构建目标版本的已签名 App，再用原始 161 发布目录和当前云端清单生成差量包。
+
+```sh
+python3 macos-native/scripts/package-drive-delta.py \
+  --app /path/to/new/WorkFollow.app \
+  --baseline-dir /path/to/161-update-directory \
+  --compatibility-manifest /path/to/current/manifest.json \
+  --output-dir /path/to/new-update-directory
+```
+
+先上传新的 `*-delta.zip`，确认可以下载后替换云端 `manifest.json`。每个差量包都以同一份 161 基线为起点，用户可以直接跳到最新版本。App 优先使用本机的 161 应用或升级备份。缺少可用基线时会下载并缓存一次 161 全量包。更新器在临时目录重组新版并通过签名校验后才替换当前 App。
+
 ## 开发运行
 
 用 Xcode 打开 `WorkFollow.xcodeproj`，选择 WorkFollow scheme / My Mac，Run。无需第三方依赖。

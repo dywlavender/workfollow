@@ -2,7 +2,7 @@ import AppKit
 import CryptoKit
 import Foundation
 
-/// 应用内自更新（本地目录通道）。职责链：读 manifest → 比 build → 暂存并
+/// 应用内自更新（本地目录和云端通道）。职责链：读 manifest → 比 build → 暂存并
 /// 校验 zip → 复制 workfollowctl 到暂存区 → 写交接请求 → 拉起暂存区里的
 /// helper 并优雅退出。真正的备份/落位/回滚/重启都在 helper（workfollowctl
 /// apply-update）里做——「自己替换自己」必须由独立进程执行。
@@ -10,22 +10,26 @@ import Foundation
 final class SelfUpdateModel: ObservableObject {
     enum Phase: Equatable {
         case idle
+        case checking
+        case downloading
         case upToDate
         case available(SelfUpdateMode)
-        case preparing(Double)   // 0…1，本地目录通道只有拷贝，几乎瞬完
+        case preparing(Double)   // 0…1
         case handingOff
         case failed(String)
     }
 
     struct Discovery: Equatable {
-        var manifest: SelfUpdateManifest
+        var version: String
+        var build: Int
+        var notes: String?
         var mode: SelfUpdateMode
         var package: SelfUpdateManifest.Package
+        var baseline: SelfUpdateManifest.Baseline? = nil
 
-        var title: String { "\(manifest.version) (\(manifest.build))" }
-        /// 热更包大小展示（full 包不标，196M 是已知全量）。
+        var title: String { "\(version) (\(build))" }
         var sizeHint: String? {
-            mode == .hot ? ByteCountFormatter.string(fromByteCount: Int64(package.bytes),
+            mode != .full ? ByteCountFormatter.string(fromByteCount: Int64(package.bytes),
                                                      countStyle: .file) : nil
         }
     }
@@ -47,13 +51,26 @@ final class SelfUpdateModel: ObservableObject {
     private let statusURLOverride: URL?
     /// 测试注入点：helper 可执行文件（正式路径取 Bundle 内的 workfollowctl）。
     private let helperURLOverride: URL?
+    private let driveSource: SelfUpdateDriveSource?
+    private let targetAppOverride: URL?
+
+    var usesCloudChannel: Bool { driveSource != nil }
+    var isUpdating: Bool {
+        switch phase {
+        case .checking, .downloading, .preparing, .handingOff: true
+        default: false
+        }
+    }
 
     init(dataRoot: URL? = nil, backupRoot: URL? = nil, statusURL: URL? = nil,
-         helperURL: URL? = nil) {
+         helperURL: URL? = nil, driveSource: SelfUpdateDriveSource? = .bundled,
+         targetApp: URL? = nil) {
         self.dataRootOverride = dataRoot
         self.backupRootOverride = backupRoot
         self.statusURLOverride = statusURL
         self.helperURLOverride = helperURL
+        self.driveSource = driveSource
+        self.targetAppOverride = targetApp
     }
 
     var channelDirectory: URL? {
@@ -74,6 +91,9 @@ final class SelfUpdateModel: ObservableObject {
             .appendingPathComponent("WorkFollowNativePreview", isDirectory: true)
     }
     private var stagingRoot: URL { dataRoot.appendingPathComponent("selfupdate", isDirectory: true) }
+    private var cachedBaseline: URL {
+        dataRoot.appendingPathComponent("selfupdate-baseline/WorkFollow.app", isDirectory: true)
+    }
     private var helperStatusURL: URL {
         statusURLOverride ?? fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("WorkFollowNativeUpdates/selfupdate-status.json")
@@ -107,27 +127,41 @@ final class SelfUpdateModel: ObservableObject {
         guard fileManager.fileExists(atPath: manifestURL.path) else {
             throw SelfUpdateError.manifestMissing
         }
+        return try compareManifest(Data(contentsOf: manifestURL))
+    }
+
+    private func compareManifest(_ data: Data, cloud: Bool = false) throws -> Discovery? {
         let manifest: SelfUpdateManifest
         do {
-            manifest = try JSONDecoder().decode(SelfUpdateManifest.self,
-                                                from: Data(contentsOf: manifestURL))
+            manifest = try JSONDecoder().decode(SelfUpdateManifest.self, from: data)
         } catch {
             throw SelfUpdateError.manifestCorrupted(String(describing: error))
         }
         let current = Self.currentBuild
-        guard manifest.build > current else {
+        let discovery: Discovery
+        if cloud, let delta = manifest.cloudDelta {
+            guard delta.baseline.build > 0, delta.baseline.build <= manifest.build,
+                  delta.build > manifest.build else {
+                throw SelfUpdateError.manifestCorrupted("差量基线、兼容版或目标版本不一致。")
+            }
+            discovery = Discovery(version: delta.version, build: delta.build, notes: delta.notes,
+                                  mode: .delta, package: delta.package, baseline: delta.baseline)
+        } else {
+            let mode: SelfUpdateMode = cloud ? .full : manifest.preferredMode(currentBuild: current)
+            discovery = Discovery(version: manifest.version, build: manifest.build, notes: manifest.notes,
+                                  mode: mode, package: manifest.package(for: mode))
+        }
+        guard discovery.build > current else {
             phase = .upToDate
             return nil
         }
-        let mode = manifest.preferredMode(currentBuild: current)
-        let discovery = Discovery(manifest: manifest, mode: mode,
-                                  package: manifest.package(for: mode))
-        phase = .available(mode)
+        phase = .available(discovery.mode)
         return discovery
     }
 
     /// 静默检查（启动时调用）：异常吞掉，只留设置页可见的状态。
     func checkSilently() {
+        guard !usesCloudChannel, !isUpdating else { return }
         do {
             _ = try check()
             if case .available = phase {
@@ -137,6 +171,46 @@ final class SelfUpdateModel: ObservableObject {
             // 静默失败不打扰：目录没设/同步未完成都是日常态。
             phase = .idle
         }
+    }
+
+    /// 用户发起检查后直接下载并交给现有安装器。
+    func checkAndInstallCloudUpdate() async {
+        await checkAndStageCloudUpdate { try self.handOff() }
+    }
+
+    func checkAndStageCloudUpdate(onReady: () throws -> Void) async {
+        guard let driveSource, !isUpdating else { return }
+        phase = .checking
+        lastResult = nil
+        do {
+            let data = try await driveSource.manifestData()
+            guard let discovery = try compareManifest(data, cloud: true) else { return }
+            phase = .downloading
+            let staging = try makeStaging()
+            let stagedZip = staging.appendingPathComponent("update.zip")
+            try await driveSource.downloadPackage(named: discovery.package.file, to: stagedZip)
+            try verifyPackage(discovery.package, at: stagedZip)
+            let baselineZip = try await stageBaseline(discovery.baseline, source: driveSource, staging: staging)
+            try finishPreparation(discovery, staging: staging, baselineZip: baselineZip)
+            try onReady()
+        } catch {
+            phase = .failed(error.localizedDescription)
+        }
+    }
+
+    private func stageBaseline(_ baseline: SelfUpdateManifest.Baseline?, source: SelfUpdateDriveSource,
+                               staging: URL) async throws -> URL? {
+        guard let baseline else { return nil }
+        let candidates = [cachedBaseline, targetAppURL, backupDirectory.appendingPathComponent("WorkFollow.app")]
+        let build = baseline.build
+        let existing = await _Concurrency.Task.detached(priority: .utility) {
+            SelfUpdateBundle.verifiedBaseline(build: build, candidates: candidates)
+        }.value
+        guard existing == nil else { return nil }
+        let archive = staging.appendingPathComponent("baseline.zip")
+        try await source.downloadPackage(named: baseline.package.file, to: archive)
+        try verifyPackage(baseline.package, at: archive)
+        return archive
     }
 
     // MARK: - 暂存与交接
@@ -154,13 +228,21 @@ final class SelfUpdateModel: ObservableObject {
         try? fileManager.removeItem(at: stagedZip)
         try fileManager.copyItem(at: source, to: stagedZip)
         phase = .preparing(0.5)
-        let digest = try SelfUpdateHashing.sha256(ofFileAt: stagedZip)
-        guard digest == discovery.package.sha256.lowercased() else {
+        try verifyPackage(discovery.package, at: stagedZip)
+        try finishPreparation(discovery, staging: staging)
+    }
+
+    private func verifyPackage(_ package: SelfUpdateManifest.Package, at url: URL) throws {
+        let digest = try SelfUpdateHashing.sha256(ofFileAt: url)
+        guard digest == package.sha256.lowercased() else {
             throw SelfUpdateError.checksumMismatch(
                 "哈希不符（发布目录可能仍在同步），稍后重试。")
         }
+    }
+
+    private func finishPreparation(_ discovery: Discovery, staging: URL, baselineZip: URL? = nil) throws {
         phase = .preparing(0.9)
-        try writeRequest(discovery: discovery, staging: staging)
+        try writeRequest(discovery: discovery, staging: staging, baselineZip: baselineZip)
         try copyHelper(to: staging)
         phase = .preparing(1)
     }
@@ -228,7 +310,7 @@ final class SelfUpdateModel: ObservableObject {
     // MARK: - 内部
 
     private var targetAppURL: URL {
-        URL(fileURLWithPath: "/Applications/WorkFollow.app", isDirectory: true)
+        targetAppOverride ?? URL(fileURLWithPath: "/Applications/WorkFollow.app", isDirectory: true)
     }
 
     private func requireChannel() throws -> URL {
@@ -251,15 +333,20 @@ final class SelfUpdateModel: ObservableObject {
         return staging
     }
 
-    private func writeRequest(discovery: Discovery, staging: URL) throws {
-        let request: [String: Any] = [
+    private func writeRequest(discovery: Discovery, staging: URL, baselineZip: URL?) throws {
+        var request: [String: Any] = [
             "mode": discovery.mode.rawValue,
             "target": targetAppURL.path,
             "zip": staging.appendingPathComponent("update.zip").path,
             "backupDir": backupDirectory.path,
             "statusPath": helperStatusURL.path,
-            "build": discovery.manifest.build,
+            "build": discovery.build,
         ]
+        if let baseline = discovery.baseline {
+            var base: [String: Any] = ["build": baseline.build, "cache": cachedBaseline.path]
+            if let baselineZip { base["zip"] = baselineZip.path }
+            request["baseline"] = base
+        }
         try writeJSON(request, to: staging.appendingPathComponent("update-request.json"))
     }
 
@@ -271,6 +358,7 @@ final class SelfUpdateModel: ObservableObject {
     /// helper 从暂存区跑，避免它所在的旧 bundle 被自己替换。
     private func copyHelper(to staging: URL) throws {
         let embedded = helperURLOverride
+            ?? Bundle.main.url(forAuxiliaryExecutable: "workfollowctl")
             ?? Bundle.main.url(forResource: "workfollowctl", withExtension: nil)
         guard let embedded else { throw SelfUpdateError.helperMissing }
         let destination = staging.appendingPathComponent("workfollowctl")

@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.parse import urlsplit
 
 
 BUNDLE_ID = "com.workfollow.native.preview"
@@ -275,11 +276,24 @@ def archive_derived_data():
     return archive
 
 
+def cloud_update_settings():
+    folder = os.environ.get("WORKFOLLOW_UPDATE_DRIVE_FOLDER_URL", "").strip()
+    key = os.environ.get("WORKFOLLOW_UPDATE_DRIVE_API_KEY", "").strip()
+    if not folder and not key:
+        return {}
+    address = urlsplit(folder)
+    path_pattern = r"/(?:drive/(?:u/[0-9]+/)?)?folders/[A-Za-z0-9_-]+/?"
+    if not key or address.scheme != "https" or address.netloc != "drive.google.com" or not re.fullmatch(path_pattern, address.path):
+        raise AppError("云端更新需要同时配置 Google Drive 文件夹 HTTPS 分享地址和 Drive API Key。")
+    return {"WorkFollowUpdateDriveFolderURL": folder, "WorkFollowUpdateDriveAPIKey": key}
+
+
 def build(output, build_number, identity):
     if not re.fullmatch(r"[1-9][0-9]*", build_number):
         raise AppError("构建号必须是正整数。")
     if output.suffix != ".app":
         raise AppError("构建输出必须是 .app 路径。")
+    update_settings = cloud_update_settings()
     if output.exists():
         require_quit(output)
     LOG.parent.mkdir(parents=True, exist_ok=True)
@@ -324,6 +338,9 @@ def build(output, build_number, identity):
         value["WorkFollowAppleSiliconOnly"] = True
         value["WorkFollowExternalNode"] = True
         value["WorkFollowExternalPi"] = True
+        for key in ("WorkFollowUpdateDriveFolderURL", "WorkFollowUpdateDriveAPIKey"):
+            value.pop(key, None)
+        value.update(update_settings)
         for key in list(value):
             if key.startswith("WorkFollowAcceptance"):
                 del value[key]
@@ -405,6 +422,10 @@ def sha256_file(path):
     return digest.hexdigest()
 
 
+def describe_package(path):
+    return {"file": path.name, "bytes": path.stat().st_size, "sha256": sha256_file(path)}
+
+
 def zip_full(app, output):
     subprocess.run(["/usr/bin/ditto", "-c", "-k", "--sequesterRsrc", "--keepParent",
                     str(app), str(output)], check=True)
@@ -442,8 +463,7 @@ def publish_release(dist, app, notes):
         # 全量包：ditto --keepParent，zip 根是 WorkFollow.app/
         full_name = f"WorkFollow-{version}-{build}-full.zip"
         zip_full(app, stage / full_name)
-        full_sha = sha256_file(stage / full_name)
-        full_bytes = (stage / full_name).stat().st_size
+        full = describe_package(stage / full_name)
         shutil.copy2(stage / full_name, dist / full_name)
 
         # 热更包：与上一版发布的文件清单 diff，只带变化的文件。
@@ -464,9 +484,7 @@ def publish_release(dist, app, notes):
                         shutil.copy2(source, destination, follow_symlinks=False)
                 hot_name = f"WorkFollow-{version}-{build}-hot.zip"
                 zip_hot(hot_stage, stage / hot_name)
-                hot = {"file": hot_name,
-                       "bytes": (stage / hot_name).stat().st_size,
-                       "sha256": sha256_file(stage / hot_name),
+                hot = {**describe_package(stage / hot_name),
                        "fromBuild": previous["build"], "files": changed}
                 shutil.copy2(stage / hot_name, dist / hot_name)
 
@@ -477,8 +495,7 @@ def publish_release(dist, app, notes):
             "build": build,
             "notes": notes or "常规更新。",
             "releasedAt": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-            "packages": {"full": {"file": full_name, "bytes": full_bytes, "sha256": full_sha},
-                         "hot": hot},
+            "packages": {"full": full, "hot": hot},
         }
         (dist / "manifest.json").write_text(
             json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")

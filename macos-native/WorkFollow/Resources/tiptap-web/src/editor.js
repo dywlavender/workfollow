@@ -27,7 +27,7 @@ import { showLightbox } from './previews.js';
 import { markdownDOM, looksLikeMarkdown, toMarkdown } from './markdown.js';
 import { createMenus } from './menus.js';
 import { placePopover } from './popover-select.js';
-import { bodyStart, moveParagraph, pasteMatchingStyle, noteInputRules, noteRuleEnter, noteHeadingEnter, leadingParagraphKey, leadingParagraphDecoration, editorIndent, indentCode, indentableBackspaceOrEnter } from './editing.js';
+import { bodyStart, moveParagraph, pasteMatchingStyle, noteInputRules, noteRuleEnter, noteHeadingEnter, leadingParagraphKey, leadingParagraphDecoration, editorIndent, indentCode, indentableBackspaceOrEnter, serializeClipboardText } from './editing.js';
 import { findTable } from '@tiptap/pm/tables';
 import { findPlugin, createFindReplace } from './find-replace.js';
 import { createSourceMode } from './source-mode.js';
@@ -395,8 +395,8 @@ const menus = createMenus({
   blockLink: id => { if (session && !compact) copyText('workfollow://note/' + session.id + '?block=' + id); },
   aiSelection: intent => aiWriting.capture(intent), createTasks, insertDate: workflow.openDate,
   copySelection: () => {
-    const { doc, selection } = editor.state;
-    copyText(doc.textBetween(selection.from, selection.to, '\n', leafText));
+    const { selection } = editor.state;
+    copyText(serializeClipboardText(selection.content(), editor.view, leafText));
   },
   copyText,
   copyMarkdown: copyNoteMarkdown,
@@ -814,6 +814,7 @@ function setup(document) {
     element: canvas,
     content: document,
     injectCSS: false,
+    enableCoreExtensions: { clipboardTextSerializer: false },
     extensions: [
       StarterKit.configure({ document: false, codeBlock: false, heading: { levels: [1, 2, 3, 4, 5, 6] } }),
       ...(compact ? [NoteDocument.extend({ content: 'block+' })] : [NoteDocument, NoteTitle]),
@@ -879,6 +880,9 @@ function setup(document) {
     ],
     editorProps: {
       attributes: { class: 'note-body', role: 'textbox', 'aria-label': compact?.label || '笔记编辑器', 'aria-multiline': 'true', spellcheck: 'false' },
+      clipboardTextSerializer(slice, view) {
+        return serializeClipboardText(slice, view, leafText);
+      },
       handleKeyDown(view, event) {
         if (event.isComposing || event.keyCode === 229 || busy()) return false;
         return inlineAI.keyDown(event) || workflow.keyDown(event) || menus.keyDown(view, event) || compactKeys(view, event) ||

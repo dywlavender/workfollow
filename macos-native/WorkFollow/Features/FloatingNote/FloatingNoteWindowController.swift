@@ -135,6 +135,7 @@ final class FloatingNoteWindowController: ObservableObject {
                 environment.resumeMainNoteEditing(oldID)
                 NoteAIConversationStore.shared.model(for: oldID).clearSelectionTargets()
                 self.discardIfUntouched(oldID, environment: environment)
+                editor.resumeEditing(of: newID)
                 session.noteID = newID
                 editor.focusEditor()
             } catch {

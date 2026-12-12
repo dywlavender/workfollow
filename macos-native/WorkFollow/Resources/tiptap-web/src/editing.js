@@ -524,3 +524,140 @@ export function findMatches(doc, query, exact) {
   return matches;
 }
 
+function clipboardLeafText(node, leafText) {
+  if (node.type.name === 'hardBreak') return '\n';
+  if (node.type.name === 'mathInline') return node.attrs?.latex || '';
+  return leafText ? leafText(node) : '';
+}
+
+function countTextblocks(fragment) {
+  let count = 0;
+  fragment.descendants(node => {
+    if (node.isTextblock) {
+      count++;
+      return false;
+    }
+    return true;
+  });
+  return count;
+}
+
+function openOrderedListStarts(slice, view) {
+  if (!view?.state?.selection || slice.openStart < 2) return [];
+  const { $from } = view.state.selection;
+  const starts = [];
+  for (let depth = 1; depth <= $from.depth; depth++) {
+    const ancestor = $from.node(depth);
+    if (ancestor.type.name === 'orderedList') {
+      const base = Number(ancestor.attrs?.start);
+      const origin = Number.isInteger(base) && base >= 1 ? base : 1;
+      starts.push(origin + $from.index(depth));
+    }
+  }
+  return starts;
+}
+
+export function serializeClipboardText(slice, view, leafText) {
+  if (!slice || slice.content.size === 0) return '';
+  const leaf = node => clipboardLeafText(node, leafText);
+  if ((slice.openStart > 0 || slice.openEnd > 0) && countTextblocks(slice.content) === 1) {
+    let single = '';
+    slice.content.descendants(node => {
+      if (node.isTextblock) {
+        single = node.textBetween(0, node.content.size, '\n', leaf);
+        return false;
+      }
+      return true;
+    });
+    return single;
+  }
+
+  const openStarts = openOrderedListStarts(slice, view);
+  let openStartIndex = 0;
+  const lines = [];
+
+  function serializeBlock(node, depth, atStartEdge) {
+    const name = node.type.name;
+    if (name === 'bulletList' || name === 'orderedList' || name === 'taskList') {
+      let order = Number(node.attrs?.start);
+      order = Number.isInteger(order) && order >= 1 ? order : 1;
+      if (name === 'orderedList' && atStartEdge && openStartIndex < openStarts.length) {
+        order = openStarts[openStartIndex++];
+      }
+      const indent = '  '.repeat(depth);
+      for (let i = 0; i < node.childCount; i++) {
+        const item = node.child(i);
+        const prefix = name === 'orderedList'
+          ? `${order + i}. `
+          : name === 'taskList'
+            ? (item.attrs?.checked ? '- [x] ' : '- [ ] ')
+            : '- ';
+        const continuation = ' '.repeat(indent.length + prefix.length);
+        let usedPrefix = false;
+        for (let j = 0; j < item.childCount; j++) {
+          const child = item.child(j);
+          const childEdge = atStartEdge && i === 0 && j === 0;
+          if (listNames.has(child.type.name)) {
+            serializeBlock(child, depth + 1, childEdge);
+          } else {
+            const subLines = [];
+            serializeInto(child, subLines);
+            for (const subLine of subLines) {
+              if (!usedPrefix) {
+                lines.push(indent + prefix + subLine);
+                usedPrefix = true;
+              } else {
+                lines.push(continuation + subLine);
+              }
+            }
+          }
+        }
+      }
+      return;
+    }
+    if (name === 'table') {
+      node.forEach(row => {
+        const cells = [];
+        row.forEach(cell => {
+          const cellLines = [];
+          cell.forEach(child => serializeInto(child, cellLines));
+          cells.push(cellLines.join(' ').trim());
+        });
+        lines.push(cells.join('\t'));
+      });
+      return;
+    }
+    if (name === 'horizontalRule') {
+      lines.push('---');
+      return;
+    }
+    if (name === 'mathBlock') {
+      if (node.attrs?.latex) lines.push(node.attrs.latex);
+      return;
+    }
+    if (node.isTextblock) {
+      lines.push(node.textBetween(0, node.content.size, '\n', leaf));
+      return;
+    }
+    if (node.isAtom) {
+      const text = leaf(node);
+      if (text) lines.push(text);
+      return;
+    }
+    for (let i = 0; i < node.childCount; i++) {
+      serializeBlock(node.child(i), depth, atStartEdge && i === 0);
+    }
+  }
+
+  function serializeInto(node, target) {
+    const before = lines.length;
+    serializeBlock(node, 0, false);
+    target.push(...lines.splice(before));
+  }
+
+  for (let i = 0; i < slice.content.childCount; i++) {
+    serializeBlock(slice.content.child(i), 0, i === 0);
+  }
+  return lines.join('\n');
+}
+

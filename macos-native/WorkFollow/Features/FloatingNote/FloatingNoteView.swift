@@ -52,7 +52,6 @@ struct FloatingNoteView: View {
                     TipTapCompactFormattingToolbarRow(formatting: editor.formatting, documentID: note.id,
                         leadingPadding: 12,
                         perform: { editor.performFormatting($0, for: note.id) })
-                        .id(note.id)
                 }
                 GeometryReader { geometry in
                     ZStack(alignment: .leading) {
