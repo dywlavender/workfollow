@@ -1,6 +1,7 @@
 {
   "bind_host": "127.0.0.1",
   "port": 3089,
+  "workfollow_api_url": "http://127.0.0.1:8123",
   "public_url": "http://127.0.0.1:8123/dsh/",
   "trusted_hosts": ["127.0.0.1:8123"],
   "dsh_bin": "",
@@ -19,6 +20,8 @@
     "env_files_by_env": {},
     "database_environments_by_env": {},
     "timeout_seconds": 60,
+    "max_concurrent": 2,
+    "metadata_cache_ttl_seconds": 60,
     "extra_env": {}
   },
   "limits": {

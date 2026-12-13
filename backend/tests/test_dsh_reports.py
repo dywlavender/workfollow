@@ -191,3 +191,75 @@ def test_report_rolls_back_note_and_queues_together(unauthed_client, db, dsh_set
     assert db.scalars(select(ExternalNotificationDelivery)).all() == []
     monkeypatch.setattr(notification_dispatcher, "dispatch_event", original)
     assert len(unauthed_client.post(REPORT, json=PAYLOAD, headers=HEADERS).json()["published"]) == 2
+
+
+CHAT_REPORT = "/api/dsh/reports/send"
+
+
+def chat_report(sender_id, *names):
+    return {
+        "sender_id": sender_id, "team_names": list(names), "title": "周报",
+        "summary": "本周交付两项功能", "markdown": "## 本周进展\n\n仅正文可见",
+        "idempotency_key": f"chat:{sender_id}:example-session:example-message",
+    }
+
+
+def test_member_sends_to_named_teams_with_real_authorship_and_per_team_delivery(
+    unauthed_client, db, dsh_settings, review_teams, user_id, monkeypatch,
+):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    request = chat_report(user_id, " 团队 B ", "团队 A", "团队 A")
+    assert unauthed_client.post(CHAT_REPORT, json=request).status_code == 401
+    created = unauthed_client.post(CHAT_REPORT, json=request, headers=HEADERS)
+    assert created.status_code == 200, created.text
+    assert [(row["team_name"], row["external_count"], row["in_app_count"])
+            for row in created.json()["published"]] == [("团队 A", 2, 2), ("团队 B", 2, 2)]
+    duplicate = unauthed_client.post(CHAT_REPORT, json=request, headers=HEADERS)
+    assert all(row["deduplicated"] and row["external_count"] == 0 for row in duplicate.json()["published"])
+    notes = db.scalars(select(TeamNote)).all()
+    assert len(notes) == 2
+    assert all(note.created_by_id == user_id and note.source_type.value == "ASSISTANT_REPORT" for note in notes)
+    assert db.scalars(select(Notification).where(Notification.type == NotificationType.TEAM_REPORT)).all()
+    received = []
+
+    def receiver(req, timeout):
+        query = parse_qs(urlsplit(req.full_url).query)
+        assert req.get_method() == "GET" and set(query) == {"userIds", "msg", "url"}
+        link = query["url"][0]
+        assert request["summary"] in query["msg"][0] and link in query["msg"][0]
+        assert "仅正文可见" not in query["msg"][0]
+        received.append((parse_qs(urlsplit(link).query)["teamId"][0], query["userIds"][0]))
+        return nullcontext(SimpleNamespace(status=204))
+
+    monkeypatch.setattr(external_notification_service, "urlopen", receiver)
+    assert external_notification_service.dispatch_pending(db, settings=dsh_settings) == 4
+    assert sorted(received) == [("a", "review-admin"), ("a", "tester"), ("b", "review-bob"), ("b", "tester")]
+
+
+def test_chat_targets_are_checked_before_writing_anything(unauthed_client, db, dsh_settings, review_teams, user_id):
+    for sender, names, status in [
+        (user_id, ["团队 A", "团队 C"], 422),
+        (user_id, ["团队"], 422),
+        ("disabled", ["团队 A"], 403),
+        ("root", ["已删除"], 422),
+        ("root", [], 422),
+    ]:
+        response = unauthed_client.post(CHAT_REPORT, json=chat_report(sender, *names), headers=HEADERS)
+        assert response.status_code == status
+    db.get(Team, "b").name = "团队 A"
+    db.commit()
+    response = unauthed_client.post(CHAT_REPORT, json=chat_report(user_id, "团队 A"), headers=HEADERS)
+    assert response.status_code == 409
+    assert not db.scalars(select(TeamNote)).all()
+    assert not db.scalars(select(ExternalNotificationDelivery)).all()
+    assert not db.scalars(select(Notification)).all()
+
+
+def test_root_can_send_outside_own_teams_without_environment_grant(unauthed_client, db, dsh_settings, review_teams):
+    response = unauthed_client.post(CHAT_REPORT, json=chat_report("root", "团队 C"), headers=HEADERS)
+    assert response.status_code == 200
+    [published] = response.json()["published"]
+    assert published["team_name"] == "团队 C" and published["external_count"] == 1
+    assert db.scalar(select(ExternalNotificationDelivery.username)) == "review-bob"

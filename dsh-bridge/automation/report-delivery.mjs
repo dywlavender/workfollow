@@ -100,9 +100,20 @@ function stableReportKey(config, env, identity, branch) {
   return keys[identity]
 }
 
-export function standaloneReportMetadata(config, env, day, title, branch) {
-  const idempotency_key = stableReportKey(config, env, JSON.stringify([branch ?? 'patrol', day, title]), branch)
+export function standaloneReportMetadata(config, env, day, title, branch, occurrence) {
+  const identity = occurrence ? ['occurrence', occurrence] : [branch ?? 'patrol', day, title]
+  const idempotency_key = stableReportKey(config, env, JSON.stringify(identity), branch)
   return { branch: branch ?? 'patrol', base_commit: '', head_commit: day, idempotency_key }
+}
+
+export function noChangeReport(config, env, branch, day, occurrence) {
+  const title = `【每日质量巡检】${branch ?? env}（${day} · 无新增提交）`
+  const summary = '本次同步完成，未发现需要评审的新增提交。'
+  return {
+    ...standaloneReportMetadata(config, env, day, title, branch, occurrence),
+    env_code: env, title: [...title].slice(0, 200).join(''), summary, markdown: summary,
+    category_name: config.review.categoryName, tags: ['质量巡检', env], notify_members: true,
+  }
 }
 
 export function reviewReportMetadata(config, env, items, branch) {

@@ -2,7 +2,7 @@ import { isSafeId } from './workfollow-user-files.mjs';
 
 const path = '/workfollow-schedule-history';
 const scheduleBundle = '@deepseek-ai/dsh-client-ui-schedule/client.js';
-const bundleParameter = '&wf-schedule-history=3';
+const bundleParameter = '&wf-schedule-history=4';
 const nativeHistoryAction = 'disabled:!availableSessionIds.includes(record.targetSessionId),onClick:()=>{onOpenSession(record.targetSessionId)}';
 const readOnlyHistoryAction = `onClick:()=>{window.open(new URL(${JSON.stringify(path.slice(1) + '/')}+encodeURIComponent(record.targetSessionId),location.href),"_blank","noopener")}`;
 
@@ -10,13 +10,51 @@ const readOnlyHistoryAction = `onClick:()=>{window.open(new URL(${JSON.stringify
 const targetRow = 'draft.target!==`session`&&(0,react_jsx_runtime.jsx)(RuleSelectRow,';
 const permissionRow = '(0,react_jsx_runtime.jsx)("p",{className:TaskManagerPage_module_css_default.detailNotice,role:"status",children:draft.target==="session"?"执行权限 · 沿用目标对话，完全权限下可写入文件并执行脚本":"执行权限 · 独立只读会话，不能修改代码或执行脚本"}),';
 
+// DSH's task schema has no extension fields. Keep the choice in the persisted
+// reminder, separate from the editable instruction and from model arguments.
+const reportChoices = {
+  issues_only: '仅发现问题时通知',
+  always: '每次通知全员',
+  never: '仅保存报告',
+};
+
+export function wfReportDraft(prompt, choices = reportChoices) {
+  for (const [policy, label] of Object.entries(choices)) {
+    const prefix = '【报告通知】' + label + '\n';
+    if (prompt.startsWith(prefix)) return { policy, text: prompt.slice(prefix.length) };
+  }
+  return { policy: 'issues_only', text: prompt };
+}
+
+export function wfReportPrompt(text, policy, choices = reportChoices) {
+  return policy === 'issues_only' ? text : '【报告通知】' + choices[policy] + '\n' + text;
+}
+
+const promptInput = 'value:draft.prompt,onChange:event=>{change({prompt:event.target.value})}';
+const targetChange = 'change({target:value,sessionId:';
+const reportRow = `draft.target==="new"&&(0,react_jsx_runtime.jsx)(RuleSelectRow,{
+  label:"报告通知（站内及外部）",disabled,
+  value:wfReportDraft(draft.prompt).policy,
+  current:reportChoices[wfReportDraft(draft.prompt).policy],
+  items:Object.entries(reportChoices).map(([id,label])=>({id,label})),
+  onChange:policy=>change({prompt:wfReportPrompt(wfReportDraft(draft.prompt).text,policy)})
+}),`;
+
 export function renderScheduleBundle(script) {
-  if (!script.includes(nativeHistoryAction) || !script.includes(targetRow)) {
+  if (![nativeHistoryAction, targetRow, promptInput, targetChange].every(part => script.includes(part))) {
     throw new Error('不支持当前 DSH 定时任务界面，请检查 DSH 版本。');
   }
-  return script
+  const helpers = `const reportChoices=${JSON.stringify(reportChoices)};
+${wfReportDraft}
+${wfReportPrompt}
+`;
+  return helpers + script
+    .replace(promptInput, 'value:wfReportDraft(draft.prompt).text,onChange:event=>{change({prompt:wfReportPrompt(event.target.value,wfReportDraft(draft.prompt).policy)})}')
+    .replace('draft.prompt.trim()===``', 'wfReportDraft(draft.prompt).text.trim()===``')
+    .replace(targetChange, 'change({target:value,prompt:wfReportDraft(draft.prompt).text,sessionId:')
+    .replace('previous=original?.target.kind===`session`?', 'previous=original?.target.kind!==draft.target?')
     .replace(nativeHistoryAction, readOnlyHistoryAction)
-    .replace(targetRow, permissionRow + targetRow)
+    .replace(targetRow, permissionRow + reportRow + targetRow)
     .replace('请根据需求创建一个自动化任务。', '请创建自动化任务，并说明执行权限。独立会话只读，复用当前会话时沿用当前权限。');
 }
 
@@ -51,7 +89,7 @@ function escapeHtml(value) {
   })[char]);
 }
 
-function reminderPrompt(text) {
+export function reminderPrompt(text) {
   const serialized = /^reminder_prompt_json: (.+)$/mu.exec(text)?.[1];
   if (!serialized) return text;
   try {

@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { createDiagnosticsService, DIAGNOSTIC_TOOLS, registerDiagnosticsTools } from '../workfollow-diagnostics.mjs';
+import { runPatrolWorker } from '../workfollow-patrol-tools.mjs';
 import { createFileFence } from '../workfollow-user-files.mjs';
 
 function makeStubDiagnosticsScript(root) {
@@ -153,4 +154,123 @@ test('kb-env.json and .kb-local are blocked by fileFence while registerDiagnosti
   await assert.rejects(() => registered.get('wf_diag_list_log_sources').execute({}, { allowed: true }), /关闭/);
   dispose();
   assert.equal(registered.size, 0);
+});
+
+test('metadata queries cache within TTL, coalesce concurrent calls, and invalidate when kb-env.json changes', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'wf-diag-cache-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const envFile = join(root, 'kb-env.json');
+  writeFileSync(envFile, JSON.stringify({ system: 'demo', rev: 1 }));
+  const counterFile = join(root, 'runs.txt');
+  const scriptPath = join(root, 'diagnostics.py');
+  writeFileSync(scriptPath, `
+import json, pathlib, sys, time
+counter = pathlib.Path(${JSON.stringify(counterFile)})
+count = len(counter.read_text().splitlines()) + 1 if counter.exists() else 1
+counter.write_text((counter.read_text() if counter.exists() else "") + f"run-{count}\\n")
+time.sleep(0.05)
+print(json.dumps({"run": count, "cmd": sys.argv[3]}))
+`);
+
+  const service = createDiagnosticsService({
+    configPath: join(root, 'bridge.json'),
+    diagnostics: {
+      script_path: scriptPath,
+      env_file: envFile,
+      metadata_cache_ttl_seconds: 60,
+      max_concurrent: 2,
+    },
+  });
+  const scope = { sessionId: 's1', envCode: 'MASTER', root };
+
+  // Two concurrent calls coalesce into one subprocess invocation.
+  const [a, b] = await Promise.all([
+    service.wf_diag_list_log_sources(scope, {}),
+    service.wf_diag_list_log_sources(scope, {}),
+  ]);
+  assert.equal(a.run, 1);
+  assert.equal(b.run, 1);
+
+  // Subsequent call hits cache without running Python again.
+  a.run = 999; // Ensure returned value is cloned, not shared reference.
+  const c = await service.wf_diag_list_log_sources(scope, {});
+  assert.equal(c.run, 1);
+
+  // Updating kb-env.json (size/mtime change) invalidates cache immediately.
+  writeFileSync(envFile, JSON.stringify({ system: 'demo', rev: 2, updated: true }));
+  const d = await service.wf_diag_list_log_sources(scope, {});
+  assert.equal(d.run, 2);
+});
+
+test('diagnostic subprocesses enforce max_concurrent and release queued slots on abort', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'wf-diag-conc-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const envFile = join(root, 'kb-env.json');
+  writeFileSync(envFile, JSON.stringify({ system: 'demo' }));
+  const activeFile = join(root, 'active.log');
+  const scriptPath = join(root, 'diagnostics.py');
+  writeFileSync(scriptPath, `
+import json, pathlib, sys, time
+log = pathlib.Path(${JSON.stringify(activeFile)})
+with log.open("a", encoding="utf-8") as fh:
+    fh.write("start\\n")
+time.sleep(0.15)
+with log.open("a", encoding="utf-8") as fh:
+    fh.write("end\\n")
+print(json.dumps({"ok": True}))
+`);
+
+  const service = createDiagnosticsService({
+    configPath: join(root, 'bridge.json'),
+    diagnostics: {
+      script_path: scriptPath,
+      env_file: envFile,
+      max_concurrent: 1,
+      max_queue_size: 4,
+      metadata_cache_ttl_seconds: 0,
+    },
+  });
+  const scope = { sessionId: 's1', envCode: 'MASTER', root };
+  const abortCtrl = new AbortController();
+
+  const p1 = service.wf_diag_query_db(scope, { application: 'app', environment: 'UAT', sql: 'SELECT 1 FROM dual' });
+  const p2 = service.wf_diag_query_db(scope, { application: 'app', environment: 'UAT', sql: 'SELECT 1 FROM dual' }, abortCtrl.signal);
+  const p3 = service.wf_diag_query_db(scope, { application: 'app', environment: 'UAT', sql: 'SELECT 1 FROM dual' });
+
+  abortCtrl.abort();
+  await assert.rejects(() => p2, /取消/);
+  const [r1, r3] = await Promise.all([p1, p3]);
+  assert.equal(r1.ok, true);
+  assert.equal(r3.ok, true);
+
+  // With max_concurrent=1, runs must never overlap (start -> end -> start -> end).
+  const events = readFileSync(activeFile, 'utf8').trim().split('\n');
+  assert.deepEqual(events, ['start', 'end', 'start', 'end']);
+});
+
+test('runPatrolWorker logs rolling 4 KiB stderr tail when worker crashes without IPC result', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'wf-patrol-stderr-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const workerEntry = join(root, 'crash-worker.mjs');
+  writeFileSync(workerEntry, `
+process.stderr.write('A'.repeat(5000) + 'TAIL_MARKER_123\\n');
+process.exit(17);
+`);
+
+  const logged = [];
+  const logger = {
+    error: (...parts) => logged.push(parts.join(' ')),
+    warn: (...parts) => logged.push(parts.join(' ')),
+  };
+
+  await assert.rejects(
+    () => runPatrolWorker('wf_sync_and_diff', {}, { id: 's1', cwd: root }, undefined, { entry: workerEntry, logger }),
+    /code=17.*详情见桥接服务日志/,
+  );
+  assert.equal(logged.length, 1);
+  assert.match(logged[0], /TAIL_MARKER_123/);
+  assert(Buffer.byteLength(logged[0], 'utf8') < 4500);
 });

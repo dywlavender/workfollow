@@ -65,7 +65,7 @@ function requiredText(value, name) {
   return value.trim()
 }
 
-function httpUrl(value, name) {
+export function httpUrl(value, name) {
   try {
     const url = new URL(value)
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
@@ -206,6 +206,19 @@ function discoverTargetsFromBridge(bridgePath, autoDiscover, rawGit, manualPaths
   return discovered
 }
 
+// A standalone DSH report can use workspace grants without provisioning Git mirrors.
+// Never fall back when a custom automation file was requested or a configured file is invalid.
+export function loadPatrolConfig(standalone, path = process.env.WF_DSH_AUTOMATION_CONFIG) {
+  if (!standalone || path || existsSync(DEFAULT_CONFIG)) return loadConfig(path)
+  const bridgePath = resolve(process.env.WF_DSH_BRIDGE_CONFIG)
+  const bridge = readJson(bridgePath)
+  return {
+    bridgePath, targets: [], stateDir: resolve(dirname(bridgePath), '.automation-state'),
+    git: gitSettings({}, bridgePath), review: { categoryName: '每日质量巡检' },
+    workfollowUrl: httpUrl(bridge.workfollow_api_url ?? 'http://127.0.0.1:8123', 'workfollow_api_url'),
+  }
+}
+
 export function loadConfig(path = DEFAULT_CONFIG) {
   const file = resolve(path)
   const raw = readJson(file)
@@ -285,6 +298,10 @@ export function loadConfig(path = DEFAULT_CONFIG) {
     }
   }
   const review = raw.review ?? {}
+  const cliNotifyPolicy = review.cli_notify_policy
+  if (cliNotifyPolicy !== undefined && !['always', 'issues_only', 'never'].includes(cliNotifyPolicy)) {
+    throw new Error('review.cli_notify_policy 仅支持 always、issues_only、never')
+  }
   const ignoreGlobs = review.ignore_globs ?? []
   if (!Array.isArray(ignoreGlobs) || ignoreGlobs.some((glob) => typeof glob !== 'string' || !glob)) {
     throw new Error('review.ignore_globs 必须是 Git glob 列表')
@@ -297,6 +314,7 @@ export function loadConfig(path = DEFAULT_CONFIG) {
     dshUrl: httpUrl(raw.dsh_bridge_url ?? 'http://127.0.0.1:3089', 'dsh_bridge_url'),
     git,
     review: {
+      cliNotifyPolicy,
       branches: [...new Set(reviewBranches.map(validateGitBranch))],
       lookbackHours: positiveInteger(review.initial_lookback_hours, 24, 'review.initial_lookback_hours'),
       commitLimit: positiveInteger(review.max_commits_per_run, 50, 'review.max_commits_per_run'),

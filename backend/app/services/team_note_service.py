@@ -605,7 +605,8 @@ def _record_version(
 
 
 def create_team_note(
-    db: Session, team_id: str, actor_id: str, payload: TeamNoteCreate, *, commit: bool = True
+    db: Session, team_id: str, actor_id: str, payload: TeamNoteCreate, *, commit: bool = True,
+    source_type: TeamNoteSourceType = TeamNoteSourceType.ADMIN_CREATED,
 ) -> TeamNote:
     attachment_ids = _validate_attachment_ids(db, payload.attachment_ids, actor_id, team_id=team_id)
     note = TeamNote(
@@ -616,7 +617,7 @@ def create_team_note(
         attachment_ids=attachment_ids,
         category_id=_validate_category(db, team_id, payload.category_id),
         tags=payload.tags,
-        source_type=TeamNoteSourceType.ADMIN_CREATED,
+        source_type=source_type,
         source_author_id=actor_id,
         status=TeamNoteStatus.PUBLISHED,
         published_at=local_now(),
@@ -632,7 +633,8 @@ def create_team_note(
         actor_id,
         resource_relation_service.resource_references_in_document(note.content_json),
     )
-    _record_version(db, note, actor_id, "ADMIN_CREATE")
+    action = "ASSISTANT_REPORT" if source_type == TeamNoteSourceType.ASSISTANT_REPORT else "ADMIN_CREATE"
+    _record_version(db, note, actor_id, action)
     search_index_service.upsert_team_note(db, note)
     if not commit:
         return note

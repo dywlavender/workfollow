@@ -908,7 +908,7 @@ export interface TeamNote {
   categoryId: string | null
   category: KnowledgeCategory | null
   tags: string[]
-  sourceType: 'ADMIN_CREATED' | 'MEMBER_SUBMISSION'
+  sourceType: 'ADMIN_CREATED' | 'MEMBER_SUBMISSION' | 'ASSISTANT_REPORT'
   sourceNoteId: string | null
   sourceAuthorId: string | null
   sourceAuthor: User | null
@@ -934,7 +934,7 @@ export interface TeamNoteListItem {
   categoryId: string | null
   category: KnowledgeCategory | null
   tags: string[]
-  sourceType: 'ADMIN_CREATED' | 'MEMBER_SUBMISSION'
+  sourceType: 'ADMIN_CREATED' | 'MEMBER_SUBMISSION' | 'ASSISTANT_REPORT'
   sourceNoteId: string | null
   sourceAuthorId: string | null
   sourceAuthor: User | null
@@ -1254,7 +1254,7 @@ export async function copySharedNote(noteId: string): Promise<Note> {
   return data
 }
 
-export type NotificationType = 'TEAM_MEMBER_ADDED' | 'TEAM_TASK_ASSIGNED' | 'TEAM_TASK_UPDATED' | 'TEAM_TASK_CANCELLED' | 'TEAM_NOTE_SUBMITTED' | 'TEAM_NOTE_REVIEWED' | 'TEAM_NOTE_APPROVED' | 'TEAM_NOTE_REJECTED' | 'NOTE_SHARED' | 'NOTE_SHARE_UPDATED' | 'NOTE_SHARE_REVOKED' | 'CODE_REVIEW_REPORT'
+export type NotificationType = 'TEAM_MEMBER_ADDED' | 'TEAM_TASK_ASSIGNED' | 'TEAM_TASK_UPDATED' | 'TEAM_TASK_CANCELLED' | 'TEAM_NOTE_SUBMITTED' | 'TEAM_NOTE_REVIEWED' | 'TEAM_NOTE_APPROVED' | 'TEAM_NOTE_REJECTED' | 'NOTE_SHARED' | 'NOTE_SHARE_UPDATED' | 'NOTE_SHARE_REVOKED' | 'CODE_REVIEW_REPORT' | 'TEAM_REPORT'
 
 export interface Notification {
   id: string

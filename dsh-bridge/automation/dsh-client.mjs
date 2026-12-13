@@ -26,7 +26,7 @@ export async function postJson(url, body, headers, signal, service) {
 
 export function loadBridge(config) {
   const bridge = readJson(config.bridgePath)
-  const internalToken = bridge.internal_token
+  const internalToken = process.env.WF_DSH_INTERNAL_TOKEN || bridge.internal_token
   if (typeof internalToken !== 'string' || internalToken.length < 16 || internalToken.startsWith('REPLACE_')) {
     throw new Error('请配置 bridge.json 的 internal_token')
   }

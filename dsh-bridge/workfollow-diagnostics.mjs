@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { existsSync, lstatSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 
 export const DIAGNOSTIC_TOOLS = Object.freeze([
@@ -17,6 +17,76 @@ const FORBIDDEN_ENV_PREFIXES = ['WORKFOLLOW_', 'WF_DSH_', 'KB_GATEWAY_', 'PYTHON
 const MAX_STDOUT_BYTES = 512 * 1024;
 const MAX_STDERR_BYTES = 16 * 1024;
 const MAX_SQL_BYTES = 16 * 1024;
+const MAX_METADATA_CACHE_ENTRIES = 128;
+
+function createSemaphore(maxConcurrent, maxQueue) {
+  let active = 0;
+  const queue = [];
+
+  function release() {
+    active = Math.max(0, active - 1);
+    while (active < maxConcurrent && queue.length > 0) {
+      const next = queue.shift();
+      if (next.settled) continue;
+      next.settled = true;
+      next.cleanup();
+      active += 1;
+      next.resolve();
+    }
+  }
+
+  async function acquire(signal) {
+    if (signal?.aborted) throw new Error('查询已取消');
+    if (active < maxConcurrent) {
+      active += 1;
+      return release;
+    }
+    if (queue.length >= maxQueue) {
+      throw new Error('当前只读诊断并发队列已满，请稍后重试');
+    }
+    await new Promise((resolveWait, rejectWait) => {
+      const waiter = {
+        settled: false,
+        resolve: resolveWait,
+        cleanup: () => {},
+      };
+      const onAbort = () => {
+        if (waiter.settled) return;
+        waiter.settled = true;
+        const index = queue.indexOf(waiter);
+        if (index >= 0) queue.splice(index, 1);
+        rejectWait(new Error('查询已取消'));
+      };
+      if (signal) {
+        signal.addEventListener('abort', onAbort, { once: true });
+        waiter.cleanup = () => signal.removeEventListener('abort', onAbort);
+      }
+      queue.push(waiter);
+    });
+    return release;
+  }
+
+  return { acquire };
+}
+
+function awaitWithSignal(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(new Error('查询已取消'));
+  return new Promise((resolveResult, rejectResult) => {
+    const onAbort = () => rejectResult(new Error('查询已取消'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolveResult(value);
+      },
+      (error) => {
+        signal.removeEventListener('abort', onAbort);
+        rejectResult(error);
+      },
+    );
+  });
+}
 
 function isPlainRecord(value) {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
@@ -235,7 +305,22 @@ export function createDiagnosticsService({ configPath, skillDirs = [], diagnosti
   const timeoutMs = Number.isFinite(timeoutSec) && timeoutSec >= 5 && timeoutSec <= 300
     ? Math.round(timeoutSec * 1000)
     : 60_000;
+  const maxConcurrentRaw = Number(raw.max_concurrent ?? 2);
+  const maxConcurrent = Number.isInteger(maxConcurrentRaw) && maxConcurrentRaw >= 1 && maxConcurrentRaw <= 20
+    ? maxConcurrentRaw
+    : 2;
+  const maxQueueRaw = Number(raw.max_queue_size ?? 16);
+  const maxQueue = Number.isInteger(maxQueueRaw) && maxQueueRaw >= 0 && maxQueueRaw <= 100
+    ? maxQueueRaw
+    : 16;
+  const cacheTtlSec = Number(raw.metadata_cache_ttl_seconds ?? 60);
+  const metadataCacheTtlMs = Number.isFinite(cacheTtlSec) && cacheTtlSec >= 0 && cacheTtlSec <= 600
+    ? Math.round(cacheTtlSec * 1000)
+    : 60_000;
   const extraEnv = sanitizeExtraEnv(raw.extra_env);
+  const semaphore = createSemaphore(maxConcurrent, maxQueue);
+  const metadataCache = new Map();
+  const inFlightMetadata = new Map();
 
   function resolveEnvFile(scope) {
     const byEnv = scope?.envCode && typeof envFilesByEnv[scope.envCode] === 'string'
@@ -252,7 +337,37 @@ export function createDiagnosticsService({ configPath, skillDirs = [], diagnosti
     return undefined;
   }
 
-  async function executeCli(scope, subcommand, cliArgs, { stdinJson, allowExitOne = false, signal } = {}) {
+  function fileStamp(filePath) {
+    try {
+      const info = statSync(filePath);
+      return `${Math.trunc(info.mtimeMs)}:${info.size}`;
+    } catch {
+      return '0:0';
+    }
+  }
+
+  function readCachedMetadata(key, now) {
+    const entry = metadataCache.get(key);
+    if (!entry) return undefined;
+    if (now >= entry.expiresAt) {
+      metadataCache.delete(key);
+      return undefined;
+    }
+    return structuredClone(entry.value);
+  }
+
+  function writeCachedMetadata(key, value, now) {
+    if (metadataCacheTtlMs <= 0) return;
+    if (metadataCache.has(key)) metadataCache.delete(key);
+    while (metadataCache.size >= MAX_METADATA_CACHE_ENTRIES) {
+      const oldest = metadataCache.keys().next().value;
+      if (oldest === undefined) break;
+      metadataCache.delete(oldest);
+    }
+    metadataCache.set(key, { value: structuredClone(value), expiresAt: now + metadataCacheTtlMs });
+  }
+
+  async function executeCli(scope, subcommand, cliArgs, { stdinJson, allowExitOne = false, cacheable = false, signal } = {}) {
     if (!enabled) {
       throw new Error('管理员已在桥接配置中关闭只读日志与查库功能');
     }
@@ -281,26 +396,57 @@ export function createDiagnosticsService({ configPath, skillDirs = [], diagnosti
 
     const fullArgs = [...pythonArgs, '-B', scriptPath, '--env', envFile, subcommand, ...cliArgs];
     const stdinText = stdinJson === undefined ? undefined : JSON.stringify(stdinJson);
-    const { code, stdout, stderr } = await runSubprocess({
-      command: pythonBin,
-      args: fullArgs,
-      cwd: dirname(envFile),
-      env: subprocessEnv,
-      stdinText,
-      timeoutMs,
-      signal,
-    });
 
-    if (code === 0 || (allowExitOne && code === 1)) {
-      let parsed;
+    const runLocked = async (runSignal) => {
+      const release = await semaphore.acquire(runSignal);
       try {
-        parsed = JSON.parse(stdout);
-      } catch {
-        throw new Error('只读诊断工具返回了非法的 JSON 数据');
+        const { code, stdout, stderr } = await runSubprocess({
+          command: pythonBin,
+          args: fullArgs,
+          cwd: dirname(envFile),
+          env: subprocessEnv,
+          stdinText,
+          timeoutMs,
+          signal: runSignal,
+        });
+
+        if (code === 0 || (allowExitOne && code === 1)) {
+          let parsed;
+          try {
+            parsed = JSON.parse(stdout);
+          } catch {
+            throw new Error('只读诊断工具返回了非法的 JSON 数据');
+          }
+          return code === 1 && isPlainRecord(parsed) ? { ...parsed, partial_failure: true } : parsed;
+        }
+        throw new Error(sanitizeErrorMessage(stderr, code));
+      } finally {
+        release();
       }
-      return code === 1 && isPlainRecord(parsed) ? { ...parsed, partial_failure: true } : parsed;
+    };
+
+    if (!cacheable || metadataCacheTtlMs <= 0 || stdinText !== undefined) {
+      return runLocked(signal);
     }
-    throw new Error(sanitizeErrorMessage(stderr, code));
+
+    const cacheKey = `${scriptPath}\0${envFile}\0${fileStamp(envFile)}\0${subcommand}\0${JSON.stringify(cliArgs)}`;
+    const now = Date.now();
+    const cached = readCachedMetadata(cacheKey, now);
+    if (cached !== undefined) return cached;
+
+    let shared = inFlightMetadata.get(cacheKey);
+    if (!shared) {
+      shared = runLocked(undefined)
+        .then((result) => {
+          writeCachedMetadata(cacheKey, result, Date.now());
+          return result;
+        })
+        .finally(() => {
+          inFlightMetadata.delete(cacheKey);
+        });
+      inFlightMetadata.set(cacheKey, shared);
+    }
+    return structuredClone(await awaitWithSignal(shared, signal));
   }
 
   return {
@@ -310,7 +456,7 @@ export function createDiagnosticsService({ configPath, skillDirs = [], diagnosti
       if (args.application !== undefined && args.application !== '') {
         cliArgs.push(`--application=${safeId(args.application, 'application')}`);
       }
-      return executeCli(scope, 'list-log-sources', cliArgs, { signal });
+      return executeCli(scope, 'list-log-sources', cliArgs, { cacheable: true, signal });
     },
 
     async wf_diag_search_logs(scope, args, signal) {
@@ -367,7 +513,7 @@ export function createDiagnosticsService({ configPath, skillDirs = [], diagnosti
       if (args.system !== undefined && args.system !== '') cliArgs.push(`--system=${safeId(args.system, 'system')}`);
       if (args.schema !== undefined && args.schema !== '') cliArgs.push(`--schema=${safeDbObject(args.schema, 'schema')}`);
       if (args.table !== undefined && args.table !== '') cliArgs.push(`--table=${safeDbObject(args.table, 'table')}`);
-      return executeCli(scope, 'describe-db', cliArgs, { signal });
+      return executeCli(scope, 'describe-db', cliArgs, { cacheable: true, signal });
     },
 
     async wf_diag_query_db(scope, args, signal) {

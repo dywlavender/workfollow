@@ -31,6 +31,7 @@ class TeamNoteStatus(str, Enum):
 
 class TeamNoteSourceType(str, Enum):
     ADMIN_CREATED = "ADMIN_CREATED"
+    ASSISTANT_REPORT = "ASSISTANT_REPORT"
     MEMBER_SUBMISSION = "MEMBER_SUBMISSION"
 
 

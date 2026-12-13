@@ -1,6 +1,8 @@
 ﻿[CmdletBinding()]
 param(
     [string]$TaskName = 'WorkFollow-DSH-Bridge',
+    [int]$LogMaxMB = 20,
+    [int]$LogKeep = 5,
     [switch]$RunLoggedOff,
     [switch]$StartNow,
     [switch]$Status,
@@ -52,8 +54,8 @@ if (-not (Test-Path -LiteralPath $bridgeConfig -PathType Leaf)) {
 New-Item -ItemType Directory -Force -Path $dshHome | Out-Null
 
 $psExe = (Get-Command powershell.exe -CommandType Application).Source
-$cmdArgs = '/d /s /c ""{0}" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "{1}" >> "{2}" 2>&1"' -f $psExe, $startScript, $logFile
-$action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\cmd.exe" -Argument $cmdArgs -WorkingDirectory $Dir
+$psArgs = '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" -LogFile "{1}" -LogMaxMB {2} -LogKeep {3}' -f $startScript, $logFile, $LogMaxMB, $LogKeep
+$action = New-ScheduledTaskAction -Execute $psExe -Argument $psArgs -WorkingDirectory $Dir
 
 $settings = New-ScheduledTaskSettingsSet `
     -AllowStartIfOnBatteries `
@@ -87,9 +89,9 @@ try {
 
 Write-Host "已注册后台常驻任务: $TaskName"
 Write-Host "触发方式: $(if ($RunLoggedOff) { '系统开机自动启动（无人值守）' } else { '当前用户登录自动启动' })"
-Write-Host "日志路径: $logFile"
+Write-Host "日志路径: $logFile (单文件上限 ${LogMaxMB} MB，保留 ${LogKeep} 份轮转)"
 
 if ($StartNow) {
     Start-ScheduledTask -TaskName $TaskName -TaskPath '\'
-    Write-Host "已触发立即启动，请查看日志确认出现 loaded v0.1.14 与 session isolation ready。"
+    Write-Host "已触发立即启动，请查看日志确认出现 loaded v0.1.16 与 session isolation ready。"
 }

@@ -26,6 +26,7 @@
      "bind_host": "<Windows本机具体IP，同机填 127.0.0.1，跨机填本机局域网IP>",
      "port": 3089,
      "public_url": "http://<WorkFollow服务器IP>:8123/dsh/",
+     "workfollow_api_url": "http://<WorkFollow服务器IP>:8123",
      "trusted_hosts": ["<WorkFollow服务器IP>:8123"],
      "dsh_bin": "",
      "internal_token": "请替换为至少32位随机字符串",
@@ -110,4 +111,8 @@ cp bridge.example.json bridge.json
 
 ## 五、代码同步与夜间评审
 
-WorkFollow `ROOT` 管理员可以在「助手 → 自动化任务」手动创建任务，也可以在管理员自己的对话中创建。原生质量巡检使用独立的只读预设。复用管理员已有对话的任务沿用该会话的执行权限，完全权限下能写文件和运行脚本。确认有问题才向团队通知，正常结果保存在团队知识库。任务配置、提示词和 CLI 排障见[自动化部署说明](automation/README.md)。
+所有能使用助手对话的成员都可以说「把这份周报发给研发一组和验证小组全体成员」。工具 `wf_send_team_report` 按完整团队名匹配，普通成员可发给已加入的团队，系统管理员可指定所有有效团队。名称重复、找不到或无权发送时，整批都不会发布。每个团队的报告以发送人的名义保存到「笔记 → 团队知识 → 团队报告」。只要求保存文件或生成下载链接时不触发群发。
+
+对话发送使用 `bridge.json` 中的 `workfollow_api_url`，留空时读取 `automation/automation.json` 中的同名配置，再回退到 `http://127.0.0.1:8123`。跨机部署请填写桥接服务能够访问的 WorkFollow 服务地址。WorkFollow 端的 `WORKFOLLOW_NOTIFICATION_HTTP_URL` 指向外部通知接口，`WORKFOLLOW_SERVER_URL` 应能从成员浏览器打开。外部请求按团队逐人发送，包含登录账号、摘要和知识库链接。助手回复的入队数量不代表对方已经收到。
+
+WorkFollow `ROOT` 管理员可以在「助手 → 自动化任务」手动创建任务，也可以在管理员自己的对话中创建。原生质量巡检使用独立的只读预设。复用管理员已有对话的任务沿用该会话的执行权限，完全权限下能写文件和运行脚本。选择「每次新建会话」后，在「报告通知（站内及外部）」中选择每次通知全员、仅发现问题时通知（默认）或仅保存报告。任务配置、提示词和 CLI 排障见[自动化部署说明](automation/README.md)。

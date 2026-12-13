@@ -3,11 +3,70 @@
   [int]$Port = 0,
   [string]$PublicUrl = "",
   [string]$TrustedHosts = "",
-  [string]$Profile = "workfollow-web"
+  [string]$Profile = "workfollow-web",
+  [string]$LogFile = "",
+  [int]$LogMaxMB = 20,
+  [int]$LogKeep = 5
 )
 
 $ErrorActionPreference = "Stop"
 $Dir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$logMaxBytes = [long]([Math]::Max(1, $LogMaxMB)) * 1MB
+$logKeepCount = [Math]::Max(1, $LogKeep)
+$logEncoding = New-Object System.Text.UTF8Encoding($false)
+
+function Rotate-LogFile([string]$Path, [long]$MaxBytes, [int]$Keep) {
+  if ([string]::IsNullOrWhiteSpace($Path) -or $MaxBytes -le 0) { return }
+  if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return }
+  try {
+    $len = (Get-Item -LiteralPath $Path).Length
+    if ($len -lt $MaxBytes) { return }
+    if ($Keep -lt 1) {
+      Remove-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+      return
+    }
+    $oldest = "$Path.$Keep"
+    if (Test-Path -LiteralPath $oldest -PathType Leaf) {
+      Remove-Item -LiteralPath $oldest -Force -ErrorAction SilentlyContinue
+    }
+    for ($i = $Keep - 1; $i -ge 1; $i--) {
+      $src = "$Path.$i"
+      $dst = "$Path." + ($i + 1)
+      if (Test-Path -LiteralPath $src -PathType Leaf) {
+        Move-Item -LiteralPath $src -Destination $dst -Force -ErrorAction SilentlyContinue
+      }
+    }
+    Move-Item -LiteralPath $Path -Destination "$Path.1" -Force -ErrorAction SilentlyContinue
+  } catch {
+    # Ignore transient lock errors; next line or restart will retry rotation.
+  }
+}
+
+function Append-StartupLog([string]$Line) {
+  if ([string]::IsNullOrWhiteSpace($LogFile)) { return }
+  try {
+    $parent = Split-Path -Parent $LogFile
+    if ($parent) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
+    Rotate-LogFile $LogFile $logMaxBytes $logKeepCount
+    [System.IO.File]::AppendAllText($LogFile, "$Line`r`n", $logEncoding)
+  } catch {}
+}
+
+function Write-BridgeInfo([string]$Line) {
+  if ([string]::IsNullOrWhiteSpace($LogFile)) {
+    Write-Host $Line
+  } else {
+    Append-StartupLog $Line
+  }
+}
+
+trap {
+  if (-not [string]::IsNullOrWhiteSpace($LogFile)) {
+    $stamp = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+    Append-StartupLog "[$stamp] [ERROR] $($_.Exception.Message)"
+  }
+  break
+}
 if (-not $env:WF_DSH_BRIDGE_CONFIG) { $env:WF_DSH_BRIDGE_CONFIG = Join-Path $Dir "bridge.json" }
 $env:WF_DSH_BRIDGE_PLUGIN = Join-Path $Dir "workfollow-bridge.mjs"
 # Always isolate DSH_HOME from desktop DSH (~/.dsh or global env DSH_HOME) to prevent workspace mixing & file locks.
@@ -231,7 +290,37 @@ foreach ($h in ($TrustedHosts -split ",")) {
   }
 }
 
-Write-Host "[workfollow-dsh-bridge] DSH_BIN=$($dshLaunch.Display)"
-Write-Host "[workfollow-dsh-bridge] DSH_HOME=$($env:DSH_HOME)"
-Write-Host "[workfollow-dsh-bridge] 启动 DSH Web -> http://${BindHost}:${Port} (publicUrl=$PublicUrl)"
-& $dshLaunch.Executable @argsList
+Write-BridgeInfo "[$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))] [workfollow-dsh-bridge] DSH_BIN=$($dshLaunch.Display)"
+Write-BridgeInfo "[$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))] [workfollow-dsh-bridge] DSH_HOME=$($env:DSH_HOME)"
+Write-BridgeInfo "[$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))] [workfollow-dsh-bridge] 启动 DSH Web -> http://${BindHost}:${Port} (publicUrl=$PublicUrl)"
+
+if ([string]::IsNullOrWhiteSpace($LogFile)) {
+  & $dshLaunch.Executable @argsList
+  exit $LASTEXITCODE
+}
+
+$logParent = Split-Path -Parent $LogFile
+if ($logParent) { New-Item -ItemType Directory -Force -Path $logParent | Out-Null }
+Rotate-LogFile $LogFile $logMaxBytes $logKeepCount
+$writer = New-Object System.IO.StreamWriter($LogFile, $true, $logEncoding)
+$writer.AutoFlush = $true
+$prevErrorPref = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+$exitCode = 0
+try {
+  & $dshLaunch.Executable @argsList 2>&1 | ForEach-Object {
+    $text = if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.ToString() } else { [string]$_ }
+    $writer.WriteLine($text)
+    if ($writer.BaseStream.Length -ge $logMaxBytes) {
+      $writer.Dispose()
+      Rotate-LogFile $LogFile $logMaxBytes $logKeepCount
+      $writer = New-Object System.IO.StreamWriter($LogFile, $true, $logEncoding)
+      $writer.AutoFlush = $true
+    }
+  }
+  if ($null -ne $LASTEXITCODE) { $exitCode = [int]$LASTEXITCODE }
+} finally {
+  $ErrorActionPreference = $prevErrorPref
+  if ($writer) { $writer.Dispose() }
+}
+exit $exitCode

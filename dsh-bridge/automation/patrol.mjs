@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto'
 import { setImmediate as yieldToEvents } from 'node:timers/promises'
-import { isMain, isSameOrInsideReal, loadConfig, logger, readJson, sameDirectory, validateGitBranch, writeJson } from './config.mjs'
+import { isMain, isSameOrInsideReal, loadPatrolConfig, logger, readJson, sameDirectory, validateGitBranch, writeJson } from './config.mjs'
+import { publicationResult } from '../workfollow-team-reports.mjs'
 import { loadBridge, resolveEnvironmentRoot } from './dsh-client.mjs'
 import { collectEnvironmentReviewMaterial, environmentReviewEvidence, prepareReviewRanges, reviewCursorKey, reviewEntry } from './review-material.mjs'
-import { deliverPendingReport, loadPendingReport, mergeTeamIds, queueReport, reviewReportMetadata,
+import { deliverPendingReport, loadPendingReport, mergeTeamIds, noChangeReport, queueReport, reviewReportMetadata,
   reviewRunPath, reviewStatePath, saveReviewEntries, standaloneReportMetadata } from './report-delivery.mjs'
 import { syncRepos, withSyncLock } from './sync-repos.mjs'
 
@@ -21,15 +22,6 @@ function environment(config, credentials, env, session) {
     throw new Error('代码镜像必须位于所选环境工作区内')
   }
   return { root, targets, reviewTargets: targets.filter((target) => target.reviewEnabled), teams: mergeTeamIds(targets) }
-}
-
-function publicationResult(published) {
-  return {
-    ok: true, published,
-    notified: published.some((team) => team.notified === true),
-    in_app_count: published.reduce((sum, team) => sum + (team.in_app_count ?? 0), 0),
-    external_count: published.reduce((sum, team) => sum + (team.external_count ?? 0), 0),
-  }
 }
 
 async function tryDelivery(config, env, pending, teams, state, credentials, signal, log, branch) {
@@ -100,6 +92,14 @@ export async function syncAndDiff(config, args, session, signal) {
 
     const { items, initial, baselines, matched } = prepareReviewRanges(config, selected.reviewTargets, synced, state, { force, log, branch })
     saveReviewEntries(config, state, initial)
+    if (!items.length && matched && session.notifyPolicy === 'always') {
+      const day = SHANGHAI_DAY.format()
+      const report = noChangeReport(config, env, branch, day, session.id)
+      const quiet = { report, team_ids: selected.teams, cursors: {} }
+      queueReport(config, env, day, quiet, branch)
+      const result = await tryDelivery(config, env, quiet, selected.teams, state, credentials, signal, log, branch)
+      return { has_changes: false, ...result }
+    }
     if (!items.length) return { ok: true, has_changes: false, message: matched ? '无新增提交，无需评审' :
       '当前工作区没有微服务包含分支 ' + branch }
 
@@ -173,10 +173,12 @@ export async function publishPatrolReport(config, args, session, signal) {
       }
     }
     const teams = resolveTeams(args.team_ids, selected.teams, run)
+    const always = session.notifyPolicy === 'always'
     const report = {
-      ...(run?.metadata ?? standaloneReportMetadata(config, env, day, title, branch)),
+      ...(run?.metadata ?? standaloneReportMetadata(config, env, day, title, branch, session.id)),
       env_code: env, title, summary, markdown, category_name: category,
-      tags: [...new Set(['质量巡检', env, ...(branch ? [branch.slice(0, 120)] : [])])], notify_members: hasIssues,
+      tags: [...new Set(['质量巡检', env, ...(branch ? [branch.slice(0, 120)] : [])])],
+      notify_members: always || (session.notifyPolicy !== 'never' && hasIssues),
     }
     const pending = { report, team_ids: teams, cursors: run?.cursors ?? {}, ...(runId ? { run_id: runId } : {}) }
     queueReport(config, env, day, pending, branch)
@@ -195,7 +197,7 @@ if (isMain(import.meta.url) && process.send) {
     const { name, args, session } = request
     let result
     try {
-      const config = loadConfig(process.env.WF_DSH_AUTOMATION_CONFIG)
+      const config = loadPatrolConfig(name === 'wf_publish_patrol_report' && !args.run_id)
       const operation = name === 'wf_sync_and_diff' ? syncAndDiff : publishPatrolReport
       result = await operation(config, args, session, controller.signal)
     } catch (error) {

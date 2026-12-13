@@ -35,6 +35,10 @@ async function load() {
   }
 }
 
+function isTeamReport(notification: Notification) {
+  return notification.type === 'CODE_REVIEW_REPORT' || notification.type === 'TEAM_REPORT'
+}
+
 async function read(notification: Notification) {
   try {
     if (!notification.readAt) {
@@ -43,7 +47,7 @@ async function read(notification: Notification) {
     }
     const teamNoteId = typeof notification.dataJson.teamNoteId === 'string' ? notification.dataJson.teamNoteId : null
     const teamId = typeof notification.dataJson.teamId === 'string' ? notification.dataJson.teamId : null
-    if (notification.type === 'CODE_REVIEW_REPORT' && teamNoteId && teamId) {
+    if (isTeamReport(notification) && teamNoteId && teamId) {
       await router.push({ path: '/notes', query: { view: 'knowledge', knowledge: teamNoteId, teamId } })
       return
     }
@@ -128,7 +132,7 @@ onActivated(() => {
           <span class="notification-icon"><IconBell :size="16" /></span>
           <div>
             <strong>{{ notification.title }}</strong>
-            <p><template v-if="notification.type === 'CODE_REVIEW_REPORT' && typeof notification.dataJson.teamName === 'string'">{{ notification.dataJson.teamName }} · </template>{{ notification.body }}</p>
+            <p><template v-if="isTeamReport(notification) && typeof notification.dataJson.teamName === 'string'">{{ notification.dataJson.teamName }} · </template>{{ notification.body }}</p>
             <time>{{ formatTime(notification.createdAt) }}</time>
           </div>
           <span v-if="!notification.readAt" class="notification-unread-dot" aria-label="未读" />

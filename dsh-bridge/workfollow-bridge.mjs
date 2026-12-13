@@ -11,11 +11,12 @@ import { canAccessSession, protectGateway, protectSearchProcess, ROOT_ACTIONS, S
 import { connectScheduleHistory, registerScheduleHistory } from "./workfollow-schedule-history.mjs";
 import { createConcurrencyPools } from "./workfollow-concurrency.mjs";
 import { createGitBranchService, GIT_QUERY_TOOLS, GIT_USE_BRANCH, registerGitBranchTools } from "./workfollow-git-branch.mjs";
+import { registerTeamReportTool, TEAM_REPORT_TOOL } from "./workfollow-team-reports.mjs";
 import { createDiagnosticsService, DIAGNOSTIC_TOOLS, registerDiagnosticsTools } from "./workfollow-diagnostics.mjs";
 
 export const name = "workfollow-dsh-bridge";
 export const inject = ["webServer", "connection", "remoteAccess", "workspaceRegistry", "sessions", "agents"];
-const BRIDGE_VERSION = "0.1.14";
+const BRIDGE_VERSION = "0.1.16";
 
 const WORKFOLLOW_PRINCIPAL_KIND = "workfollow-user";
 const REMOTE_ACCESS_SNAPSHOT_KEY = "__DSH_REMOTE_ACCESS__";
@@ -26,7 +27,7 @@ const ADMIN_PERMISSION_PRESET = "danger-full-access";
 const PATROL_TOOLS = ["wf_sync_and_diff", "wf_publish_patrol_report"];
 const PATROL_ALLOWED_TOOLS = new Set(["read", "skill", ...PATROL_TOOLS, ...GIT_QUERY_TOOLS]);
 const CHAT_READ_TOOLS = new Set(["read", "glob", "grep", "skill", "todo_write", "ask_user_question", ...GIT_QUERY_TOOLS]);
-const CHAT_TOOLS = new Set([...CHAT_READ_TOOLS, GIT_USE_BRANCH, "wf_write_file", "wf_edit_file", "wf_save_user_file"]);
+const CHAT_TOOLS = new Set([...CHAT_READ_TOOLS, TEAM_REPORT_TOOL, GIT_USE_BRANCH, "wf_write_file", "wf_edit_file", "wf_save_user_file"]);
 const MEMBER_TOOL_SETS = [0, 1, 2, 3].map(mask => new Set([
   ...CHAT_TOOLS, ...DIAGNOSTIC_TOOLS.filter(name => mask & (name.endsWith("_db") ? 2 : 1)),
 ]));
@@ -243,6 +244,7 @@ function loadBridgeConfig() {
   return {
     configPath: resolve(configPath),
     internalToken,
+    workfollowUrl: raw.workfollow_api_url,
     allowedClientIps,
     rootAsOwner: raw.root_as_owner !== false,
     limits,
@@ -578,6 +580,11 @@ export async function apply(ctx) {
     syncAgentAccess(agent);
   }, { global: true });
   ctx.inject(["tools"], (toolCtx) => {
+    toolCtx.effect(() => registerTeamReportTool(toolCtx, cfg, (sessionId) => {
+      const owner = owners.get(sessionId);
+      const actor = actors.get(owner?.userId);
+      if (!owner?.isScheduled && !actor?.codeReview && canAccessSession(actor, owner, "session/prompt")) return owner.userId;
+    }));
     toolCtx.effect(() => registerUserFileTool(toolCtx, userFiles, (id) => owners.get(id), userWorkspaces));
     toolCtx.effect(() => registerUserWorkspaceTools(toolCtx, userWorkspaces, (id) => owners.get(id)));
     toolCtx.effect(() => registerGitBranchTools(toolCtx, gitBranches, (exec) => {

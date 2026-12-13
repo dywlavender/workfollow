@@ -4,6 +4,14 @@
 
 ---
 
+## 0.1.16 升级要点
+
+先更新 WorkFollow 后端和前端，再更新 DSH 桥接。覆盖时保留现有配置、凭据、数据和会话目录。此版本相对 0.1.14 未新增数据库迁移。
+
+- 桥接与 WorkFollow 分机部署时，请核对 `bridge.json` 中的 `workfollow_api_url`。已有 `automation/automation.json` 的环境也要核对其中的同名地址。WorkFollow 的 `WORKFOLLOW_NOTIFICATION_HTTP_URL` 用于外部投递，`WORKFOLLOW_SERVER_URL` 用于生成成员可访问的报告链接。
+- 从个人对话要求「把本次报告发送给研发一组全体成员」即可按团队全名发送。普通成员可发送给已加入的团队，系统管理员可指定任意有效团队。请先使用测试团队验证。
+- 原生巡检任务选「每次新建会话」，再到「报告通知（站内及外部）」选择通知策略。若要每次巡检都推送，请选择「每次通知全员」并保存，任务内容中保留发布报告的步骤。
+
 ## 一、相对早期版本的核心变动一览
 
 1. **工作区与分支管理重构（核心变化）**
@@ -11,7 +19,7 @@
    - 新增 6 个受控只读 Git 分支工具（`wf_git_list_branches`、`wf_git_use_branch`、`wf_git_diff`、`wf_git_read`、`wf_git_grep`、`wf_git_tree`），普通用户和管理员均可在对话中直接指定任意开发/测试分支（如 `feature/*`、`SITA`、`UAT`）或对比两个分支；带会话级防误读 `master` 护栏，零 `checkout`、多人并发完全隔离。
 2. **后台同步与夜间质量巡检升级为「单仓多分支」**
    - `automation.json` 新增 `git.fetch_all_branches: true`，每小时同步 `MASTER` 时顺带拉齐全部远端分支引用（`origin/*`），磁盘和拉取耗时大幅下降。
-   - DSH 原生定时巡检工具 `wf_sync_and_diff` 与 `wf_publish_patrol_report` 新增可选参数 `branch`（如 `"SITA"`、`"UAT"`），同一份 `MASTER` 仓库按「微服务@分支」独立维护增量游标、待发队列和幂等键；发现问题才通知团队成员，正常结果静默归档到「团队知识 → 每日质量巡检」。
+   - DSH 原生定时巡检工具 `wf_sync_and_diff` 与 `wf_publish_patrol_report` 新增可选参数 `branch`（如 `"SITA"`、`"UAT"`），同一份 `MASTER` 仓库按「微服务@分支」独立维护增量游标、待发队列和幂等键；默认仅发现问题时通知，也可为单条任务选择「每次通知全员」或「仅保存报告」。
 3. **普通用户全面可用只读日志检索与只读查库**
    - 新增 4 个受控只读诊断工具（`wf_diag_list_log_sources`、`wf_diag_search_logs`、`wf_diag_describe_db`、`wf_diag_query_db`），不放开 `bash`/`pwsh`，直接安全调用 `knowledge-log-analysis/scripts/diagnostics.py`。
    - `kb-env.json` 与 `.kb-local` 已纳入文件围栏黑名单，模型无法直接读取原始配置文件或密码。
@@ -83,6 +91,7 @@ D:/
   "bind_host": "127.0.0.1",
   "port": 3089,
   "public_url": "http://<WorkFollow访问IP或域名>:8123/dsh/",
+  "workfollow_api_url": "http://<WorkFollow服务器IP>:8123",
   "trusted_hosts": ["<WorkFollow访问IP或域名>:8123"],
   "dsh_bin": "",
   "internal_token": "<与WorkFollow .env 中 WORKFOLLOW_DSH_INTERNAL_TOKEN 完全一致，至少32位>",
@@ -101,6 +110,8 @@ D:/
     "env_file": "./.secrets/kb-env.json",
     "env_files_by_env": {},
     "timeout_seconds": 60,
+    "max_concurrent": 2,
+    "metadata_cache_ttl_seconds": 60,
     "extra_env": {
       "PORTAL_LOG_READ_TOKEN": "",
       "LOAN_ORACLE_PASSWORD": ""
@@ -124,6 +135,7 @@ D:/
 - `dsh_bin`：留空自动查找 npm 安装的 `@deepseek-ai/dsh@0.2.3-alpha.3`。
 - `diagnostics.script_path`：留空会自动在 `custom_skill_dirs` 中查找 `knowledge-log-analysis/scripts/diagnostics.py`。
 - `diagnostics.python_bin`：Windows 已把 Python 3.11+ 加入 PATH 可留空；否则填具体路径如 `"C:/Python312/python.exe"`。
+- `diagnostics.max_concurrent` / `diagnostics.metadata_cache_ttl_seconds`：控制只读诊断子进程独立最大并发（默认 `2`，避免多人排障压垮日志机/只读库）与元数据查询（`wf_diag_list_log_sources` / `wf_diag_describe_db`）内存短缓存秒数（默认 `60`，修改 `kb-env.json` 时自动失效；填 `0` 关闭）。
 - `diagnostics.extra_env`：按 `kb-env.json` 实际引用的环境变量名填写日志 Token、Oracle 只读密码或 SFTP 密钥路径（不用的键直接删掉，不要留空字符串占无效凭据）。暂不启用日志/查库时可设 `"enabled": false`。
 
 ### 2. `D:/dsh-bridge/automation/automation.json`
@@ -223,8 +235,8 @@ WORKFOLLOW_SERVER_URL=http://<用户访问WorkFollow的地址>:8123
    - 同步升级 WorkFollow 后端与前端。按 `DEPLOYMENT_MANUAL.md` 解压 `WorkFollow-<版本>-*-update.*` 覆盖。启动时运行数据库迁移 0037，既有团队保留代码权限，新增的日志和数据库权限默认关闭。
 3. **整理目录与配置文件**：按第二节移动代码、Skill 和凭据，按第三节更新 `bridge.json`、`automation/automation.json` 和 WorkFollow `.env`。
 4. **启动服务（调试启动或后台常驻）**：
-   - **首次调试启动**：运行 `D:/dsh-bridge/start-dsh.bat`，确认终端打印 `DSH_BIN=...`、`[workfollow-dsh-bridge] loaded v0.1.14` 且出现 `[workfollow-dsh-bridge] session isolation ready`；
-   - **正式去黑窗后台常驻（推荐）**：关闭调试黑窗，在 PowerShell 中注册 Windows 后台计划任务（异常退出后每分钟自动拉起，日志输出至 `.dsh-home/bridge-service.log`）：
+   - **首次调试启动**：运行 `D:/dsh-bridge/start-dsh.bat`，确认终端打印 `DSH_BIN=...`、`[workfollow-dsh-bridge] loaded v0.1.16` 且出现 `[workfollow-dsh-bridge] session isolation ready`；
+   - **正式去黑窗后台常驻（推荐）**：关闭调试黑窗，在 PowerShell 中注册 Windows 后台计划任务（异常退出后每分钟自动拉起，日志输出至 `.dsh-home/bridge-service.log`，单文件达 20 MB 自动轮转保留 5 份）：
      ```powershell
      cd D:\dsh-bridge
      # 推荐（需管理员权限、开机免登录自动运行）：
@@ -248,10 +260,10 @@ WORKFOLLOW_SERVER_URL=http://<用户访问WorkFollow的地址>:8123
 
 ## 五、升级后快速验收清单
 
-- [ ] **启动健康与版本确认**：日志中出现 `[workfollow-dsh-bridge] loaded v0.1.14` 与 `session isolation ready`，WorkFollow 左侧边栏显示「AI 有空位」；若使用 `install-dsh-task.ps1 -StartNow`，关闭命令行后服务仍持续在线；
+- [ ] **启动健康与版本确认**：日志中出现 `[workfollow-dsh-bridge] loaded v0.1.16` 与 `session isolation ready`，WorkFollow 左侧边栏显示「AI 有空位」；若使用 `install-dsh-task.ps1 -StartNow`，关闭命令行后服务仍持续在线且日志自动轮转；
 - [ ] **入口与管理员设置页**：普通用户可见「新会话」按钮（无设置/添加工作区）；`ROOT` 管理员同时可见「新会话」「添加工作区」「自动化任务」与「设置 → 模型」，打开模型配置页不再报 `llm/listConfigurableProviders` 拒绝；
 - [ ] **追问弹框**：普通用户与管理员发起含歧义提问触发 `ask_user_question` 时，本人页面正常弹出交互卡片并可提交答案，且他人收不到；
 - [ ] **指定分支问答**：普通用户提问「查看 `<服务>` 的 `SITA`（或某 `feature/*`）分支相对 `master` 的改动」，能正常调用 `wf_git_*` 返回差异且不改动磁盘 `master`；
 - [ ] **个人文件与笔记闭环**：普通用户要求「保存为 `测试报告.md`」，在页面右上角「我的文件」抽屉中可搜索、下载、生成 7 天分享链接、重命名/删除以及一键导入 WorkFollow 个人笔记；另一用户直接访问该会话文件或对话历史均不可见；
 - [ ] **只读日志/查库与三列权限**（若已配置 `kb-env.json`）：先在「助手管理」仅开「代码」不开「日志/数据库」，验证普通用户调用诊断工具被拦截；再勾选「日志」「数据库」，提问「列出已登记的日志源 / 查询 `<应用>` 的 `<环境>` 库表结构」，能直接通过 `wf_diag_*` 返回结果且无法用 `read` 直接读 `kb-env.json`；
-- [ ] **定时巡检闭环**：`ROOT` 在 DSH「自动化任务」点击「立即执行」试跑 `SITA` 巡检，报告正确归入「团队知识 → 每日质量巡检」，仅在 `has_issues=true` 时触发通知。
+- [ ] **定时巡检闭环**：`ROOT` 在 DSH「自动化任务」点击「立即执行」试跑 `SITA` 巡检，报告正确归入「团队知识 → 每日质量巡检」，在「每次通知全员」下，正常报告也应向每位有效成员发送通知。在「仅保存报告」下，确认没有产生新通知。

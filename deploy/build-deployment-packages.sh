@@ -239,7 +239,7 @@ copy_dsh_bridge() {
     README.md UPGRADE-NOTES.md bridge.example.json start-dsh.sh start-dsh.ps1 start-dsh.bat install-dsh-task.ps1 \
     workfollow-bridge.mjs workfollow-dsh-privacy.mjs workfollow-user-files.mjs workfollow-schedule-history.mjs \
     workfollow-concurrency.mjs workfollow-git-branch.mjs workfollow-diagnostics.mjs \
-    workfollow-patrol-tools.mjs workfollow-dsh.patch.yml \
+    workfollow-patrol-tools.mjs workfollow-team-reports.mjs workfollow-dsh.patch.yml \
     automation/README.md automation/automation.example.json \
     automation/config.mjs automation/git-auth-helper.mjs automation/sync-repos.mjs \
     automation/review-material.mjs automation/dsh-client.mjs automation/nightly-review.mjs \

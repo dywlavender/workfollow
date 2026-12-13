@@ -62,7 +62,7 @@ function fixture(t, { initialAgeHours = 48, diffLimit = 120_000, trunk = 'main' 
   return { config, target, mirror, directory, update, initial, review, cursor }
 }
 
-function mockServices(t, { env = 'SITA' } = {}) {
+function mockServices(t, { env = 'SITA', verdict = '' } = {}) {
   const calls = { methods: [], prompts: [], publications: [] }
   let publication = 200
   let hold = false
@@ -104,7 +104,7 @@ function mockServices(t, { env = 'SITA' } = {}) {
       'session/prompt': { accepted: true },
       'session/page': { records: [
         { event: { type: 'assistant/message', data: { turn: 1, message: { content: [
-          { type: 'text', text: '<!-- REVIEW_SUMMARY: 合成评审摘要 -->\n## 合成评审报告\n\n正文。' },
+          { type: 'text', text: '<!-- REVIEW_SUMMARY: 合成评审摘要 -->\n' + verdict + '## 合成评审报告\n\n正文。' },
         ] } } } },
         { event: { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } } },
       ] },
@@ -416,6 +416,9 @@ test('patrol tool authorization checks ownership and verifies the current turn c
   await assert.rejects(authorizePatrolTool(sessionQuery, exec), /原生定时任务/)
   writeJson(owners, { [id]: { userId: '__schedule__', role: 'SYSTEM', isScheduled: true } })
   assert.deepEqual(await authorizePatrolTool(sessionQuery, exec), { id, cwd: directory })
+  events.at(-1).data.content = [{ type: 'text', text: 'reminder_prompt_json: ' + JSON.stringify('【报告通知】每次通知全员\n正常巡检') }]
+  events.push({ type: 'user/message', data: { source: { kind: 'system' } } })
+  assert.equal((await authorizePatrolTool(sessionQuery, exec)).notifyPolicy, 'always')
   events.push({ type: 'turn/start' }, { type: 'user/message', data: { source: { kind: 'session-prompt' } } })
   await assert.rejects(authorizePatrolTool(sessionQuery, exec), /原生定时任务/)
 })
@@ -805,4 +808,62 @@ test('async askpass wrapper stays until the caller settles', async t => {
     assert(existsSync(wrapper))
   })
   assert.equal(existsSync(wrapper), false)
+})
+
+test('patrol policy overrides notification only, repeated calls deduplicate within each fresh session', async (t) => {
+  const { config, mirror } = fixture(t)
+  const service = mockServices(t)
+  const publish = { env_code: 'SITA', has_issues: false, summary: '正常', markdown: '检查通过' }
+  const session = { id: 'first', cwd: mirror, notifyPolicy: 'always' }
+  const delivered = await publishPatrolReport(config, publish, session)
+  assert.equal(delivered.external_count, 2)
+  await publishPatrolReport(config, publish, session)
+  await publishPatrolReport(config, publish, { ...session, id: 'second' })
+  const [first, retried, second] = service.publications
+  assert.equal(first.idempotency_key, retried.idempotency_key)
+  assert.notEqual(first.idempotency_key, second.idempotency_key)
+  assert.match(first.title, /正常/)
+  const silent = await publishPatrolReport(config, { ...publish, has_issues: true },
+    { ...session, id: 'third', notifyPolicy: 'never' })
+  assert.equal(silent.external_count, 0)
+  assert.match(service.publications.at(-1).title, /发现问题/)
+  assert.equal(service.publications.at(-1).notify_members, false)
+})
+
+test('always notifies on a successful empty review, never on pure sync or a missing branch', async (t) => {
+  const { config, mirror } = fixture(t)
+  const service = mockServices(t)
+  const session = { id: 'quiet', cwd: mirror, notifyPolicy: 'always' }
+  const query = { env_code: 'SITA' }
+  await syncAndDiff(config, { ...query, sync_only: true }, session)
+  await syncAndDiff(config, { ...query, branch: 'missing' }, session)
+  assert.equal(service.publications.length, 0)
+  const result = await syncAndDiff(config, query, session)
+  assert.equal(result.has_changes, false)
+  assert.equal(result.external_count, 2)
+  assert.match(service.publications[0].summary, /新增提交/)
+  assert.equal(service.publications[0].notify_members, true)
+})
+
+test('CLI always includes no-change reviews and archive-only silences changed reports', async (t) => {
+  const { config, review, update } = fixture(t)
+  const service = mockServices(t)
+  config.review.cliNotifyPolicy = 'always'
+  await review()
+  assert.equal(service.publications[0].notify_members, true)
+  config.review.cliNotifyPolicy = 'never'
+  update('update before silent review')
+  await review()
+  assert.equal(service.publications[1].notify_members, false)
+})
+
+test('CLI issues-only reads the explicit verdict and keeps it out of the report body', async (t) => {
+  const { config, review, update } = fixture(t)
+  const service = mockServices(t, { verdict: '<!-- HAS_ISSUES: false -->\n' })
+  config.review.cliNotifyPolicy = 'issues_only'
+  update('example for a normal report')
+  await review()
+  assert.match(service.prompts[0], /HAS_ISSUES/)
+  assert.equal(service.publications[0].notify_members, false)
+  assert.match(service.publications[0].markdown, /^## 合成评审报告/)
 })
