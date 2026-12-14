@@ -4,6 +4,41 @@
 
 ---
 
+## 0.1.19 升级要点
+
+1. 同时更新 WorkFollow 和 DSH 桥接。覆盖程序文件，保留原 `.env`、`bridge.json`、自动化配置、凭据、`state_dir` 和整个 `DSH_HOME`。沿用原来的服务账号与路径。本次没有新增数据库迁移。重启后核对桥接版本。
+2. **原先只勾选代码的团队也会获得日志和查库权限。** 升级前请核对授权团队和诊断只读账号。在「代码助手 → 助手管理」勾选团队的工作区。未勾选任何环境的成员只能查看和清理已有个人文件。可按用户名或姓名诊断，查看团队、环境、目录、工作区注册和工具数。无活跃会话时显示策略允许数，诊断不创建会话或试跑模型。
+3. 旧部署在 `bridge.json` 中省略或留空以下两项即可。新部署可使用独立目录，例如
+
+   ```json
+   {
+     "config_dir": "D:/dsh-config",
+     "user_data_dir": "D:/dsh-userdata"
+   }
+   ```
+
+   两项相对路径都以 `bridge.json` 所在目录为基准。配置区默认保护该目录、状态目录和引擎目录。单独指定配置区后，诊断脚本和诊断文件的相对路径从该目录解析。请将代码和技能目录放在机密区之外。未指定诊断文件时优先读取配置区的 `.secrets/kb-env.json`，再兼容工作区的 `kb-env.json`。默认开放该文件登记的只读库。要缩小范围，可设置 `diagnostics.database_environments_by_env` 为 `{"MASTER":["sita","uat"]}`。只读执行依赖目标机的诊断脚本和只读账号。
+
+   用户目录默认是 `DSH_HOME/user-workspaces/<用户 ID>/`。设置新路径不会自动搬迁旧文件。有存量文件时先沿用原目录，切换前应停服迁移完整用户目录。跨盘迁移可能使已有新链接失效。
+4. 新报告只存一份原文，分享索引保存在 `DSH_HOME/workfollow-user-file-shares/`。持链接且登录的用户可下载，默认 7 天后过期，改写、改名、删除会使原链接失效。旧版 `user-files` 的链接按原期限继续有效。清理到期链接不会删除个人原文。
+5. 使用 `[authz-deny]` 检索拒绝日志。系统管理员的 DSH 会话、文件预览和上传仍按账号隔离。保留完全权限的管理员可通过宿主机脚本使用服务账号的文件权限，若需隔离受信管理员之间的宿主机操作，应使用独立系统账号和运行实例。
+6. 升级 DSH 前，在源码仓库设置 `DSH_PACKAGE_ROOT` 指向安装的 `@deepseek-ai/dsh` 目录，运行 `node --test dsh-bridge/tests/dsh-contract.test.mjs`，并使用两个测试账号复核实际会话和工作区。
+
+## 0.1.18 升级要点
+
+- **修复新用户未分配环境时出现点不动的「选择工作区」**：普通用户尚未获得任何团队环境授权时，WorkFollow「代码助手」页面不再加载空白 DSH 画面，而是直接展示清晰的权限引导与「刷新权限」按钮；同时桥接层对 `X-WF-Allowed-Envs` 改为忽略大小写匹配（避免 `MASTER` 与 `master` 不一致），并动态同步 `workspaceRegistry` 变更。
+- **修复并加固多人并发排队**：
+  - 修复 `workfollow-concurrency.mjs` 中取消/超时移除时的负索引误删隐患（`settled` 幂等保护 + `index >= 0` 校验）与队头阻塞问题，延长唤醒交接保护窗口至 5 秒，并输出结构化排队日志便于排障；
+  - 将默认排队等待超时从 `120` 秒提升至 `600` 秒（管理面板可调上限提升至 `3600` 秒），避免前序长轮次分析超过 2 分钟导致先排队用户的任务超时丢失、后排队用户反而执行；
+  - WorkFollow 后端 `dsh_http_proxy` 在校验权限后立即释放数据库连接，避免排队等待期间占用数据库连接池。
+
+## 0.1.17 升级要点
+
+仅更新 `dsh-bridge` 桥接目录即可（覆盖脚本，保留现有 `bridge.json`、`.secrets/`、`.dsh-home/`），无需重启或升级 WorkFollow 后端/前端：
+
+- **修复聊天上传附件无法读取**：普通用户在对话输入框上传的文本/代码/图片附件会存放在 `.dsh-home/attachments/v1/` 下；现在 `fileFence` 会按 `workfollow-attachment-owners.json` 严格校验附件归属，仅放行**本人上传的单个附件文件**供 `read`/`grep`/`present`/预览使用，禁止目录列举、禁止跨用户访问他人附件或读取 `.dsh-home` 内其它敏感文件。
+- 包含 `0.1.16` 全部修复：普通用户生成文件点击预览（`present` + 个人目录回退）与绝对下载链接、一键停止脚本 `stop-dsh.bat` / `stop-dsh.ps1`。
+
 ## 0.1.16 升级要点
 
 先更新 WorkFollow 后端和前端，再更新 DSH 桥接。覆盖时保留现有配置、凭据、数据和会话目录。此版本相对 0.1.14 未新增数据库迁移。
@@ -112,10 +147,7 @@ D:/
     "timeout_seconds": 60,
     "max_concurrent": 2,
     "metadata_cache_ttl_seconds": 60,
-    "extra_env": {
-      "PORTAL_LOG_READ_TOKEN": "",
-      "LOAN_ORACLE_PASSWORD": ""
-    }
+    "extra_env": {}
   },
   "limits": {
     "max_concurrent": 3,
@@ -136,7 +168,7 @@ D:/
 - `diagnostics.script_path`：留空会自动在 `custom_skill_dirs` 中查找 `knowledge-log-analysis/scripts/diagnostics.py`。
 - `diagnostics.python_bin`：Windows 已把 Python 3.11+ 加入 PATH 可留空；否则填具体路径如 `"C:/Python312/python.exe"`。
 - `diagnostics.max_concurrent` / `diagnostics.metadata_cache_ttl_seconds`：控制只读诊断子进程独立最大并发（默认 `2`，避免多人排障压垮日志机/只读库）与元数据查询（`wf_diag_list_log_sources` / `wf_diag_describe_db`）内存短缓存秒数（默认 `60`，修改 `kb-env.json` 时自动失效；填 `0` 关闭）。
-- `diagnostics.extra_env`：按 `kb-env.json` 实际引用的环境变量名填写日志 Token、Oracle 只读密码或 SFTP 密钥路径（不用的键直接删掉，不要留空字符串占无效凭据）。暂不启用日志/查库时可设 `"enabled": false`。
+- `diagnostics.extra_env`：可选留空 `{}`——现在日志 Token、Oracle 密码/CA 路径、SFTP 密钥路径都支持**直接写在 `D:/dsh-bridge/.secrets/kb-env.json` 中**（无需再拆到环境变量或 `extra_env`）。暂不启用日志/查库时可设 `"enabled": false`。
 
 ### 2. `D:/dsh-bridge/automation/automation.json`
 由 `automation/automation.example.json` 复制并填写：
@@ -198,7 +230,7 @@ D:/
 - 若 `kb-skills/knowledge-base` 不是 Git 仓库（纯手工复制），把 `sync_targets` 设为 `[]` 即可，不影响 `auto_discover` 自动发现 `MASTER` 下的所有微服务。
 
 ### 3. `D:/dsh-bridge/.secrets/kb-env.json`（开启只读日志/查库时填写）
-按 [知识底座日志手册] 格式填写本系统应用、日志来源与只读数据库连接（示例结构）：
+所有诊断连接信息、账号密码、Token 与密钥路径均支持直接写在这一个文件里（也向下兼容原 `*_env` 环境变量写法；输出与报错均严格脱敏，且文件受文件围栏保护，普通用户和模型无法读取原文）：
 
 ```json
 {
@@ -208,9 +240,41 @@ D:/
   },
   "logs": {
     "storage_dir": ".kb-local/logs",
-    "sources": {}
+    "sources": {
+      "service-order": {
+        "app-node1": {
+          "server_ip": "10.0.0.11",
+          "remote_path": "/var/log/service-order",
+          "local_file": "service-order/node1.log",
+          "description": "订单服务节点1日志",
+          "format": {
+            "kind": "jsonl",
+            "description": "JSON应用日志",
+            "fields": { "timestamp": "ts", "level": "level", "trace_id": "traceId" }
+          },
+          "sftp_export": {
+            "username": "logreader",
+            "port": 22,
+            "identity_file": "D:/dsh-bridge/.secrets/id_ed25519",
+            "known_hosts_file": "D:/dsh-bridge/.secrets/known_hosts"
+          }
+        }
+      }
+    }
   },
-  "databases": {}
+  "databases": {
+    "order-uat": {
+      "engine": "oracle19c",
+      "app": "service-order",
+      "environment": "UAT",
+      "host": "db-uat.internal",
+      "port": 2484,
+      "service_name": "pdbuat",
+      "username": "APP_READONLY",
+      "password": "<直接填写只读密码>",
+      "ca_file": "D:/dsh-bridge/.secrets/oracle-ca.pem"
+    }
+  }
 }
 ```
 
@@ -229,13 +293,13 @@ WORKFOLLOW_SERVER_URL=http://<用户访问WorkFollow的地址>:8123
 
 ## 四、升级执行步骤
 
-1. **停服与备份**：停止现有 `dsh-bridge`（和 WorkFollow，若同时升级 WorkFollow 更新包）；备份原 `bridge.json`、`automation/automation.json` 和 `.dsh-home/`。
+1. **停服与备份**：运行 `D:/dsh-bridge/stop-dsh.bat` 停止现有 `dsh-bridge`（会一并停止后台计划任务与端口进程；若同时升级 WorkFollow 更新包也请先停 WorkFollow）；备份原 `bridge.json`、`automation/automation.json` 和 `.dsh-home/`。
 2. **覆盖新包代码**：
    - 将 `WorkFollow-DSH-Bridge-<版本>.zip` 解压覆盖到 `D:/dsh-bridge/`（不会覆盖你的 `bridge.json`、`.dsh-home/`、`.secrets/`）。
-   - 同步升级 WorkFollow 后端与前端。按 `DEPLOYMENT_MANUAL.md` 解压 `WorkFollow-<版本>-*-update.*` 覆盖。启动时运行数据库迁移 0037，既有团队保留代码权限，新增的日志和数据库权限默认关闭。
+   - 同步升级 WorkFollow 后端与前端。按 `DEPLOYMENT_MANUAL.md` 解压 `WorkFollow-<版本>-*-update.*` 覆盖。启动时运行数据库迁移 0037，已有授权环境同时开放只读日志和数据库诊断。
 3. **整理目录与配置文件**：按第二节移动代码、Skill 和凭据，按第三节更新 `bridge.json`、`automation/automation.json` 和 WorkFollow `.env`。
 4. **启动服务（调试启动或后台常驻）**：
-   - **首次调试启动**：运行 `D:/dsh-bridge/start-dsh.bat`，确认终端打印 `DSH_BIN=...`、`[workfollow-dsh-bridge] loaded v0.1.16` 且出现 `[workfollow-dsh-bridge] session isolation ready`；
+   - **首次调试启动**：运行 `D:/dsh-bridge/start-dsh.bat`，确认终端打印 `DSH_BIN=...`、`[workfollow-dsh-bridge] loaded v0.1.19` 且出现 `[workfollow-dsh-bridge] session isolation ready`；
    - **正式去黑窗后台常驻（推荐）**：关闭调试黑窗，在 PowerShell 中注册 Windows 后台计划任务（异常退出后每分钟自动拉起，日志输出至 `.dsh-home/bridge-service.log`，单文件达 20 MB 自动轮转保留 5 份）：
      ```powershell
      cd D:\dsh-bridge
@@ -249,7 +313,7 @@ WORKFOLLOW_SERVER_URL=http://<用户访问WorkFollow的地址>:8123
      ```
    - 重启 WorkFollow 服务（升级含 `0037` 数据库迁移，首次启动会自动为 `dsh_team_environment_grants` 补齐 `allow_logs` / `allow_database` 列）。
 5. **更新团队授权与定时任务**：
-   - 以 `ROOT` 登录 WorkFollow → 「助手 → 助手管理」，为需要使用的团队勾选代码环境，再按需开启日志、数据库查询。取消代码访问也会清除该团队在此环境的两类诊断授权。空授权不开放任何环境。
+   - 以 `ROOT` 登录 WorkFollow → 「助手 → 助手管理」，为需要使用的团队勾选环境，同时授权只读日志和数据库查询。取消代码访问也会清除该团队在此环境的两类诊断授权。空授权不开放任何环境。
    - 在 DSH「自动化任务」中配置/更新定时任务（均关联 `MASTER` 工作区，错峰执行）：
      - **每小时同步**（`0 * * * *`）：
        `调用 wf_sync_and_diff，参数 env_code="MASTER"、sync_only=true。简短汇总同步、变更和失败的仓库。`
@@ -260,10 +324,10 @@ WORKFOLLOW_SERVER_URL=http://<用户访问WorkFollow的地址>:8123
 
 ## 五、升级后快速验收清单
 
-- [ ] **启动健康与版本确认**：日志中出现 `[workfollow-dsh-bridge] loaded v0.1.16` 与 `session isolation ready`，WorkFollow 左侧边栏显示「AI 有空位」；若使用 `install-dsh-task.ps1 -StartNow`，关闭命令行后服务仍持续在线且日志自动轮转；
+- [ ] **启动健康与版本确认**：日志中出现 `[workfollow-dsh-bridge] loaded v0.1.19` 与 `session isolation ready`，WorkFollow 左侧边栏显示「AI 有空位」；若使用 `install-dsh-task.ps1 -StartNow`，关闭命令行后服务仍持续在线且日志自动轮转；
 - [ ] **入口与管理员设置页**：普通用户可见「新会话」按钮（无设置/添加工作区）；`ROOT` 管理员同时可见「新会话」「添加工作区」「自动化任务」与「设置 → 模型」，打开模型配置页不再报 `llm/listConfigurableProviders` 拒绝；
 - [ ] **追问弹框**：普通用户与管理员发起含歧义提问触发 `ask_user_question` 时，本人页面正常弹出交互卡片并可提交答案，且他人收不到；
 - [ ] **指定分支问答**：普通用户提问「查看 `<服务>` 的 `SITA`（或某 `feature/*`）分支相对 `master` 的改动」，能正常调用 `wf_git_*` 返回差异且不改动磁盘 `master`；
 - [ ] **个人文件与笔记闭环**：普通用户要求「保存为 `测试报告.md`」，在页面右上角「我的文件」抽屉中可搜索、下载、生成 7 天分享链接、重命名/删除以及一键导入 WorkFollow 个人笔记；另一用户直接访问该会话文件或对话历史均不可见；
-- [ ] **只读日志/查库与三列权限**（若已配置 `kb-env.json`）：先在「助手管理」仅开「代码」不开「日志/数据库」，验证普通用户调用诊断工具被拦截；再勾选「日志」「数据库」，提问「列出已登记的日志源 / 查询 `<应用>` 的 `<环境>` 库表结构」，能直接通过 `wf_diag_*` 返回结果且无法用 `read` 直接读 `kb-env.json`；
+- [ ] **只读日志与查库**（若已配置 `kb-env.json`）在「助手管理」勾选一个环境，提问「列出已登记的日志源 / 查询 `<应用>` 的 `<环境>` 库表结构」，能直接通过 `wf_diag_*` 返回结果且无法用 `read` 直接读 `kb-env.json`；
 - [ ] **定时巡检闭环**：`ROOT` 在 DSH「自动化任务」点击「立即执行」试跑 `SITA` 巡检，报告正确归入「团队知识 → 每日质量巡检」，在「每次通知全员」下，正常报告也应向每位有效成员发送通知。在「仅保存报告」下，确认没有产生新通知。

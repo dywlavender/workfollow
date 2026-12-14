@@ -8,7 +8,6 @@ import { basename, dirname, extname, isAbsolute, relative, resolve, sep } from '
 const MiB = 1024 * 1024;
 const DAY = 24 * 60 * 60 * 1000;
 const MAX_FILE = 10 * MiB;
-const MAX_USER = 200 * MiB;
 const TEXT_EXTENSIONS = new Set(['.md', '.txt', '.json', '.csv', '.tsv', '.yaml', '.yml', '.xml', '.sql', '.html', '.log']);
 export const PRIVATE_NAMES = Object.freeze([
   '.git', '.dsh', '.dsh-home', '.secrets', '.automation-state', '.kb-local',
@@ -36,9 +35,16 @@ function directory(path, create) {
   return stat(path)?.isDirectory() === true;
 }
 
+function normalizeCase(value) {
+  return process.platform === 'win32' ? value.toLowerCase() : value;
+}
+
+function samePath(left, right) {
+  return typeof left === 'string' && typeof right === 'string' && normalizeCase(left) === normalizeCase(right);
+}
+
 function under(root, path) {
-  const normalize = (value) => process.platform === 'win32' ? value.toLowerCase() : value;
-  const rel = relative(normalize(root), normalize(path));
+  const rel = relative(normalizeCase(root), normalizeCase(path));
   return rel === '' || (!isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${sep}`));
 }
 
@@ -58,46 +64,90 @@ export function isPrivateRelativePath(path) {
   });
 }
 
-export function createFileFence({ environments, skillDirs, home, stateDir, configPath }) {
-  function forbiddenRoots(record) {
-    return [home, stateDir, configPath, ...Object.values(environments)
-      .filter(({ code }) => code !== record.envCode).map(({ path }) => path)];
+export function createFileFence({
+  environments, skillDirs = [], home, stateDir = home, configPath, configDir,
+  userDataDir = resolve(home, 'user-workspaces'), readAttachment, adminWorkspace,
+}) {
+  const privateDirs = [home, stateDir, userDataDir, configPath, configDir ?? dirname(configPath)];
+  const protectedRoots = (record) => [...privateDirs, ...Object.values(environments)
+    .filter(({ code }) => code !== record.envCode).map(({ path }) => path)];
+
+  function ownedAttachmentTarget(record, requested, canonical) {
+    if (typeof readAttachment !== 'function' || !canonical) return undefined;
+    const attachRoot = resolve(home, 'attachments', 'v1');
+    const canonicalAttachRoot = real(attachRoot);
+    if (!canonicalAttachRoot || !under(canonicalAttachRoot, canonical)) return undefined;
+    if (!under(attachRoot, requested) && !under(canonicalAttachRoot, requested)) return undefined;
+    if (stat(requested)?.isFile() !== true || stat(canonical)?.isFile() !== true) return undefined;
+    const parts = relative(canonicalAttachRoot, canonical).split(/[\\/]/u);
+    let sha256;
+    if (parts.length === 4 && parts[0].toLowerCase() === 'files' &&
+        /^[a-f0-9]{2}$/iu.test(parts[1]) && /^[a-f0-9]{64}$/iu.test(parts[2]) &&
+        parts[2].toLowerCase().startsWith(parts[1].toLowerCase()) && parts[3]) {
+      sha256 = parts[2].toLowerCase();
+    } else if (parts.length === 3 && parts[0].toLowerCase() === 'objects' &&
+        /^[a-f0-9]{2}$/iu.test(parts[1]) && /^[a-f0-9]{64}$/iu.test(parts[2]) &&
+        parts[2].toLowerCase().startsWith(parts[1].toLowerCase())) {
+      sha256 = parts[2].toLowerCase();
+    } else {
+      return undefined;
+    }
+    if (!readAttachment(record.userId, `sha256:${sha256}`)) return undefined;
+    return { path: canonical, root: dirname(canonical) };
   }
 
-  function readTarget(record, path, base = environments[record?.envCode]?.path) {
-    if (!record || !base || typeof path !== 'string' || !path || path.includes('\0')) return undefined;
+  function workspace(record) {
+    return record?.envCode === '__admin__' ? adminWorkspace?.(record.workspaceId) : environments[record?.envCode]?.path;
+  }
+
+  function readTarget(record, path, base = workspace(record)) {
+    if (!record || typeof path !== 'string' || !path || path.includes('\0')) return undefined;
     if (process.platform === 'win32' && (/^[\\/]{2}[?.][\\/]/u.test(path) || path.replace(/^[a-z]:[\\/]/iu, '').includes(':'))) {
       return undefined;
     }
-    const requested = resolve(base, path);
-    const canonical = real(requested);
-    if (!canonical) return undefined;
+    const requested = base ? resolve(base, path) : (isAbsolute(path) ? resolve(path) : undefined);
+    const canonical = requested ? real(requested) : undefined;
     if (!record.isScheduled && isSafeId(record.userId)) {
-      const canonicalHome = real(home) ?? home;
-      for (const folder of ['user-files', 'user-workspaces']) {
-        const privateRoot = resolve(home, folder, record.userId);
-        const canonicalRoot = resolve(canonicalHome, folder, record.userId);
-        if (real(privateRoot) === canonicalRoot && under(canonicalRoot, canonical) &&
-            (under(privateRoot, requested) || under(canonicalRoot, requested))) {
-          return { path: canonical, root: canonicalRoot };
+      const root = resolve(real(userDataDir) ?? userDataDir, record.userId);
+      const personal = resolve(userDataDir, record.userId);
+      if (canonical) {
+        const attachmentTarget = ownedAttachmentTarget(record, requested, canonical);
+        if (attachmentTarget) return attachmentTarget;
+      }
+      // DSH also sends cwd-prefixed names for relative links in chat.
+      const rel = !isAbsolute(path) ? path : base && under(base, requested) ? relative(base, requested) : '';
+      const candidate = canonical ? requested : rel && resolve(personal, rel);
+      if (candidate && (under(personal, candidate) || under(root, candidate)) &&
+          samePath(real(personal), root) && stat(personal)?.isDirectory()) {
+        const file = real(candidate);
+        const info = file && stat(file);
+        if (file && under(root, file) && (info?.isDirectory() || (info?.isFile() && info.nlink === 1))) {
+          return { path: file, root };
         }
       }
     }
-    for (const path of forbiddenRoots(record)) {
-      const root = real(path) ?? path;
-      if (under(path, requested) || under(root, canonical)) return undefined;
-    }
-    for (const path of [...skillDirs, environments[record.envCode]?.path]) {
-      const root = path && real(path);
-      if (root && under(root, canonical) && !isPrivateRelativePath(relative(root, canonical))) return { path: canonical, root };
+    if (!canonical || !base) return undefined;
+    const info = stat(canonical);
+    if (!info?.isDirectory() && !(info?.isFile() && info.nlink === 1)) return undefined;
+    for (const dir of [...skillDirs, workspace(record)]) {
+      const root = dir && real(dir);
+      if (!root || !under(root, canonical) || isPrivateRelativePath(relative(root, canonical))) continue;
+      for (const blocked of protectedRoots(record)) {
+        const protectedRoot = real(blocked) ?? blocked;
+        // Only the implicit configuration parent may contain approved skill/checkout roots.
+        if (!configDir && blocked === dirname(configPath) && blocked !== home && blocked !== stateDir &&
+            !samePath(protectedRoot, root) && under(protectedRoot, root)) continue;
+        if (under(blocked, requested) || under(protectedRoot, canonical)) return undefined;
+      }
+      return { path: canonical, root };
     }
     return undefined;
   }
 
   function searchExclusions(cwd) {
     const blocked = Object.values(environments).map(({ path }) => real(path) ?? path)
-      .concat([real(home) ?? home, real(stateDir) ?? stateDir, real(configPath) ?? configPath]);
-    const paths = blocked.filter((path) => path !== cwd && under(cwd, path)).map((path) => {
+      .concat(privateDirs.flatMap(dir => [dir, real(dir) ?? dir]));
+    const paths = [...new Set(blocked)].filter((path) => path !== cwd && under(cwd, path)).map((path) => {
       return '/' + relative(cwd, path).split(sep).map((part) => part.replace(/[\\*?\[\]{}!]/gu, '\\$&')).join('/');
     });
     return [...PRIVATE_NAMES.map((name) => `**/${name}`), ...paths]
@@ -110,8 +160,28 @@ export function createFileFence({ environments, skillDirs, home, stateDir, confi
   };
 }
 
-export function createUserWorkspaces(home, { quotaBytes = 1024 * MiB } = {}) {
-  const root = resolve(real(home) ?? home, 'user-workspaces');
+// Connection's native exact Fetch handlers accept owner peers only. Serve an
+// already fenced path directly, without elevating the caller or following links.
+export function openPreview(path, maxBytes = MAX_FILE) {
+  if (!stat(path)?.isFile()) return;
+  const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  const info = fstatSync(fd);
+  if (!info.isFile() || info.size > maxBytes) {
+    closeSync(fd);
+    return;
+  }
+  const mime = {
+    '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif',
+    '.webp': 'image/webp', '.bmp': 'image/bmp', '.avif': 'image/avif', '.pdf': 'application/pdf',
+    '.svg': 'image/svg+xml',
+  };
+  const ext = extname(path).toLowerCase();
+  const type = TEXT_EXTENSIONS.has(ext) ? 'text/plain; charset=utf-8' : mime[ext] ?? 'application/octet-stream';
+  return { fd, size: info.size, type };
+}
+
+export function createUserWorkspaces(home, { quotaBytes = 1024 * MiB, userDataDir } = {}) {
+  const root = userDataDir ?? resolve(real(home) ?? home, 'user-workspaces');
   if (!Number.isSafeInteger(quotaBytes) || quotaBytes <= 0) throw new Error('个人工作区容量无效。');
 
   function locate(userId, filePath, create = false) {
@@ -190,7 +260,7 @@ export function createUserWorkspaces(home, { quotaBytes = 1024 * MiB } = {}) {
   }
 
   return {
-    list,
+    list, existing,
     read(userId, path) {
       const target = existing(userId, path);
       if (stat(target).size > MAX_FILE) throw new Error('单个文件不能超过 10 MiB。');
@@ -225,18 +295,14 @@ export function createUserWorkspaces(home, { quotaBytes = 1024 * MiB } = {}) {
   };
 }
 
-// Only the snapshot has a TTL. The original remains in the user's workspace.
+// Only the share index has a TTL. The original remains in the user's workspace.
 export function managePersonalFile(workspaces, shares, userId, { action, path, name }) {
   switch (action) {
     case 'list': return workspaces.list(userId);
     case 'download': return workspaces.read(userId, path);
     case 'delete': workspaces.remove(userId, path); break;
     case 'rename': workspaces.rename(userId, path, name); break;
-    case 'share': {
-      const filename = basename(path);
-      const content = workspaces.read(userId, path).toString('utf8');
-      return shares.save(userId, randomUUID(), { filename, content });
-    }
+    case 'share': return shares.share(userId, path);
     default: throw new Error('未知文件操作。');
   }
   return { ok: true };
@@ -257,7 +323,7 @@ export function registerUserWorkspaceTools(ctx, workspaces, ownerOf) {
   };
   const disposeWrite = ctx.tools.register({
     name: 'wf_write_file',
-    description: '在当前用户的个人工作目录创建或覆盖 UTF-8 文本文件，支持子目录。需要分享下载链接时使用 wf_save_user_file。',
+    description: '在当前用户的个人工作目录创建或覆盖 UTF-8 文本文件，支持子目录。可在回复中链接返回的 path 或调用 present 让用户在右侧栏直接点击预览；需要浏览器下载链接时使用 wf_save_user_file。',
     parameters: {
       type: 'object', properties: { file_path: filePath, content: text },
       required: ['file_path', 'content'], additionalProperties: false,
@@ -279,10 +345,13 @@ export function registerUserWorkspaceTools(ctx, workspaces, ownerOf) {
   return () => { disposeEdit(); disposeWrite(); };
 }
 
-export function createUserFiles(home, { ttlDays = 7 } = {}) {
+export function createUserFiles(home, { ttlDays = 7, publicOrigin = '', workspaces = createUserWorkspaces(home) } = {}) {
   const root = resolve(home, 'user-files');
   const shares = resolve(home, 'workfollow-user-file-shares');
   const ttl = ttlDays * DAY;
+  const origin = typeof publicOrigin === 'string' && /^https?:\/\/[^/\s]+$/iu.test(publicOrigin.trim())
+    ? publicOrigin.trim().replace(/\/+$/u, '')
+    : '';
 
   function sessionDirectory(userId, sessionId, create) {
     if (!isSafeId(userId) || !isSafeId(sessionId)) return undefined;
@@ -305,56 +374,35 @@ export function createUserFiles(home, { ttlDays = 7 } = {}) {
     }
   }
 
-  function save(userId, sessionId, { filename, content, overwrite = false }) {
-    if (!isSafeFilename(filename) || typeof content !== 'string') throw new Error('文件名或内容无效。');
-    const bytes = Buffer.byteLength(content);
-    if (bytes > MAX_FILE) throw new Error('单个文件不能超过 10 MiB。');
-    const session = sessionDirectory(userId, sessionId, true);
-    if (!session) throw new Error('无法使用当前会话的临时目录。');
-    const path = resolve(session, filename);
-    const previous = stat(path);
-    if (previous && (!previous.isFile() || !overwrite)) throw new Error('文件已存在，请改名或明确覆盖。');
-    let total = 0;
-    walkUser(dirname(session), (_path, info) => { total += info.size; });
-    if (total - (previous?.size ?? 0) + bytes > MAX_USER) throw new Error('用户临时文件总量不能超过 200 MiB。');
-
-    // Only this service writes here. A synchronous replacement keeps the quota and
-    // overwrite decision atomic across this process and never writes through a link.
-    const id = `share-${randomUUID()}`;
-    const temp = resolve(session, `.${id}.tmp`);
+  function share(userId, relPath) {
+    const filename = basename(relPath);
+    if (isAbsolute(relPath) || !isSafeFilename(filename)) throw new Error('文件名无效。');
+    const { dev, ino, size, mtimeMs } = stat(workspaces.existing(userId, relPath));
+    if (size > MAX_FILE) throw new Error('单个文件不能超过 10 MiB。');
     if (!directory(shares, true)) throw new Error('无法生成报告下载链接。');
-    const sharePath = resolve(shares, `${id}.json`);
-    try {
-      writeFileSync(temp, content, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
-      const { dev, ino, size, mtimeMs } = stat(temp);
-      // Bind a link to the staged file. Replacing the report must not give
-      // recipients of an older link access to the replacement.
-      writeFileSync(sharePath, JSON.stringify({ userId, sessionId, filename, dev, ino, size, mtimeMs }), {
-        encoding: 'utf8', flag: 'wx', mode: 0o600,
-      });
-      try {
-        renameSync(temp, path);
-      } catch (error) {
-        unlinkSync(sharePath);
-        throw error;
-      }
-    } finally {
-      if (stat(temp)) unlinkSync(temp);
-    }
-    return { url: `/api/dsh/user-files/${id}/${encodeURIComponent(filename)}`, bytes };
+    const id = `share-${randomUUID()}`;
+    writeFileSync(resolve(shares, `${id}.json`), JSON.stringify({ userId, relPath, filename, dev, ino, size, mtimeMs }), {
+      encoding: 'utf8', flag: 'wx', mode: 0o600,
+    });
+    return { url: `${origin}/api/dsh/user-files/${id}/${encodeURIComponent(filename)}`, bytes: size };
   }
 
+  // Compatibility for exports created before 0.1.19, until their original expiry.
   function open(userId, sessionId, filename, now = Date.now(), share) {
     if (!isSafeFilename(filename)) return undefined;
     const session = sessionDirectory(userId, sessionId, false);
     if (!session) return undefined;
     const path = resolve(session, filename);
     if (!stat(path)?.isFile()) return undefined;
+    return openVersion(path, share, now);
+  }
+
+  function openVersion(path, share, legacyNow) {
     const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
     const info = fstatSync(fd);
     const matchesShare = !share || (info.dev === share.dev && info.ino === share.ino &&
       info.size === share.size && info.mtimeMs === share.mtimeMs);
-    if (info.isFile() && now - info.mtimeMs <= ttl && matchesShare) return { fd, size: info.size };
+    if (info.isFile() && info.nlink === 1 && (legacyNow === undefined || legacyNow - info.mtimeMs <= ttl) && matchesShare) return { fd, size: info.size };
     closeSync(fd);
     return undefined;
   }
@@ -371,7 +419,13 @@ export function createUserFiles(home, { ttlDays = 7 } = {}) {
       return undefined;
     }
     if (share?.filename !== filename) return undefined;
-    return open(share.userId, share.sessionId, filename, now, share);
+    if (share.relPath === undefined) return open(share.userId, share.sessionId, filename, now, share);
+    try {
+      if (isAbsolute(share.relPath) || basename(share.relPath) !== filename) return undefined;
+      return openVersion(workspaces.existing(share.userId, share.relPath), share);
+    } catch {
+      return undefined; // Renamed or deleted since sharing.
+    }
   }
 
   function sweep(now = Date.now()) {
@@ -397,13 +451,13 @@ export function createUserFiles(home, { ttlDays = 7 } = {}) {
     }
   }
 
-  return { save, open, openShared, sweep };
+  return { share, open, openShared, sweep };
 }
 
 export function registerUserFileTool(ctx, userFiles, ownerOf, workspaces) {
   return ctx.tools.register({
     name: 'wf_save_user_file',
-    description: '把报告长期保存在个人工作区的报告目录，另生成限时分享副本。只保存个人文档时用 wf_write_file。请在回复中附上可转发的下载链接，持链接的 WorkFollow 登录用户可下载。文件最多 10 MiB，仅支持文本，禁止写入代码仓库。',
+    description: '把报告长期保存在个人工作区的报告目录，生成限时分享链接，修改、改名或删除原文件后链接失效。只保存个人文档时用 wf_write_file。返回中的 file_path 可传给 present 或写成 Markdown 文件链接供用户在右侧栏直接点击预览，url 为可点击下载/转发的链接。文件最多 10 MiB，仅支持文本，禁止写入代码仓库。',
     parameters: {
       type: 'object',
       properties: { filename: { type: 'string' }, content: { type: 'string' }, overwrite: { type: 'boolean' } },
@@ -417,14 +471,14 @@ export function registerUserFileTool(ctx, userFiles, ownerOf, workspaces) {
     async execute(args, exec) {
       const sessionId = exec.agent?.session.id;
       const owner = ownerOf(sessionId);
-      if (!owner || owner.isScheduled) throw new Error('只有本人普通对话可以保存临时文件。');
+      if (!owner || owner.isScheduled) throw new Error('只有本人普通对话可以保存个人文件。');
       if (!isSafeFilename(args.filename)) throw new Error('文件名无效。');
       const path = '报告/' + args.filename;
-      workspaces.write(owner.userId, path, args.content, args.overwrite === true);
+      const saved = workspaces.write(owner.userId, path, args.content, args.overwrite === true);
       try {
-        return { path, ...userFiles.save(owner.userId, sessionId, { ...args, overwrite: true }) };
+        return { path, file_path: saved.path, ...userFiles.share(owner.userId, path) };
       } catch {
-        return { path, message: '原文已保存，分享未成功。请稍后从「我的文件」重新分享。' };
+        return { path, file_path: saved.path, message: '原文已保存，分享未成功。请稍后从「我的文件」重新分享。' };
       }
     },
   });

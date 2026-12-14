@@ -28,7 +28,7 @@ def test_build_bridge_headers_strips_spoofed_and_cookie_headers() -> None:
         ("X-WF-Log-Envs", "UAT"), ("X-WF-Database-Envs", "UAT"),
         ("Content-Type", "application/json"),
     ]
-    headers = _build_bridge_headers(incoming, user, DshAccess(("SITA",), ("SITA",)), settings)
+    headers = _build_bridge_headers(incoming, user, DshAccess(("SITA",), ("SITA",), ("SITA",)), settings)
     assert "Cookie" not in headers and "cookie" not in headers
     assert "Authorization" not in headers
     assert "Host" not in headers and "Origin" not in headers
@@ -37,7 +37,7 @@ def test_build_bridge_headers_strips_spoofed_and_cookie_headers() -> None:
     assert headers["X-WF-User-Id"] == "user-1"
     assert headers["X-WF-User-Role"] == "NORMAL"
     assert headers["X-WF-Log-Envs"] == "SITA"
-    assert headers["X-WF-Database-Envs"] == ""
+    assert headers["X-WF-Database-Envs"] == "SITA"
     assert headers["X-WF-Allowed-Envs"] == "SITA"
 
 
@@ -58,12 +58,12 @@ def test_resolve_allowed_envs_respects_team_grants_and_revocation(db) -> None:
     db.commit()
 
     assert resolve_access(alice, db, settings) == resolve_access(bob, db, settings) == DshAccess(())
-    grant = DshTeamEnvironmentGrant(team_id=team_a.id, env_code="SITA", created_by=root.id, allow_logs=True)
+    grant = DshTeamEnvironmentGrant(team_id=team_a.id, env_code="SITA", created_by=root.id, allow_logs=False, allow_database=False)
     db.add(grant)
     db.commit()
     all_codes = tuple(settings.dsh_environments)
     assert resolve_access(root, db, settings) == DshAccess(all_codes, all_codes, all_codes)
-    assert resolve_access(alice, db, settings) == DshAccess(("SITA",), ("SITA",))
+    assert resolve_access(alice, db, settings) == DshAccess(("SITA",), ("SITA",), ("SITA",))
     assert resolve_access(bob, db, settings) == DshAccess(())
     membership.status = TeamMemberStatus.REMOVED
     db.commit()
@@ -73,7 +73,7 @@ def test_resolve_allowed_envs_respects_team_grants_and_revocation(db) -> None:
     assert resolve_access(alice, db, settings) == resolve_access(bob, db, settings) == DshAccess(())
 
 
-def test_dsh_grants_separate_diagnostics_and_clear_with_code(client, db, user_id, monkeypatch):
+def test_dsh_grants_include_diagnostics_and_clear_with_code(client, db, user_id, monkeypatch):
     mock_bridge(monkeypatch, lambda _: httpx.Response(200, json={}))
     user = db.get(User, user_id)
     team = Team(id="team", name="Demo", owner_id=user.id)
@@ -86,7 +86,10 @@ def test_dsh_grants_separate_diagnostics_and_clear_with_code(client, db, user_id
     db.commit()
     assert client.put(path, json={**payload, "environments": []}).status_code == 400
     assert client.put(path, json=payload).json()["database_envs"] == ["SITA"]
-    assert client.get("/api/dsh/grants").json()["teams"][0]["log_envs"] == []
+    assert client.get("/api/dsh/grants").json()["teams"][0]["log_envs"] == ["SITA"]
+    assert client.put(path, json={"environments": ["SITA"]}).json()["database_envs"] == ["SITA"]
+    saved = db.query(DshTeamEnvironmentGrant).one()
+    assert saved.allow_logs and saved.allow_database
     assert client.put(path, json={"environments": []}).json()["database_envs"] == []
     assert not client.get("/api/dsh/grants").json()["has_any_grants"]
 
@@ -239,3 +242,45 @@ def test_websocket_rechecks_role_before_forwarding(client, db, user_id, monkeypa
         ws.send_text("new request")
         assert ws.receive()["type"] == "websocket.close"
     assert not forwarded
+
+def test_access_check_requires_root_and_reports_live_workspace(client, db, user_id, monkeypatch):
+    def inspect(request):
+        assert request.url.path == "/internal/workfollow/access-inspect"
+        assert request.headers["x-wf-user-id"] == user_id
+        assert request.headers["x-wf-user-role"] == "ROOT"
+        assert request.url.params["allowed_envs"] == "SITA"
+        assert request.url.params["user_id"] == "worker"
+        return httpx.Response(200, json={
+            "workspaces": [{"env_code": "SITA", "workspace_id": "ws", "path_exists": True, "path": "private"}],
+            "tool_count": 21, "can_create_session": True, "reasons": [],
+        })
+
+    mock_bridge(monkeypatch, inspect)
+    url = "/api/dsh/access-check?q=小明"
+    assert client.get(url).status_code == 403
+    assert client.get("/dsh/").status_code == 403
+    assert client.post("/api/dsh/files", json={"action": "share", "path": "test.md"}).status_code == 403
+    admin = db.get(User, user_id)
+    admin.system_role = SystemRole.ROOT
+    db.add_all([User(id="worker", username="diagnostic-user", nickname="小明", password_hash="fixture"),
+                Team(id="active", name="开发", owner_id=user_id)])
+    db.flush()
+    db.add_all([TeamMember(user_id="worker", team_id="active", role=TeamMemberRole.MEMBER),
+                DshTeamEnvironmentGrant(team_id="active", env_code="SITA", created_by=user_id)])
+    db.commit()
+    assert client.get("/dsh/internal/workfollow/access-inspect").status_code == 403
+    row, = client.get(url).json()["users"]
+    assert row["username"] == "diagnostic-user" and row["teams"][0]["team_name"] == "开发"
+    assert row["allowed_envs"] == row["teams"][0]["environments"] == ["SITA"]
+    assert row["bridge"]["can_create_session"] and row["bridge"]["tool_count"] == 21
+    assert "path" not in row["bridge"]["workspaces"][0]
+    assert client.get("/api/dsh/access-check?q=%25").json()["users"] == []
+
+
+def test_access_check_offline_does_not_claim_access(client, db, user_id, monkeypatch):
+    mock_bridge(monkeypatch, lambda request: httpx.Response(404))
+    user = db.get(User, user_id)
+    user.system_role = SystemRole.ROOT
+    db.commit()
+    row, = client.get("/api/dsh/access-check", params={"q": user.username}).json()["users"]
+    assert row["bridge"] is None and row["role"] == "ROOT"

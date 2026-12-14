@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
-import { closeSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, statSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { canAccessSession, protectGateway } from '../workfollow-dsh-privacy.mjs';
-import { createFileFence, createUserFiles, createUserWorkspaces, managePersonalFile, registerUserFileTool } from '../workfollow-user-files.mjs';
+import { createFileFence, createUserFiles, createUserWorkspaces, managePersonalFile, openPreview, registerUserFileTool } from '../workfollow-user-files.mjs';
 
 test('personal sessions always require their owner and schedule history is read-only for admins', () => {
   const first = { userId: 'first', isOwner: true, allowedEnvs: new Set(['SITA']) };
@@ -23,37 +23,43 @@ test('personal sessions always require their owner and schedule history is read-
   assert(!canAccessSession(member, scheduled, 'session/page'));
 });
 
-test('private exports keep safe names, require explicit overwrite and remove expired files only', (t) => {
+test('legacy exports remain readable and expire on their original deadline', (t) => {
   const root = mkdtempSync(join(tmpdir(), 'workfollow-file-test-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const files = createUserFiles(root);
-  const report = { filename: '巡检报告.html', content: '<p>合成报告</p>' };
-  const url = files.save('alice', 's1', report).url;
-  assert.match(decodeURIComponent(url), /^\/api\/dsh\/user-files\/share-[0-9a-f-]+\/巡检报告\.html$/u);
-  assert.throws(() => files.save('alice', 's1', report), /文件已存在/);
-  assert.throws(() => files.save('alice', 's1', { filename: '../report.txt', content: '' }), /文件名/);
-  assert.throws(() => files.save('alice', 's1', { filename: 'report.cmd', content: '' }), /文件名/);
-  assert.throws(() => files.save('alice', 's1', { filename: 'large.txt', content: '0'.repeat(10 * 1024 * 1024 + 1) }), /10 MiB/);
-  files.save('alice', 's1', { ...report, overwrite: true });
-  files.save('alice', 's2', { filename: 'recent.txt', content: '合成测试' });
-  const old = join(root, 'user-files', 'alice', 's1', report.filename);
-  utimesSync(old, new Date(0), new Date(0));
-  assert.equal(files.open('alice', 's1', report.filename), undefined);
-  files.sweep();
+  const dir = join(root, 'user-files', 'alice', 's1');
+  const shares = join(root, 'workfollow-user-file-shares');
+  mkdirSync(dir, { recursive: true });
+  mkdirSync(shares);
+  const filename = 'old.md';
+  const id = 'share-00000000-0000-0000-0000-000000000001';
+  const old = join(dir, filename);
+  writeFileSync(old, 'legacy');
+  const { dev, ino, size, mtimeMs } = statSync(old);
+  writeFileSync(join(shares, id + '.json'), JSON.stringify({ userId: 'alice', sessionId: 's1', filename, dev, ino, size, mtimeMs }));
+  const download = files.openShared(id, filename);
+  assert.equal(readFileSync(download.fd, 'utf8'), 'legacy');
+  closeSync(download.fd);
+  assert.equal(files.open('bob', 's1', filename), undefined);
+  files.sweep(Date.now() + 8 * 86400000);
   assert(!existsSync(old));
-  assert(!existsSync(join(root, 'user-files', 'alice', 's1')));
-  const recent = files.open('alice', 's2', 'recent.txt');
-  assert(recent);
-  closeSync(recent.fd);
-  assert.equal(files.open('bob', 's2', 'recent.txt'), undefined);
+  assert(!files.openShared(id, filename));
 });
 
-test('report links survive restart and only open the saved file version', (t) => {
+test('report links survive restart and only open the saved file version', async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'workfollow-report-test-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const files = createUserFiles(root, { ttlDays: 1 });
   const report = { filename: '巡检报告.md', content: '第一版报告' };
-  const oldLink = files.save('alice', 's1', report).url.split('/').at(-2);
+  const workspaces = createUserWorkspaces(root);
+  const save = args => registerUserFileTool({ tools: { register: tool => tool } }, files,
+    () => ({ userId: 'alice' }), workspaces).execute(args, { agent: { session: { id: 's1' } } });
+  const oldLink = (await save(report)).url.split('/').at(-2);
+  assert(!existsSync(join(root, 'user-files')));
+  await assert.rejects(save(report), /已存在/);
+  await assert.rejects(save({ ...report, filename: '../report.txt' }), /文件名/);
+  await assert.rejects(save({ ...report, filename: 'test.cmd' }), /文件名/);
+  await assert.rejects(save({ ...report, filename: 'large.txt', content: '0'.repeat(10 * 1024 * 1024 + 1) }), /10 MiB/);
   const restarted = createUserFiles(root, { ttlDays: 1 });
   const readLink = (link) => {
     const file = restarted.openShared(link, report.filename);
@@ -66,7 +72,7 @@ test('report links survive restart and only open the saved file version', (t) =>
   };
   assert.equal(readLink(oldLink), report.content);
   assert.equal(restarted.openShared(oldLink, 'other.md'), undefined);
-  const updated = restarted.save('alice', 's1', { ...report, content: '第二版报告', overwrite: true }).url.split('/').at(-2);
+  const updated = (await save({ ...report, content: '第二版报告', overwrite: true })).url.split('/').at(-2);
   assert.equal(restarted.openShared(oldLink, report.filename), undefined);
   assert.equal(readLink(updated), '第二版报告');
 
@@ -91,11 +97,9 @@ test('file reads honor the session environment and refuse real paths that leave 
   const read = createFileFence({ home, stateDir: home, skillDirs: [skills], configPath: join(root, 'bridge.json'),
     environments: { SITA: { code: 'SITA', path: sita }, UAT: { code: 'UAT', path: uat } } }).resolveRead;
   const alice = { userId: 'alice', envCode: 'SITA', isScheduled: false };
-  const files = createUserFiles(home);
-  files.save('alice', 's1', { filename: 'mine.txt', content: 'one' });
-  files.save('bob', 's2', { filename: 'theirs.txt', content: 'two' });
-  const mine = join(home, 'user-files', 'alice', 's1', 'mine.txt');
-  const theirs = join(home, 'user-files', 'bob', 's2', 'theirs.txt');
+  const files = createUserWorkspaces(home);
+  const mine = files.write('alice', 'mine.txt', 'one').path;
+  const theirs = files.write('bob', 'theirs.txt', 'two').path;
   assert.equal(read(alice, 'source.txt'), realpathSync.native(join(sita, 'source.txt')));
   assert.equal(read(alice, join(skills, 'skill.txt')), realpathSync.native(join(skills, 'skill.txt')));
   assert.equal(read(alice, mine), realpathSync.native(mine));
@@ -153,11 +157,13 @@ test('personal originals persist when links expire, with per-user file managemen
   const next = act('list').files[0].path;
   assert.equal(next, '报告/new.md');
   const copy = act('share', next);
+  const download = shares.openShared(copy.url.split('/').at(-2), 'new.md');
+  assert.equal(readFileSync(download.fd, 'utf8'), '原文');
+  closeSync(download.fd);
   act('delete', next);
   assert.equal(act('list').files.length, 0);
   const snapshot = shares.openShared(copy.url.split('/').at(-2), 'new.md');
-  assert.equal(readFileSync(snapshot.fd, 'utf8'), '原文');
-  closeSync(snapshot.fd);
+  assert.equal(snapshot, undefined);
   assert.equal(readFileSync(other.path, 'utf8'), 'private');
 });
 
@@ -242,6 +248,16 @@ test('user-question popups route only to the session owner and accept owner resu
   const alicePeer = makePeer(alice, false);
   const bobPeer = makePeer(bob, false);
   const rootOwnerPeer = makePeer(root, true);
+
+  const invoke = (peer, namespace, method, args) => gateway.prepareInvocation({ peer, namespace, method, args });
+  const otherAdmin = makePeer({ ...root, userId: 'root-2' }, true);
+  assert.equal((await invoke(rootOwnerPeer, 'futureSettings', 'configure')).peer, rootOwnerPeer);
+  assert.equal((await invoke(rootOwnerPeer, 'remoteAccess', 'follow')).peer.principal.kind, 'workfollow-user');
+  const readSession = { request: { address: { sessionId: 's-root' } } };
+  assert.equal((await invoke(rootOwnerPeer, 'session', 'page', readSession)).peer.principal.id, 'root-1');
+  await assert.rejects(invoke(otherAdmin, 'session', 'page', readSession), { code: 'remote-access/denied' });
+  await assert.rejects(invoke(otherAdmin, 'workspaceFiles', 'read', { workspaceFileScopeId: 's-root', path: 'a.txt' }),
+    { code: 'remote-access/denied' });
 
   // Open $events streams for alice, bob and root.
   const openReady = async (peer) => {
@@ -332,18 +348,24 @@ test('remoteAccess snapshots preserve session/create for allowed users and works
   process.env.DSH_HOME = dir;
 
   let policy;
+  const routes = new Map();
+  const invalidated = [];
+  let refresh;
+  const endpoints = [];
   let httpHook;
   const disposers = [];
   const wsList = [{ id: 'ws-master', path: ws, label: 'MASTER', sessionIds: [] }];
   await apply({
     workspaceRegistry: { list: () => wsList, create: async () => wsList[0] },
-    remoteAccess: { registerPolicy: (_kind, p) => { policy = p; return () => {}; }, invalidate() {}, snapshotFor: () => ({}) },
+    remoteAccess: { registerPolicy: (_kind, p) => { policy = p; return () => {}; }, invalidate(principal) { invalidated.push(principal.id); }, snapshotFor: () => ({}) },
     connection: { createPeer: ({ principal }) => ({ principal }) },
     sessions: { enter() {}, list: () => [] },
     agents: { get: () => undefined, list: () => [] },
-    webServer: { collectIndexInjections: () => [], register: () => () => {} },
+    webServer: { collectIndexInjections: () => [], register: def => { routes.set(def.path, def.handler); return () => {}; } },
     on: (name, fn) => { if (name === 'webserver/request') httpHook = fn; return () => {}; },
-    inject() {},
+    inject([key], init) {
+      if (key === 'typert') init({ typert: { local: { list: () => endpoints, subscribe: fn => { refresh = fn; } } } });
+    },
     get: () => undefined,
     effect: (fn) => { disposers.push(fn()); },
   });
@@ -355,6 +377,7 @@ test('remoteAccess snapshots preserve session/create for allowed users and works
     async () => {},
   );
   await auth('alice', 'USER', 'MASTER');
+  await auth('new-member', 'USER', 'master');
   await auth('empty', 'USER', '');
   await auth('root-1', 'ROOT', '');
 
@@ -372,6 +395,8 @@ test('remoteAccess snapshots preserve session/create for allowed users and works
   assert(snapshotActions('alice', { kind: 'global' }).has('session/create'));
   assert(snapshotActions('alice', { kind: 'global' }).has('llm/listConfigurableProviders'));
   assert(snapshotActions('alice', { kind: 'workspace', id: 'ws-master' }).has('session/create'));
+  assert(snapshotActions('new-member', { kind: 'workspace', id: 'ws-master' }).has('session/create'));
+  assert(snapshotActions('new-member', { kind: 'global' }).has('session/create'));
   assert(!snapshotActions('alice', { kind: 'global' }).has('workspace/create'));
   assert(!snapshotActions('alice', { kind: 'global' }).has('directoryPicker/pick'));
   assert(!snapshotActions('alice', { kind: 'global' }).has('settings/openSettingsDocument'));
@@ -412,7 +437,181 @@ test('remoteAccess snapshots preserve session/create for allowed users and works
     }
   }
 
+  endpoints.push({ namespace: 'futureSettings', method: 'open' },
+    { namespace: 'futurePlugin', method: 'lookup', parameters: [{ name: 'sessionId' }] });
+  refresh();
+  assert.deepEqual(invalidated, ['root-1']);
+  assert(snapshotActions('root-1', { kind: 'global' }).has('futureSettings/open'));
+  assert(!snapshotActions('root-1', { kind: 'global' }).has('futurePlugin/lookup'));
+  assert(!snapshotActions('alice', { kind: 'global' }).has('futureSettings/open'));
+  endpoints.length = 0;
+  refresh();
+  assert(!snapshotActions('root-1', { kind: 'global' }).has('futureSettings/open'));
+
+  const inspect = (role, codes) => {
+    let status, body;
+    routes.get('/internal/workfollow/access-inspect')({
+      method: 'GET', url: '/internal/workfollow/access-inspect?user_id=alice&allowed_envs=' + codes,
+      headers: { 'x-wf-internal-token': '12345678901234567890', 'x-wf-user-id': 'inspector', 'x-wf-user-role': role },
+    }, { writeHead(value) { status = value; return this; }, end(value) { body = value && JSON.parse(value); } });
+    return { status, body };
+  };
+  assert.equal(inspect('USER', 'MASTER').status, 403);
+  const checked = inspect('ROOT', 'master,UNKNOWN').body;
+  assert.deepEqual(checked.workspaces[0], { env_code: 'master', workspace_id: 'ws-master', path_exists: true });
+  assert(checked.reasons.some(reason => reason.includes('UNKNOWN')));
+  assert(inspect('ROOT', '').body.reasons.includes('未加入授权团队'));
   const aliceGlobal = policy.bindings({ kind: 'workfollow-user', id: 'alice' }).find((b) => b.resource.kind === 'global');
   assert.equal(aliceGlobal.condition({ action: 'session/create', resource: { kind: 'global' }, args: { request: { cwd: '/etc' } } }).kind, 'deny');
   assert.equal(aliceGlobal.condition({ action: 'session/create', resource: { kind: 'global' }, args: { request: { workspaceId: 'ws-master' } } }).kind, 'allow');
+});
+
+test('personal download links use absolute publicOrigin and fileFence resolves own workspace paths cleanly', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'wf-download-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ws = join(dir, 'MASTER');
+  mkdirSync(ws);
+
+  const workspaces = createUserWorkspaces(dir);
+  const files = createUserFiles(dir, { publicOrigin: 'http://12.99.57.109:8123' });
+  const saved = workspaces.write('alice', '报告/评审报告.md', '# ok');
+  workspaces.write('bob', '报告/秘密.md', '# secret');
+
+  const link = files.share('alice', '报告/评审报告.md');
+  assert.match(link.url, /^http:\/\/12\.99\.57\.109:8123\/api\/dsh\/user-files\/share-[a-f0-9-]+\/%E8%AF%84%E5%AE%A1%E6%8A%A5%E5%91%8A\.md$/);
+
+  const fence = createFileFence({
+    environments: { MASTER: { code: 'MASTER', path: ws } },
+    skillDirs: [],
+    home: dir,
+    stateDir: dir,
+    configPath: join(dir, 'bridge.json'),
+  });
+  const alice = { userId: 'alice', envCode: 'MASTER', isScheduled: false };
+  const bob = { userId: 'bob', envCode: 'MASTER', isScheduled: false };
+
+  // Owner can access both absolute and relative paths under own user-workspaces,
+  // including when DSH client joins a relative personal path onto the workspace cwd.
+  assert.equal(fence.resolveRead(alice, saved.path), realpathSync.native(saved.path));
+  assert.equal(fence.resolveRead(alice, '报告/评审报告.md'), realpathSync.native(saved.path));
+  assert.equal(fence.resolveRead(alice, join(ws, '报告/评审报告.md')), realpathSync.native(saved.path));
+  // Owner can also resolve without envCode (e.g., /api/file after 302 redirect drops sessionId).
+  assert.equal(fence.resolveRead({ userId: 'alice', isScheduled: false }, saved.path), realpathSync.native(saved.path));
+  // Path traversal and other users' files remain blocked.
+  assert.equal(fence.resolveRead(alice, '../bob/报告/秘密.md'), undefined);
+  assert.equal(fence.resolveRead(bob, saved.path), undefined);
+  assert.equal(fence.resolveRead(bob, '报告/评审报告.md'), undefined);
+  assert.equal(fence.resolveRead(bob, join(ws, '报告/评审报告.md')), undefined);
+
+  // wf_save_user_file returns both absolute file_path (for DSH preview/present) and absolute download url.
+  let saveTool;
+  const disposeSave = registerUserFileTool(
+    { tools: { register: (def) => { saveTool = def; return () => {}; } } },
+    files,
+    () => alice,
+    workspaces,
+  );
+  t.after(() => disposeSave());
+  const toolOut = await saveTool.execute({ filename: '预览测试.md', content: '# preview', overwrite: true }, { agent: { session: { id: 'sess-1' } } });
+  assert.equal(toolOut.path, '报告/预览测试.md');
+  assert.equal(realpathSync.native(toolOut.file_path), realpathSync.native(join(dir, 'user-workspaces/alice/报告/预览测试.md')));
+  assert.match(toolOut.url, /^http:\/\/12\.99\.57\.109:8123\/api\/dsh\/user-files\/share-/);
+});
+
+test('fileFence allows reading own uploaded chat attachments while blocking other users and directory listings', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'wf-attach-fence-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const home = join(dir, '.dsh-home');
+  const ws = join(dir, 'MASTER');
+  mkdirSync(ws, { recursive: true });
+
+  const shaAlice = 'a'.repeat(64);
+  const shaBob = 'b'.repeat(64);
+  const aliceFileDir = join(home, 'attachments', 'v1', 'files', 'aa', shaAlice);
+  const bobFileDir = join(home, 'attachments', 'v1', 'files', 'bb', shaBob);
+  const aliceObjDir = join(home, 'attachments', 'v1', 'objects', 'aa');
+  const fileObjDir = join(home, 'attachments', 'v1', 'file-objects', 'aa');
+  for (const d of [aliceFileDir, bobFileDir, aliceObjDir, fileObjDir]) mkdirSync(d, { recursive: true });
+
+  const aliceFile = join(aliceFileDir, '蔚能设计.txt');
+  const bobFile = join(bobFileDir, '他人文档.txt');
+  const aliceObj = join(aliceObjDir, shaAlice);
+  const rawFileObj = join(fileObjDir, shaAlice);
+  const secretFile = join(home, 'workfollow-attachment-owners.json');
+  writeFileSync(aliceFile, 'alice doc');
+  writeFileSync(bobFile, 'bob doc');
+  writeFileSync(aliceObj, 'alice img');
+  writeFileSync(rawFileObj, 'raw obj');
+  writeFileSync(secretFile, '{}');
+  const symlinkEscape = join(aliceFileDir, 'escape.txt');
+  symlinkSync(bobFile, symlinkEscape);
+
+  const owned = new Map([
+    [`sha256:${shaAlice}`, ['alice']],
+    [`sha256:${shaBob}`, ['bob']],
+  ]);
+  const fence = createFileFence({
+    environments: { MASTER: { code: 'MASTER', path: ws } },
+    skillDirs: [],
+    home,
+    stateDir: home,
+    configPath: join(dir, 'bridge.json'),
+    readAttachment: (userId, attachmentId) => owned.get(attachmentId)?.includes(userId) === true,
+  });
+
+  const alice = { userId: 'alice', envCode: 'MASTER', isScheduled: false };
+  const bob = { userId: 'bob', envCode: 'MASTER', isScheduled: false };
+
+  // Owner can read own uploaded file & image attachments.
+  assert.equal(fence.resolveRead(alice, aliceFile), realpathSync.native(aliceFile));
+  assert.equal(fence.resolveRead(alice, aliceObj), realpathSync.native(aliceObj));
+  // Cross-user access, symlinks, internal file-objects, metadata files, directories, and scheduled runs are blocked.
+  assert.equal(fence.resolveRead(alice, bobFile), undefined);
+  assert.equal(fence.resolveRead(bob, aliceFile), undefined);
+  assert.equal(fence.resolveRead(alice, symlinkEscape), undefined);
+  assert.equal(fence.resolveRead(alice, rawFileObj), undefined);
+  assert.equal(fence.resolveRead(alice, secretFile), undefined);
+  assert.equal(fence.resolveRead(alice, aliceFileDir), undefined);
+  assert.equal(fence.resolveRead(alice, join(home, 'attachments', 'v1', 'files')), undefined);
+  assert.equal(fence.resolveRead({ ...alice, isScheduled: true }, aliceFile), undefined);
+});
+
+test('explicit config and user data below checkout stay out of public reads and search', t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'workfollow-partitions-')));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const home = join(root, 'private');
+  const configDir = join(root, 'config');
+  const userDataDir = join(root, 'people');
+  for (const dir of [home, configDir]) mkdirSync(dir);
+  writeFileSync(join(configDir, 'private.txt'), 'fixture');
+  const files = createUserWorkspaces(home, { userDataDir });
+  const mine = files.write('a', 'mine.md', 'test').path;
+  const fence = createFileFence({ home, configDir, userDataDir, configPath: join(configDir, 'bridge.json'),
+    environments: { MASTER: { code: 'MASTER', path: root } } });
+  assert.equal(fence.resolveRead({ userId: 'a', envCode: 'MASTER' }, 'mine.md'), mine);
+  const preview = openPreview(mine);
+  assert.equal(readFileSync(preview.fd, 'utf8'), 'test');
+  closeSync(preview.fd);
+  assert.equal(preview.type, 'text/plain; charset=utf-8');
+  assert.equal(openPreview(mine, 2), undefined);
+  const links = createUserFiles(home, { workspaces: files });
+  const id = links.share('a', 'mine.md').url.split('/').at(-2);
+  const shared = links.openShared(id, 'mine.md');
+  assert.equal(readFileSync(shared.fd, 'utf8'), 'test');
+  closeSync(shared.fd);
+  files.rename('a', 'mine.md', 'new.md');
+  assert(!links.openShared(id, 'mine.md'));
+  assert(!fence.resolveRead({ userId: 'b', envCode: 'MASTER' }, join(userDataDir, 'a', 'new.md')));
+  assert(!fence.resolveRead({ userId: 'a', envCode: 'MASTER' }, 'config/private.txt'));
+  assert(fence.searchExclusions(root).includes('--glob=!/config/**'));
+  assert(fence.searchExclusions(root).includes('--glob=!/people/**'));
+});
+
+test('denial audit includes the decision but no raw path, query or full account id', async t => {
+  const { logAuthzDeny } = await import('../workfollow-authz.mjs');
+  const output = [];
+  t.mock.method(console, 'warn', line => output.push(line));
+  logAuthzDeny({ layer: 'file', userId: 'abc123456789', role: 'NORMAL', action: 'read',
+    target: 'D:/data/attachments/private.txt?key=secret', reason: 'attachment-not-owned' });
+  assert.deepEqual(output, ['[workfollow-dsh-bridge] [authz-deny] layer=file user=abc12345 role=NORMAL action=read target=attachments/... reason=attachment-not-owned']);
 });

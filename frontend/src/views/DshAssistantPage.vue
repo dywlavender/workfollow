@@ -7,6 +7,7 @@ import {
   NDrawer,
   NDrawerContent,
   NEmpty,
+  NInput,
   NInputNumber,
   NTag,
   useMessage,
@@ -14,7 +15,7 @@ import {
 import { computed, reactive, ref, watch } from 'vue'
 
 import DshFilesDrawer from '@/components/DshFilesDrawer.vue'
-import { dshPoolLoad, type DshTeamGrant, useDshAssistantStore, type DshGrantsResponse } from '@/stores/dshAssistant'
+import { dshPoolLoad, type DshTeamGrant, type DshAccessResult, useDshAssistantStore, type DshGrantsResponse } from '@/stores/dshAssistant'
 
 const props = withDefaults(defineProps<{ visible?: boolean }>(), { visible: true })
 const dsh = useDshAssistantStore()
@@ -31,18 +32,21 @@ const limitsForm = reactive({
   admin_reserved_concurrent: 1,
   max_per_user: 1,
   max_queue_size: 10,
-  queue_wait_timeout_seconds: 120,
+  queue_wait_timeout_seconds: 600,
 })
 
 const isEnabled = computed(() => Boolean(dsh.status?.enabled))
 const isOnline = computed(() => Boolean(dsh.status?.online))
 const isAdmin = computed(() => Boolean(dsh.status?.is_admin))
 const allowedEnvs = computed(() => dsh.status?.allowed_envs ?? [])
+const hasAllowedEnvs = computed(() => isAdmin.value || allowedEnvs.value.length > 0)
 // A failed load probe says nothing about an already connected Harness tab.
-const showFrame = computed<boolean>((alreadyOpen) => isEnabled.value && (isOnline.value || alreadyOpen === true))
-const accessKey = computed(() => isAdmin.value ? 'root' : JSON.stringify(
-  [allowedEnvs.value, dsh.status?.log_envs, dsh.status?.database_envs].map(items => [...(items ?? [])].sort()),
-))
+// Never mount the DSH iframe for an ordinary user with zero authorized workspaces,
+// otherwise DSH shows an unclickable "选择工作区" button.
+const showFrame = computed<boolean>(
+  (alreadyOpen) => isEnabled.value && hasAllowedEnvs.value && (isOnline.value || alreadyOpen === true),
+)
+const accessKey = computed(() => isAdmin.value ? 'root' : JSON.stringify([...allowedEnvs.value].sort()))
 const loadSummary = computed(() => {
   const limits = dsh.status?.limits
   const load = dsh.status?.load
@@ -95,22 +99,48 @@ async function onSaveLimits() {
   }
 }
 
-const permissions = [
-  { key: 'environments', label: '代码' },
-  { key: 'log_envs', label: '日志' },
-  { key: 'database_envs', label: '数据库' },
-] as const
+const query = ref('')
+const checking = ref(false)
+const checkError = ref('')
+const members = ref<DshAccessResult[]>()
+let checkId = 0
 
-async function updateGrant(team: DshTeamGrant, env: string, key: typeof permissions[number]['key'], checked: boolean) {
-  const teamId = team.team_id
-  const next = { ...team, [key]: checked ? [...team[key], env] : team[key].filter(code => code !== env) }
-  if (key === 'environments' && !checked) {
-    next.log_envs = team.log_envs.filter(code => code !== env)
-    next.database_envs = team.database_envs.filter(code => code !== env)
+function clearCheck() {
+  checkId++
+  members.value = undefined
+  checkError.value = ''
+  checking.value = false
+}
+watch(query, clearCheck)
+watch(drawerOpen, (open) => {
+  if (!open) {
+    query.value = ''
+    clearCheck()
   }
+})
+
+async function diagnose() {
+  if (!query.value.trim() || checking.value || !isAdmin.value) return
+  clearCheck()
+  const id = checkId
+  checking.value = true
+  try {
+    const result = await dsh.checkAccess(query.value)
+    if (checkId === id) members.value = result
+  } catch {
+    if (checkId === id) checkError.value = '诊断失败，请稍后重试'
+  } finally {
+    if (checkId === id) checking.value = false
+  }
+}
+
+async function updateGrant(team: DshTeamGrant, env: string, checked: boolean) {
+  const teamId = team.team_id
+  const next = { ...team, environments: checked ? [...team.environments, env] : team.environments.filter(code => code !== env) }
   savingTeamId.value = teamId
   try {
     const updated = await dsh.saveTeamGrants(next)
+    clearCheck()
     if (grantsData.value) {
       grantsData.value = {
         ...grantsData.value,
@@ -141,7 +171,7 @@ watch(isAdmin, (admin) => {
     <header v-if="isEnabled" class="dsh-topbar">
       <div class="dsh-topbar-left">
         <span class="dsh-title">代码助手</span>
-        <span v-if="!isAdmin" class="dsh-hint" title="可读写个人文件，代码环境仅可查看">个人工作区</span>
+        <span v-if="!isAdmin && hasAllowedEnvs" class="dsh-hint" title="可读写个人文件，代码环境仅可查看">个人工作区</span>
         <span v-if="allowedEnvs.length" class="dsh-envs">
           <NTag v-for="env in allowedEnvs" :key="env" size="small" :bordered="false">
             {{ env }}
@@ -179,6 +209,13 @@ watch(isAdmin, (admin) => {
     <div v-else-if="dsh.status?.enabled === false" class="dsh-empty-wrap">
       <NEmpty description="代码助手未启用，请在服务端配置 WORKFOLLOW_DSH_WEB_URL" />
     </div>
+    <div v-else-if="isOnline && !hasAllowedEnvs" class="dsh-empty-wrap">
+      <NEmpty description="当前账号尚未分配可用工作区，请联系系统管理员将你加入已授权团队，或在「助手管理」中为所在团队开放对应环境。">
+        <template #extra>
+          <NButton size="small" type="primary" :loading="dsh.loading" @click="dsh.refresh()">刷新权限</NButton>
+        </template>
+      </NEmpty>
+    </div>
 
     <div v-else class="dsh-empty-wrap">
       <NEmpty description="DeepSeek Harness 服务暂不可用，请确认目标机 dsh web 已启动">
@@ -188,7 +225,7 @@ watch(isAdmin, (admin) => {
       </NEmpty>
     </div>
 
-    <DshFilesDrawer v-model:open="filesOpen" />
+    <DshFilesDrawer v-model:open="filesOpen" :can-manage="hasAllowedEnvs" />
     <NDrawer v-model:show="drawerOpen" width="min(480px, 100vw)" placement="right">
       <NDrawerContent title="代码助手管理" closable>
         <div v-if="drawerLoading" class="dsh-drawer-empty">加载中…</div>
@@ -218,7 +255,7 @@ watch(isAdmin, (admin) => {
               </label>
               <label class="dsh-field">
                 <span>排队等待超时（秒）</span>
-                <NInputNumber v-model:value="limitsForm.queue_wait_timeout_seconds" :min="5" :max="600" size="small" />
+                <NInputNumber v-model:value="limitsForm.queue_wait_timeout_seconds" :min="5" :max="3600" size="small" />
               </label>
             </div>
             <div class="dsh-section-footer">
@@ -234,37 +271,56 @@ watch(isAdmin, (admin) => {
           <section class="dsh-section">
             <h3 class="dsh-section-title">团队环境访问权限</h3>
             <p class="dsh-drawer-note">
-              先勾选代码，再按需开放日志和数据库。取消代码权限会同时撤销该团队在此环境的两项查询权限。多团队成员的权限取并集。
+              授权后，该团队成员即可使用代码只读问答、分支查询、只读日志检索、只读查库与个人文件。多团队成员的权限取并集。
             </p>
 
             <div v-if="!grantsData || grantsData.teams.length === 0" class="dsh-drawer-empty">
               暂无活跃团队，请先在「设置 → 团队」中创建团队。
             </div>
             <div v-else class="dsh-team-list">
-              <div v-for="team in grantsData.teams" :key="team.team_id" class="dsh-team-card">
-                <div class="dsh-team-name">{{ team.team_name }}</div>
-                <table class="grant-grid">
-                  <thead>
-                    <tr>
-                      <th scope="col">环境</th>
-                      <th v-for="item in permissions" :key="item.key" scope="col">{{ item.label }}</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    <tr v-for="env in grantsData.environments" :key="env">
-                      <th scope="row">{{ env }}</th>
-                      <td v-for="item in permissions" :key="item.key">
-                        <NCheckbox
-                          :aria-label="[team.team_name, env, item.label].join(' ')"
-                          :checked="team[item.key]?.includes(env) ?? false"
-                          :disabled="!!savingTeamId || (item.key !== 'environments' && !team.environments.includes(env))"
-                          @update:checked="checked => updateGrant(team, env, item.key, checked)"
-                        />
-                      </td>
-                    </tr>
-                  </tbody>
-                </table>
+              <div v-for="team in grantsData.teams" :key="team.team_id" class="grant-row">
+                <span>{{ team.team_name }}</span>
+                <NCheckbox
+                  v-for="env in grantsData.environments" :key="env"
+                  :aria-label="[team.team_name, env].join(' ')"
+                  :checked="team.environments.includes(env)"
+                  :disabled="!!savingTeamId"
+                  @update:checked="checked => updateGrant(team, env, checked)"
+                >{{ env }}</NCheckbox>
               </div>
+            </div>
+          </section>
+
+          <NDivider />
+
+          <section class="dsh-section">
+            <h3 class="dsh-section-title">成员权限诊断</h3>
+            <form class="check-form" @submit.prevent="diagnose">
+              <NInput v-model:value="query" clearable :maxlength="100" placeholder="输入用户名或姓名" :input-props="{ 'aria-label': '用户名或姓名' }" />
+              <NButton attr-type="submit" :disabled="!query.trim()" :loading="checking">诊断</NButton>
+            </form>
+            <div aria-live="polite" class="dsh-team-list">
+              <p v-if="checkError" role="alert">{{ checkError }}</p>
+              <p v-if="members?.length === 0">没有匹配的成员</p>
+              <article v-for="member in members" :key="member.user_id" class="dsh-team-card">
+                <strong>{{ member.nickname || member.username }}</strong>
+                <span v-if="member.nickname && member.nickname !== member.username">（{{ member.username }}）</span>
+                · {{ member.role === 'ROOT' ? '系统管理员' : '普通成员' }} · {{ member.status === 'ACTIVE' ? '正常' : '已停用' }}
+                <div v-if="!member.teams.length">未加入活跃团队</div>
+                <div v-for="team in member.teams" :key="team.team_id">
+                  {{ team.team_name }} · {{ team.environments.join('、') || '未授权' }}
+                </div>
+                <div>授权环境 · {{ member.allowed_envs.join('、') || '无' }}</div>
+                <template v-if="member.bridge">
+                  <div v-for="ws in member.bridge.workspaces" :key="ws.env_code">
+                    {{ ws.env_code }} · {{ ws.workspace_id || '未注册' }} · {{ ws.path_exists ? '目录存在' : '目录不可用' }}
+                  </div>
+                  <strong>{{ member.bridge.can_create_session ? '可创建会话' : '无法创建会话' }}</strong>
+                  · {{ member.bridge.tool_source === 'session' ? '当前会话工具' : '策略允许工具' }} {{ member.bridge.tool_count }} 个
+                  <div v-for="reason in member.bridge.reasons" :key="reason">{{ reason }}</div>
+                </template>
+                <div v-else>桥接未响应或版本过旧，无法确认会话和工具状态。</div>
+              </article>
             </div>
           </section>
         </template>
@@ -396,26 +452,20 @@ watch(isAdmin, (admin) => {
   border: 1px solid var(--color-border-subtle);
   border-radius: var(--radius-md);
   background: var(--color-bg-subtle);
+  overflow-wrap: anywhere;
+  line-height: 1.8;
 }
 
-.dsh-team-name {
-  margin-bottom: var(--space-2);
-  font-size: var(--font-size-label);
-  font-weight: var(--font-weight-medium);
-  color: var(--color-text-primary);
+.grant-row, .check-form {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
 }
-.grant-grid {
-  width: 100%;
-  table-layout: fixed;
-  border-collapse: collapse;
-  font-size: var(--font-size-caption);
-  color: var(--color-text-secondary);
-}
-.grant-grid th, .grant-grid td {
+.grant-row {
+  flex-wrap: wrap;
   padding-block: var(--space-2);
-  font-weight: var(--font-weight-medium);
-  text-align: center;
+  border-bottom: 1px solid var(--color-border-subtle);
 }
-.grant-grid th:first-child { text-align: left; overflow-wrap: anywhere; }
-.grant-grid tbody tr { border-top: 1px solid var(--color-border-subtle); }
+.grant-row span { flex: 1; overflow-wrap: anywhere; }
+.check-form { margin-bottom: var(--space-3); }
 </style>

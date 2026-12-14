@@ -1,23 +1,6 @@
 import { basename, dirname, isAbsolute, resolve } from 'node:path';
 
-export const ROOT_ACTIONS = Object.freeze([
-  'settings/describe', 'settings/update', 'settings/replace', 'settings/mutate', 'settings/openSettingsDocument',
-  'credentials/describe', 'credentials/set', 'credentials/unset',
-  'llm/listConfigurableProviders', 'llm/listProviders', 'llm/discoverModels',
-  'web/listProviders',
-  'mcpManager/watch', 'mcpManager/probe', 'mcpManager/restart',
-  'connectors/watchServers', 'connectors/saveServer', 'connectors/removeServer', 'connectors/setServerEnabled',
-  'connectorAccounts/watch', 'connectorAccounts/start', 'connectorAccounts/cancel',
-  'pluginEvents/follow', 'pluginInventory/list',
-  'directoryPicker/pick', 'directoryPicker/list', 'directoryPicker/createDirectory',
-  'workspace/create', 'workspace/rename', 'workspace/delete', 'workspace/insertBefore', 'workspace/initializeDefault',
-  'schedule/deliveryLimits', 'schedule/create', 'schedule/list', 'schedule/catalog',
-  'schedule/view', 'schedule/history', 'schedule/run', 'schedule/deleteInactive', 'schedule/edit',
-  'readAloud/follow', 'readAloud/configure', 'readAloud/plan', 'readAloud/sample', 'readAloud/synthesize',
-  'speech/catalog', 'speech/follow', 'speech/configure', 'speech/prepare', 'speech/transcribe', 'speech/cancelPreparation',
-  'cotTranslation/limits', 'cotTranslation/translate',
-  'officeKit/generation', 'officeKit/render', 'officePreview/availability', 'officePreview/events',
-]);
+import { isPrivacyScoped, logAuthzDeny } from './workfollow-authz.mjs';
 
 export const SCHEDULE_USER = '__schedule__';
 export const SCHEDULE_HISTORY_ACTIONS = Object.freeze(['session/inspect', 'session/state', 'session/page', 'session/follow']);
@@ -32,7 +15,8 @@ export function canAccessSession(actor, record, action) {
   return record.userId === actor.userId && (actor.isOwner || actor.allowedEnvs.has(record.envCode));
 }
 
-function denied(action, reason) {
+function denied(actor, action, reason) {
+  logAuthzDeny({ ...actor, layer: reason === 'file-scope' ? 'file' : 'rpc', action, reason });
   // DSH's remoteErrorOf uses this structural marker across module copies.
   return Object.assign(new Error('当前账号无权执行此操作。'), {
     isDSHRemoteError: true, code: 'remote-access/denied', details: { action, reason },
@@ -102,7 +86,7 @@ function parseEventResultPayload(payload) {
 // The real admin peer still owns the page and vetted management calls. All
 // other work uses the scoped peer so DSH also filters list and stream results.
 export function protectGateway(gateway, {
-  actorForPeer, scopedPeer, requestContext, owners, readAttachment, fileFence, acquire, onWorkspaceChanged,
+  actorForPeer, scopedPeer, scopedAction, requestContext, owners, readAttachment, fileFence, branchBlocked, acquire, onWorkspaceChanged,
 }) {
   const { prepareInvocation, dispatchRpc, openWireStream, claimsEndpoint, startRemoteEvent } = gateway;
   if ([prepareInvocation, dispatchRpc, openWireStream, claimsEndpoint].some((method) => typeof method !== 'function')) {
@@ -156,20 +140,24 @@ export function protectGateway(gateway, {
     const actor = actorForPeer(request.peer);
     if (!actor) return prepareInvocation.call(this, request, control);
     const action = `${request.namespace}/${request.method}`;
-    if (actor.isOwner && ROOT_ACTIONS.includes(action)) return prepareInvocation.call(this, request, control);
+    if (actor.isOwner && !isPrivacyScoped(request.namespace, request.method) && !scopedAction?.(action)) {
+      return prepareInvocation.call(this, request, control);
+    }
 
     let args = request.args;
     let fileTarget;
-    if (request.namespace === 'commands' && !canAccessSession(actor, owners.get(args?.agentId), action)) {
-      throw denied(action, 'session-owner');
+    const targetId = args?.workspaceFileScopeId ?? args?.agentId ?? args?.sessionId ??
+      args?.request?.sessionId ?? args?.request?.address?.sessionId;
+    if ((targetId || request.namespace === 'commands') && !canAccessSession(actor, owners.get(targetId), action)) {
+      throw denied(actor, action, 'session-owner');
     }
     if (action === 'commands/execute' && !actor.isOwner && /^\s*\/permission(?:\s|$)/u.test(args?.line)) {
-      throw denied(action, 'admin-permission-command');
+      throw denied(actor, action, 'admin-permission-command');
     }
     const beforeSessionId = args?.request?.beforeSessionId;
     if (action === 'workspace/insertSessionBefore' && beforeSessionId !== undefined &&
         !canAccessSession(actor, owners.get(beforeSessionId), action)) {
-      throw denied(action, 'session-owner');
+      throw denied(actor, action, 'session-owner');
     }
     const addressedSession = args?.request?.address?.sessionId;
     if (addressedSession && owners.get(addressedSession)?.isScheduled && action === 'session/follow') {
@@ -177,23 +165,28 @@ export function protectGateway(gateway, {
     }
     if (action === 'session/attachment') {
       if (!readAttachment(actor.userId, args?.request?.attachment?.attachmentId)) {
-        throw denied(action, 'attachment-owner');
+        throw denied(actor, action, 'attachment-owner');
       }
     }
-    if (request.namespace === 'workspaceFiles') {
+    if (request.namespace === 'workspaceFiles' || action === 'officeKit/render') {
       const record = owners.get(args?.workspaceFileScopeId);
-      if (!canAccessSession(actor, record, action)) throw denied(action, 'session-owner');
-      if (action !== 'workspaceFiles/search') {
+      if (!canAccessSession(actor, record, action)) throw denied(actor, action, 'session-owner');
+      if (action === 'workspaceFiles/search') {
+        if (!fileFence.resolveRead(record, '.')) throw denied(actor, action, 'file-scope');
+      } else {
         const { path, options } = args;
         const baseFile = options?.baseFile;
         let base;
         if (baseFile !== undefined) {
           const allowedBase = fileFence.resolveRead(record, baseFile);
-          if (!allowedBase || typeof path !== 'string' || isAbsolute(path)) throw denied(action, 'file-scope');
+          if (!allowedBase || typeof path !== 'string' || isAbsolute(path)) throw denied(actor, action, 'file-scope');
           base = dirname(allowedBase);
         }
         fileTarget = fileFence.readTarget(record, path, base);
-        if (!fileTarget) throw denied(action, 'file-scope');
+        if (!fileTarget) throw denied(actor, action, 'file-scope');
+        if (action !== 'workspaceFiles/list' && branchBlocked?.(args.workspaceFileScopeId, fileTarget)) {
+          throw denied(actor, action, 'branch-bound');
+        }
         args = { ...args, path: fileTarget.path };
         if (baseFile !== undefined) {
           const { baseFile: _, ...remaining } = options;
@@ -201,7 +194,21 @@ export function protectGateway(gateway, {
         }
       }
     }
-    const prepared = await prepareInvocation.call(this, { ...request, args, peer: scopedPeer(actor) }, control);
+    let prepared;
+    try {
+      prepared = await prepareInvocation.call(this, { ...request, args, peer: scopedPeer(actor) }, control);
+    } catch (error) {
+      if (error?.code === 'remote-access/denied') logAuthzDeny({ ...actor, layer: 'rpc', action, reason: 'remote-access' });
+      throw error;
+    }
+    if (action === 'workspaceFiles/search') {
+      const { method } = prepared;
+      const record = owners.get(args.workspaceFileScopeId);
+      prepared.method = async function (...parameters) {
+        const result = await method.apply(this, parameters);
+        return { ...result, matches: result.matches.filter(({ path }) => fileFence.resolveRead(record, path)) };
+      };
+    }
     if (fileTarget && (action === 'workspaceFiles/list' || action === 'workspaceFiles/changes')) {
       prepared.args[0] = { ...prepared.args[0], workspaceRoot: fileTarget.root };
       if (action === 'workspaceFiles/list') {
@@ -218,21 +225,21 @@ export function protectGateway(gateway, {
 
   gateway.dispatchRpc = async function (action, payload, signal, peer) {
     const actor = actorForPeer(peer);
-    if (!actor) return failure(denied(action, 'workfollow-peer'));
+    if (!actor) return failure(denied(actor, action, 'workfollow-peer'));
     if (action === '$events/result') {
       const parsed = parseEventResultPayload(payload);
-      if (!parsed) return failure(denied(action, 'invalid-event-result'));
+      if (!parsed) return failure(denied(actor, action, 'invalid-event-result'));
       const client = gateway.remoteEventClients?.get(parsed.clientId);
       if (!client || actorForPeer(client.peer)?.userId !== actor.userId) {
-        return failure(denied(action, 'event-client-owner'));
+        return failure(denied(actor, action, 'event-client-owner'));
       }
       const pending = gateway.pendingRemoteEvents?.get(parsed.eventId);
       if (pending) {
         if (!pending.deliveries?.has(client) || !canAnswerWaterfall(actor, pending)) {
-          return failure(denied(action, 'session-owner'));
+          return failure(denied(actor, action, 'session-owner'));
         }
         if (typeof gateway.receiveRemoteEventResult !== 'function') {
-          return failure(denied(action, 'host-events'));
+          return failure(denied(actor, action, 'host-events'));
         }
         gateway.receiveRemoteEventResult(client, parsed);
       }
@@ -240,7 +247,7 @@ export function protectGateway(gateway, {
     }
     if (action === 'session/inspect') {
       const sessionId = payload?.args?.request?.sessionId;
-      if (!canAccessSession(actor, owners.get(sessionId), action)) return failure(denied(action, 'session-owner'));
+      if (!canAccessSession(actor, owners.get(sessionId), action)) return failure(denied(actor, action, 'session-owner'));
       // The passive inspect RPC is named state in Alpha.3.
       action = 'session/state';
       payload = { args: { request: { sessionId } } };
@@ -249,7 +256,7 @@ export function protectGateway(gateway, {
     const record = owners.get(sessionId);
     let release;
     if (action === 'session/prompt') {
-      if (!canAccessSession(actor, record, action)) return failure(denied(action, 'session-owner'));
+      if (!canAccessSession(actor, record, action)) return failure(denied(actor, action, 'session-owner'));
       const slot = await acquire(record, sessionId, signal, () => actorForPeer(peer)?.role === 'ROOT');
       if (!slot.ok) return failure(slot.error);
       release = slot.release;
@@ -267,7 +274,7 @@ export function protectGateway(gateway, {
         const visible = (id) => canAccessSession(actor, owners.get(id), 'session/list');
         const field = WORKSPACE_SESSION_SETS.get(action);
         if (field) return { ...result, value: { ...result.value, [field]: result.value[field].filter(visible) } };
-        if (action === 'workspace/insertSessionBefore') {
+        if (action.startsWith('workspace/') && Array.isArray(result.value?.workspace?.sessionIds)) {
           const { workspace } = result.value;
           return { ...result, value: { ...result.value, workspace: { ...workspace, sessionIds: workspace.sessionIds.filter(visible) } } };
         }
@@ -280,7 +287,7 @@ export function protectGateway(gateway, {
 
   gateway.openWireStream = async function (action, payload, uplink, peer, ...rest) {
     const actor = actorForPeer(peer);
-    if (!actor) throw denied(action, 'workfollow-peer');
+    if (!actor) throw denied(actor, action, 'workfollow-peer');
     const eventPeer = action === '$events' ? scopedPeer(actor) : peer;
     const iterable = await requestContext.run({ ...actor, action }, () => openWireStream.call(this, action, payload, uplink, eventPeer, ...rest));
     if (action !== '$events') return iterable;

@@ -84,14 +84,16 @@ const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 
 const bridgeDir = process.argv[2];
-const batch = readFileSync(join(bridgeDir, 'start-dsh.bat'));
-if (!isAscii(batch)) {
-  console.error('start-dsh.bat 必须使用纯 ASCII 编码');
-  process.exitCode = 1;
+for (const batFile of ['start-dsh.bat', 'stop-dsh.bat']) {
+  const batch = readFileSync(join(bridgeDir, batFile));
+  if (!isAscii(batch)) {
+    console.error(`${batFile} 必须使用纯 ASCII 编码`);
+    process.exitCode = 1;
+  }
 }
 
 const bom = Buffer.from([0xef, 0xbb, 0xbf]);
-for (const psFile of ['start-dsh.ps1', 'install-dsh-task.ps1']) {
+for (const psFile of ['start-dsh.ps1', 'stop-dsh.ps1', 'install-dsh-task.ps1']) {
   const powershell = readFileSync(join(bridgeDir, psFile));
   if (!powershell.subarray(0, bom.length).equals(bom) || !isUtf8(powershell)) {
     console.error(`${psFile} 必须使用带 BOM 的 UTF-8 编码`);
@@ -236,8 +238,8 @@ copy_app() {
 copy_dsh_bridge() {
   local target="$1"
   tar -C "$ROOT_DIR/dsh-bridge" -cf - \
-    README.md UPGRADE-NOTES.md bridge.example.json start-dsh.sh start-dsh.ps1 start-dsh.bat install-dsh-task.ps1 \
-    workfollow-bridge.mjs workfollow-dsh-privacy.mjs workfollow-user-files.mjs workfollow-schedule-history.mjs \
+    README.md UPGRADE-NOTES.md bridge.example.json start-dsh.sh start-dsh.ps1 start-dsh.bat stop-dsh.ps1 stop-dsh.bat install-dsh-task.ps1 \
+    workfollow-bridge.mjs workfollow-authz.mjs workfollow-dsh-privacy.mjs workfollow-user-files.mjs workfollow-schedule-history.mjs \
     workfollow-concurrency.mjs workfollow-git-branch.mjs workfollow-diagnostics.mjs \
     workfollow-patrol-tools.mjs workfollow-team-reports.mjs workfollow-dsh.patch.yml \
     automation/README.md automation/automation.example.json \

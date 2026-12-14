@@ -19,6 +19,16 @@ describe('DSH pool availability', () => {
   beforeEach(() => setActivePinia(createPinia()))
   afterEach(() => { vi.restoreAllMocks() })
 
+  it('saves one grant per environment and queries effective member permissions', async () => {
+    const store = useDshAssistantStore()
+    const put = vi.spyOn(axios, 'put').mockResolvedValue({ data: {} })
+    await store.saveTeamGrants({ team_id: 'a', team_name: '研发', environments: ['MASTER'], log_envs: [], database_envs: [] })
+    expect(put).toHaveBeenCalledWith('/api/dsh/grants/a', { environments: ['MASTER'] }, { withCredentials: true })
+    const get = vi.spyOn(axios, 'get').mockResolvedValue({ data: { users: [{ username: 'test', bridge: null }] } })
+    expect(await store.checkAccess(' test ')).toEqual([{ username: 'test', bridge: null }])
+    expect(get).toHaveBeenCalledWith('/api/dsh/access-check', { params: { q: 'test' }, withCredentials: true })
+  })
+
   it('preserves the current account on a failed probe but clears it when access expires', async () => {
     const store = useDshAssistantStore()
     store.status = fixture(true)

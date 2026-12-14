@@ -9,10 +9,10 @@ from urllib.parse import quote, urlparse
 
 import httpx
 import websockets
-from fastapi import APIRouter, HTTPException, Request, Response, WebSocket, WebSocketDisconnect, status
+from fastapi import APIRouter, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect, status
 from fastapi.responses import RedirectResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import delete, select
+from sqlalchemy import delete, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
@@ -56,7 +56,7 @@ class UpdateConcurrencyLimitsPayload(BaseModel):
     admin_reserved_concurrent: int = Field(default=1, ge=0, le=10)
     max_per_user: int = Field(ge=1, le=10)
     max_queue_size: int = Field(ge=0, le=200)
-    queue_wait_timeout_seconds: int = Field(ge=5, le=600)
+    queue_wait_timeout_seconds: int = Field(ge=5, le=3600)
 
 
 def _require_enabled(settings: Settings) -> None:
@@ -113,15 +113,9 @@ def resolve_access(user: User, db: Session, settings: Settings) -> DshAccess:
 
 
 def _granted_access(rows, configured) -> DshAccess:
-    def ordered(codes):
-        granted = set(codes)
-        return tuple(env for env in configured if env in granted)
-
-    return DshAccess(
-        ordered(row.env_code for row in rows),
-        ordered(row.env_code for row in rows if row.allow_logs),
-        ordered(row.env_code for row in rows if row.allow_database),
-    )
+    granted = {row.env_code for row in rows}
+    codes = tuple(env for env in configured if env in granted)
+    return DshAccess(codes, codes, codes)
 
 
 def _build_bridge_headers(
@@ -318,7 +312,10 @@ async def personal_file(
     payload: PersonalFileAction, user: CurrentUser, db: DbSession, settings: CurrentSettings,
 ) -> Response:
     _require_enabled(settings)
-    headers = _build_bridge_headers({}, user, resolve_access(user, db, settings), settings)
+    access = resolve_access(user, db, settings)
+    if not access.code and user.system_role != SystemRole.ROOT and payload.action in {"rename", "share"}:
+        raise HTTPException(status_code=403, detail="尚未获准使用工作区")
+    headers = _build_bridge_headers({}, user, access, settings)
     try:
         async with httpx.AsyncClient(timeout=15, trust_env=False) as client:
             upstream = await client.post(
@@ -439,23 +436,80 @@ def update_team_grants(
 
     ordered = [code for code in settings.dsh_environments if code in set(payload.environments)]
     selected = set(ordered)
-    previous = db.scalars(select(DshTeamEnvironmentGrant).where(DshTeamEnvironmentGrant.team_id == team.id)).all()
-    existing = _granted_access(previous, ordered)
-    # Code-only updates from older clients keep the grants of retained environments.
-    logs = set(payload.log_envs if payload.log_envs is not None else existing.logs)
-    database = set(payload.database_envs if payload.database_envs is not None else existing.database)
-    if (logs | database) - selected:
+    # Accept legacy clients. A selected environment now always includes both diagnostics.
+    if (set(payload.log_envs or []) | set(payload.database_envs or [])) - selected:
         raise HTTPException(status_code=400, detail="请先授权对应的代码环境")
     db.execute(delete(DshTeamEnvironmentGrant).where(DshTeamEnvironmentGrant.team_id == team.id))
     for env_code in ordered:
         db.add(DshTeamEnvironmentGrant(
             team_id=team.id, env_code=env_code, created_by=user.id,
-            allow_logs=env_code in logs, allow_database=env_code in database,
+            allow_logs=True, allow_database=True,
         ))
     db.commit()
-    return _team_grant(team, DshAccess(
-        tuple(ordered), tuple(env for env in ordered if env in logs), tuple(env for env in ordered if env in database),
-    ))
+    codes = tuple(ordered)
+    return _team_grant(team, DshAccess(codes, codes, codes))
+
+
+@api_router.get("/access-check")
+async def check_access(
+    user: CurrentUser, db: DbSession, settings: CurrentSettings,
+    q: str = Query(min_length=1, max_length=100),
+) -> dict:
+    _require_enabled(settings)
+    _require_root(user)
+    query = q.strip()
+    if not query:
+        raise HTTPException(status_code=400, detail="请输入用户名或姓名")
+    headers = _build_bridge_headers({}, user, resolve_access(user, db, settings), settings)
+    matches = db.scalars(select(User).where(or_(
+        User.username.icontains(query, autoescape=True), User.nickname.icontains(query, autoescape=True),
+    )).order_by((User.username == query).desc(), User.username).limit(10)).all()
+    results = []
+    for target in matches:
+        rows = db.execute(
+            select(Team, DshTeamEnvironmentGrant).join(TeamMember, TeamMember.team_id == Team.id)
+            .outerjoin(DshTeamEnvironmentGrant, DshTeamEnvironmentGrant.team_id == Team.id)
+            .where(TeamMember.user_id == target.id, TeamMember.status == TeamMemberStatus.ACTIVE,
+                   Team.status == TeamStatus.ACTIVE).order_by(Team.name)
+        )
+        teams = {}
+        for team, grant in rows:
+            entry = teams.setdefault(team.id, {"team_id": team.id, "team_name": team.name, "environments": []})
+            if grant and grant.env_code in settings.dsh_environments:
+                entry["environments"].append(grant.env_code)
+        results.append({
+            "user_id": target.id, "username": target.username, "nickname": target.nickname,
+            "role": target.system_role.value, "status": target.status.value,
+            "teams": list(teams.values()), "allowed_envs": resolve_access(target, db, settings).code,
+        })
+    db.close()
+
+    async def inspect(client, row):
+        params = {key: row[key] for key in ("user_id", "role", "status")}
+        params["allowed_envs"] = ",".join(row["allowed_envs"])
+        try:
+            response = await client.get(
+                _upstream_http_url(settings, "internal/workfollow/access-inspect", ""), headers=headers, params=params,
+            )
+            response.raise_for_status()
+            info = response.json()
+            row["bridge"] = {key: info[key] for key in ("can_create_session", "tool_count", "reasons")}
+            row["bridge"]["tool_source"] = info.get("tool_source", "policy")
+            row["bridge"]["workspaces"] = [
+                {key: ws[key] for key in ("env_code", "workspace_id", "path_exists")} for ws in info["workspaces"]
+            ]
+        except (httpx.HTTPError, ValueError, TypeError, KeyError):
+            row["bridge"] = None
+
+    async with httpx.AsyncClient(timeout=4, trust_env=False) as client:
+        await asyncio.gather(*(inspect(client, row) for row in results))
+    return {"users": results}
+
+
+def _proxy_allowed(path: str, user: User, access: DshAccess) -> bool:
+    # Internal bridge endpoints are only for typed WorkFollow routes.
+    parts = path.replace("\\", "/").lower().split("/")
+    return "internal" not in parts and ".." not in parts and (bool(access.code) or user.system_role == SystemRole.ROOT)
 
 
 @proxy_router.api_route("/dsh", methods=["GET", "HEAD"])
@@ -477,8 +531,14 @@ async def dsh_http_proxy(
 ) -> Response:
     _require_enabled(settings)
     allowed_envs = resolve_access(user, db, settings)
+    if not _proxy_allowed(path, user, allowed_envs):
+        logger.warning("[authz-deny] layer=http user=%.8s role=%s action=proxy target=- reason=workspace-or-route", user.id, user.system_role.value)
+        raise HTTPException(status_code=403, detail="当前账号无权访问该助手资源")
     upstream_url = _upstream_http_url(settings, path, request.url.query)
     headers = _build_bridge_headers(list(request.headers.items()), user, allowed_envs, settings)
+    # Release the DB connection back to the pool before awaiting long-lived
+    # queued/streaming DSH RPC calls (e.g. POST /dsh/api/session/prompt).
+    db.close()
     body = await request.body()
 
     client = httpx.AsyncClient(
@@ -537,6 +597,9 @@ async def dsh_ws_proxy(websocket: WebSocket, path: str) -> None:
             return
         allowed_envs = resolve_access(user, db, settings)
 
+    if not _proxy_allowed(path, user, allowed_envs):
+        await websocket.close(code=1008, reason="Access denied")
+        return
     query = websocket.url.query
     upstream_url = _upstream_ws_url(settings, path, query)
     headers = _build_bridge_headers(

@@ -20,6 +20,7 @@ interface Listing {
   ttlDays: number
 }
 
+defineProps<{ canManage: boolean }>()
 const open = defineModel<boolean>('open', { required: true })
 const message = useMessage()
 const listing = ref<Listing>()
@@ -127,7 +128,7 @@ async function copyLink(link: string) {
         :description="search ? '没有匹配的文件' : '请在对话中让助手保存文档，文件会出现在这里。'"
       />
       <article v-for="file in files" :key="file.path" class="file">
-        <form v-if="editing === file.path" class="tools" @submit.prevent="changeFile(file, 'rename')">
+        <form v-if="canManage && editing === file.path" class="tools" @submit.prevent="changeFile(file, 'rename')">
           <NInput v-model:value="name" autofocus :input-props="{ 'aria-label': '新文件名' }" @keydown.esc.stop="editing = ''" />
           <NButton attr-type="submit" size="small" type="primary" :disabled="!name.trim() || busy">保存</NButton>
           <NButton size="small" @click="editing = ''">取消</NButton>
@@ -143,28 +144,28 @@ async function copyLink(link: string) {
           </div>
           <p class="meta">{{ sizeLabel(file.size) }} · {{ new Date(file.modified).toLocaleString('zh-CN') }}</p>
           <div class="actions">
-            <NButton text :disabled="busy" @click="editing = file.path; name = file.path.split('/').at(-1)!">重命名</NButton>
+            <NButton v-if="canManage" text :disabled="busy" @click="editing = file.path; name = file.path.split('/').at(-1)!">重命名</NButton>
             <NPopconfirm
-              v-if="file.shareable" positive-text="生成链接" negative-text="取消"
+              v-if="canManage && file.shareable" positive-text="生成链接" negative-text="取消"
               @positive-click="changeFile(file, 'share')"
             >
               <template #trigger><NButton text :disabled="busy">分享</NButton></template>
-              持链接的 WorkFollow 登录用户均可下载当前副本，{{ listing?.ttlDays }} 天后过期。
+              持链接的 WorkFollow 登录用户均可下载。链接在 {{ listing?.ttlDays }} 天后过期，修改、改名或删除原文会提前失效。
             </NPopconfirm>
             <RouterLink
               v-if="saved?.path === file.path"
               :to="{ path: '/notes', query: { view: 'all', note: saved.id } }"
               @click="open = false"
             >查看笔记</RouterLink>
-            <NButton v-else-if="/\.(md|markdown)$/i.test(file.path)" text type="primary" :disabled="busy" @click="getFile(file, true)">
+            <NButton v-else-if="canManage && /\.(md|markdown)$/i.test(file.path)" text type="primary" :disabled="busy" @click="getFile(file, true)">
               保存到笔记
             </NButton>
             <NPopconfirm positive-text="确认删除" negative-text="取消" @positive-click="changeFile(file, 'delete')">
               <template #trigger><NButton text type="error" :disabled="busy">删除</NButton></template>
-              确认删除原文？已分享的副本仍可下载至过期。
+              确认删除原文？关联的新分享链接会立即失效。
             </NPopconfirm>
           </div>
-          <div v-if="shared?.path === file.path" class="tools share">
+          <div v-if="canManage && shared?.path === file.path" class="tools share">
             <NInput :value="shared.link" readonly :input-props="{ 'aria-label': '分享链接' }" />
             <NButton size="small" @click="copyLink(shared.link)">复制链接</NButton>
           </div>

@@ -8,6 +8,8 @@
   "internal_token": "REPLACE_WITH_LONG_RANDOM_SECRET",
   "allowed_client_ips": ["127.0.0.1", "::1"],
   "root_as_owner": true,
+  "config_dir": "",
+  "user_data_dir": "",
   "custom_skill_dirs": [],
   "user_workspace_quota_mib": 1024,
   "user_files_ttl_days": 7,
@@ -29,7 +31,7 @@
     "admin_reserved_concurrent": 1,
     "max_per_user": 1,
     "max_queue_size": 10,
-    "queue_wait_timeout_ms": 120000
+    "queue_wait_timeout_ms": 600000
   },
   "environments": {
     "MASTER": { "label": "MASTER", "path": "D:/kb-workspaces/MASTER" }

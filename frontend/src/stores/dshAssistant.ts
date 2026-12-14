@@ -87,6 +87,23 @@ export interface DshTeamGrant {
   environments: string[]
 }
 
+export interface DshAccessResult {
+  user_id: string
+  username: string
+  nickname: string
+  role: string
+  status: string
+  teams: Pick<DshTeamGrant, 'team_id' | 'team_name' | 'environments'>[]
+  allowed_envs: string[]
+  bridge: {
+    workspaces: { env_code: string; workspace_id: string | null; path_exists: boolean }[]
+    can_create_session: boolean
+    tool_count: number
+    tool_source: 'policy' | 'session'
+    reasons: string[]
+  } | null
+}
+
 export interface DshGrantsResponse {
   environments: string[]
   has_any_grants: boolean
@@ -304,13 +321,20 @@ export const useDshAssistantStore = defineStore('dshAssistant', () => {
     return data
   }
 
-  async function saveTeamGrants({ team_id: teamId, environments, log_envs, database_envs }: DshTeamGrant): Promise<DshTeamGrant> {
+  async function saveTeamGrants({ team_id: teamId, environments }: DshTeamGrant): Promise<DshTeamGrant> {
     const { data } = await axios.put<DshTeamGrant>(
       `/api/dsh/grants/${encodeURIComponent(teamId)}`,
-      { environments, log_envs, database_envs },
+      { environments },
       { withCredentials: true },
     )
     return data
+  }
+
+  async function checkAccess(q: string): Promise<DshAccessResult[]> {
+    const { data } = await axios.get<{ users: DshAccessResult[] }>('/api/dsh/access-check', {
+      params: { q: q.trim() }, withCredentials: true,
+    })
+    return data.users
   }
 
   async function fetchLimits(): Promise<DshLimitsResponse> {
@@ -343,6 +367,7 @@ export const useDshAssistantStore = defineStore('dshAssistant', () => {
     stopPolling,
     fetchGrants,
     saveTeamGrants,
+    checkAccess,
     fetchLimits,
     saveLimits,
     reset,

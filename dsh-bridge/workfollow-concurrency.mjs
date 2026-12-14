@@ -29,10 +29,18 @@ function summarizeParticipants(participants) {
   }));
 }
 
-export function createConcurrencyPools({ limits, runningSessions, isRunning }) {
+export function createConcurrencyPools({ limits, runningSessions, isRunning, onEvent }) {
   const sessionPools = new Map();
   const pendingAdmissions = new Map();
   const queues = { standard: [], admin: [] };
+
+  function emit(event, details) {
+    try {
+      onEvent?.(event, details);
+    } catch {
+      // Never let diagnostics logging disrupt queue scheduling.
+    }
+  }
 
   function snapshot() {
     const active = new Map();
@@ -74,7 +82,7 @@ export function createConcurrencyPools({ limits, runningSessions, isRunning }) {
         wakeWaiters();
       };
       if (pendingAdmissions.get(id) !== admission) return;
-      if (accepted && !isRunning(id)) admission.timer = setTimeout(settle, 500).unref();
+      if (accepted && !isRunning(id)) admission.timer = setTimeout(settle, 5000).unref();
       else settle();
     } };
   }
@@ -83,33 +91,50 @@ export function createConcurrencyPools({ limits, runningSessions, isRunning }) {
     if (!queues.standard.length && !queues.admin.length) return;
     const { occupancy, byUser } = snapshot();
 
-    function head(queue) {
-      while (queue === queues.admin && queue.length && !queue[0].isAdmin()) {
-        queue.shift().finish(unavailable('role-changed', '账号权限已更新，请重新发送。'));
+    function nextEligible(queue) {
+      for (let i = 0; i < queue.length; ) {
+        const entry = queue[i];
+        if (queue === queues.admin && !entry.isAdmin()) {
+          queue.splice(i, 1);
+          emit('role-changed', { userId: entry.record.userId, sessionId: entry.id, pool: 'admin', waitedMs: Date.now() - entry.enqueuedAt });
+          entry.finish(unavailable('role-changed', '账号权限已更新，请重新发送。'));
+          continue;
+        }
+        if ((byUser.get(entry.record.userId) ?? 0) < limits.maxPerUser) {
+          return { entry, index: i };
+        }
+        i += 1;
       }
-      const entry = queue[0];
-      return entry && (byUser.get(entry.record.userId) ?? 0) < limits.maxPerUser ? entry : undefined;
+      return undefined;
     }
 
-    function admit(entry, queue, pool) {
-      queue.shift();
+    function admit(candidate, queue, pool) {
+      const { entry, index } = candidate;
+      queue.splice(index, 1);
       occupancy[pool]++;
       const user = entry.record.userId;
       byUser.set(user, (byUser.get(user) ?? 0) + 1);
+      emit('admit', {
+        userId: user,
+        sessionId: entry.id,
+        pool,
+        waitedMs: Date.now() - entry.enqueuedAt,
+        remaining: queue.length,
+      });
       entry.finish(reserve(entry.record, entry.id, pool));
     }
 
     while (occupancy.admin < limits.adminReservedConcurrent) {
-      const entry = head(queues.admin);
-      if (!entry) break;
-      admit(entry, queues.admin, 'admin');
+      const candidate = nextEligible(queues.admin);
+      if (!candidate) break;
+      admit(candidate, queues.admin, 'admin');
     }
     while (occupancy.standard < limits.maxConcurrent) {
-      const admin = head(queues.admin);
+      const admin = nextEligible(queues.admin);
       const queue = admin ? queues.admin : queues.standard;
-      const entry = admin ?? head(queue);
-      if (!entry) break;
-      admit(entry, queue, 'standard');
+      const candidate = admin ?? nextEligible(queue);
+      if (!candidate) break;
+      admit(candidate, queue, 'standard');
     }
   }
 
@@ -126,26 +151,56 @@ export function createConcurrencyPools({ limits, runningSessions, isRunning }) {
     }
 
     const admin = isAdmin();
-    const queue = admin ? queues.admin : queues.standard;
+    const poolName = admin ? 'admin' : 'standard';
+    const queue = queues[poolName];
     if (!queue.length && occupancy.standard < limits.maxConcurrent) return reserve(record, id, 'standard');
     if (!queue.length && admin && occupancy.admin < limits.adminReservedConcurrent) return reserve(record, id, 'admin');
     if (queue.length >= limits.maxQueueSize) return unavailable('queue-full', '当前问答队列已满，请稍后再试。');
 
     return new Promise((resolveSlot) => {
-      function remove(result) {
-        queue.splice(queue.indexOf(entry), 1);
+      const enqueuedAt = Date.now();
+      let settled = false;
+      function remove(event, result) {
+        if (settled) return;
+        const index = queue.indexOf(entry);
+        if (index >= 0) queue.splice(index, 1);
+        emit(event, {
+          userId: record.userId,
+          sessionId: id,
+          pool: poolName,
+          waitedMs: Date.now() - enqueuedAt,
+          remaining: queue.length,
+        });
         entry.finish(result);
         wakeWaiters();
       }
-      const cancel = () => remove(cancelled());
-      const timer = setTimeout(() => remove(unavailable('queue-timeout', '排队等待超时，请稍后重试。')), limits.queueWaitTimeoutMs);
-      const entry = { id, record, isAdmin, finish(result) {
-        clearTimeout(timer);
-        signal.removeEventListener('abort', cancel);
-        resolveSlot(result);
-      } };
+      const cancel = () => remove('cancelled', cancelled());
+      const timer = setTimeout(
+        () => remove('timeout', unavailable('queue-timeout', '排队等待超时，请稍后重试。')),
+        limits.queueWaitTimeoutMs,
+      );
+      const entry = {
+        id,
+        record,
+        isAdmin,
+        enqueuedAt,
+        finish(result) {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          signal.removeEventListener('abort', cancel);
+          resolveSlot(result);
+        },
+      };
       signal.addEventListener('abort', cancel, { once: true });
       queue.push(entry);
+      emit('enqueue', {
+        userId: record.userId,
+        sessionId: id,
+        pool: poolName,
+        position: queue.length,
+        timeoutMs: limits.queueWaitTimeoutMs,
+      });
     });
   }
 

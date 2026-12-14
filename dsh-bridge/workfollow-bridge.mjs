@@ -1,22 +1,26 @@
+import {
+  adminPolicy, logAuthzDeny, MEMBER_CHAT_TOOLS, PATROL_ALLOWED_TOOLS, ADMIN_CHAT_TOOLS,
+  GLOBAL_USER_ACTIONS, WORKSPACE_USER_ACTIONS, WORKSPACE_ADMIN_ACTIONS, SESSION_USER_ACTIONS, SESSION_ADMIN_ACTIONS,
+} from "./workfollow-authz.mjs";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { timingSafeEqual } from "node:crypto";
-import { createReadStream, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { closeSync, createReadStream, existsSync, statSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { pipeline } from "node:stream/promises";
 import {
-  createFileFence, createUserFiles, createUserWorkspaces, isReportShareId, isSafeFilename, isSafeId,
+  createFileFence, openPreview, createUserFiles, createUserWorkspaces, isReportShareId, isSafeFilename, isSafeId,
   registerUserFileTool, registerUserWorkspaceTools, managePersonalFile,
 } from "./workfollow-user-files.mjs";
-import { canAccessSession, protectGateway, protectSearchProcess, ROOT_ACTIONS, SCHEDULE_HISTORY_ACTIONS, SCHEDULE_USER } from "./workfollow-dsh-privacy.mjs";
+import { canAccessSession, protectGateway, protectSearchProcess, SCHEDULE_HISTORY_ACTIONS, SCHEDULE_USER } from "./workfollow-dsh-privacy.mjs";
 import { connectScheduleHistory, registerScheduleHistory } from "./workfollow-schedule-history.mjs";
 import { createConcurrencyPools } from "./workfollow-concurrency.mjs";
-import { createGitBranchService, GIT_QUERY_TOOLS, GIT_USE_BRANCH, registerGitBranchTools } from "./workfollow-git-branch.mjs";
-import { registerTeamReportTool, TEAM_REPORT_TOOL } from "./workfollow-team-reports.mjs";
-import { createDiagnosticsService, DIAGNOSTIC_TOOLS, registerDiagnosticsTools } from "./workfollow-diagnostics.mjs";
+import { createGitBranchService, registerGitBranchTools } from "./workfollow-git-branch.mjs";
+import { registerTeamReportTool } from "./workfollow-team-reports.mjs";
+import { createDiagnosticsService, registerDiagnosticsTools } from "./workfollow-diagnostics.mjs";
 
 export const name = "workfollow-dsh-bridge";
 export const inject = ["webServer", "connection", "remoteAccess", "workspaceRegistry", "sessions", "agents"];
-const BRIDGE_VERSION = "0.1.16";
+const BRIDGE_VERSION = "0.1.19";
 
 const WORKFOLLOW_PRINCIPAL_KIND = "workfollow-user";
 const REMOTE_ACCESS_SNAPSHOT_KEY = "__DSH_REMOTE_ACCESS__";
@@ -24,131 +28,7 @@ const WELCOME_NOTICE_VERSION = "2026-09-28.1";
 const STANDARD_PRESET = "standard";
 const PATROL_PRESET = "workfollow-code-review";
 const ADMIN_PERMISSION_PRESET = "danger-full-access";
-const PATROL_TOOLS = ["wf_sync_and_diff", "wf_publish_patrol_report"];
-const PATROL_ALLOWED_TOOLS = new Set(["read", "skill", ...PATROL_TOOLS, ...GIT_QUERY_TOOLS]);
-const CHAT_READ_TOOLS = new Set(["read", "glob", "grep", "skill", "todo_write", "ask_user_question", ...GIT_QUERY_TOOLS]);
-const CHAT_TOOLS = new Set([...CHAT_READ_TOOLS, TEAM_REPORT_TOOL, GIT_USE_BRANCH, "wf_write_file", "wf_edit_file", "wf_save_user_file"]);
-const MEMBER_TOOL_SETS = [0, 1, 2, 3].map(mask => new Set([
-  ...CHAT_TOOLS, ...DIAGNOSTIC_TOOLS.filter(name => mask & (name.endsWith("_db") ? 2 : 1)),
-]));
-const ADMIN_CHAT_TOOLS = new Set([
-  ...CHAT_TOOLS, ...DIAGNOSTIC_TOOLS, "write", "edit", "apply_patch", "bash", "pwsh", "job_list", "job_output", "job_kill",
-  "schedule_create", "schedule_list", "schedule_view", "schedule_edit",
-]);
-
-const GLOBAL_USER_ACTIONS = Object.freeze([
-  "workspace/follow",
-  "session/list",
-  "session/search",
-  "session/create",
-  "session/canOpenWorkspacePath",
-  "session/modelCatalog",
-  "session/projections",
-  "session/control",
-  "sessionStatus/follow",
-  "skills/list",
-  "commands/list",
-  "agentPresets/list",
-  "agentPresets/read",
-  "llm/listProviders",
-  "llm/listConfigurableProviders",
-  "llm/discoverModels",
-  "pluginEvents/follow",
-  "productAnalytics/enabled",
-  "productAnalytics/report",
-  "productAnalytics/watchPolicy",
-  "fileUploads/upload",
-  "session/initializeDefaultModel",
-  "remoteAccess/follow",
-]);
-
-const WORKSPACE_USER_ACTIONS = Object.freeze([
-  "workspace/follow",
-  "session/create",
-  "workspace/insertSessionBefore",
-]);
-
-const WORKSPACE_ADMIN_ACTIONS = Object.freeze([
-  ...WORKSPACE_USER_ACTIONS,
-  "workspace/rename",
-  "workspace/delete",
-  "workspace/insertBefore",
-]);
-
-const SESSION_USER_ACTIONS = Object.freeze([
-  "session/create",
-  "session/inspect",
-  "session/state",
-  "session/list",
-  "session/search",
-  "session/rename",
-  "session/fork",
-  "session/prompt",
-  "session/attachment",
-  "fileUploads/upload",
-  "session/updateQueue",
-  "session/cancel",
-  "session/page",
-  "session/events",
-  "session/observeEvent",
-  "session/observeProjections",
-  "session/observeState",
-  "session/wait",
-  "session/follow",
-  "session/projections",
-  "session/control",
-  // The event stream uses a scoped peer even for ROOT. DSH checks these
-  // notifications against the target session separately from RPC access.
-  "event:api-session/added",
-  "event:api-session/removed",
-  "event:api-session/activity",
-  "event:api-session/status",
-  "event:api-session/error",
-  "sessionStatus/follow",
-  "sessionStatus/mark",
-  "session/selectModel",
-  "toolResults/watch",
-  "job/list",
-  "job/follow",
-  "goals/get",
-  "goals/create",
-  "goals/edit",
-  "goals/clear",
-  "goals/complete",
-  "goals/pause",
-  "goals/resume",
-  "subagents/interruptByUser",
-  "subagents/prompt",
-  "subagents/selectModelByUser",
-  "skills/list",
-  "commands/list",
-  "commands/execute",
-  "workspace/follow",
-  "workspace/archiveSession",
-  "workspace/unarchiveSession",
-  "workspace/pinSession",
-  "workspace/unpinSession",
-  "workspace/insertSessionBefore",
-  "workspaceFiles/list",
-  "workspaceFiles/read",
-  "workspaceFiles/readBytes",
-  "workspaceFiles/stat",
-  "workspaceFiles/changes",
-  "workspaceFiles/search",
-  "userQuestions/answer",
-  "userQuestions/attachWait",
-  "messageFeedback/list",
-  "messageFeedback/put",
-  "messageFeedback/delete",
-  "sessionFeedback/record",
-]);
-
-const SESSION_ADMIN_ACTIONS = Object.freeze([
-  ...SESSION_USER_ACTIONS,
-  "permissionPresets/set",
-  "agentPresets/select",
-  "job/kill",
-]);
+const NO_TOOLS = new Set();
 
 function normalizeIp(ip) {
   if (!ip || typeof ip !== "string") return "";
@@ -196,7 +76,7 @@ function loadBridgeConfig() {
     adminReservedConcurrent: raw.limits?.admin_reserved_concurrent ?? 1,
     maxPerUser: Math.max(1, Number(raw.limits?.max_per_user ?? 1)),
     maxQueueSize: Math.max(0, Number(raw.limits?.max_queue_size ?? 10)),
-    queueWaitTimeoutMs: Math.max(5000, Number(raw.limits?.queue_wait_timeout_ms ?? 120000)),
+    queueWaitTimeoutMs: Math.max(5000, Number(raw.limits?.queue_wait_timeout_ms ?? 600000)),
   };
   if (!Number.isInteger(limits.maxConcurrent) || limits.maxConcurrent < 1 || limits.maxConcurrent > 50) {
     throw new Error("max_concurrent 必须是 1 到 50 的整数");
@@ -241,9 +121,25 @@ function loadBridgeConfig() {
     }
   }
 
+  let publicOrigin = "";
+  const rawPublicUrl = process.env.WF_DSH_PUBLIC_URL || raw.public_url || "";
+  if (typeof rawPublicUrl === "string" && rawPublicUrl.trim()) {
+    try {
+      const parsed = new URL(rawPublicUrl.trim());
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        publicOrigin = parsed.origin;
+      }
+    } catch {
+      // Fall back to relative URL if public_url is malformed.
+    }
+  }
+
   return {
     configPath: resolve(configPath),
+    configDir: raw.config_dir ? resolve(dirname(configPath), raw.config_dir) : undefined,
+    userDataDir: raw.user_data_dir ? resolve(dirname(configPath), raw.user_data_dir) : undefined,
     internalToken,
+    publicOrigin,
     workfollowUrl: raw.workfollow_api_url,
     allowedClientIps,
     rootAsOwner: raw.root_as_owner !== false,
@@ -305,22 +201,41 @@ export async function apply(ctx) {
   const adminPeers = new Map();
   const peerIdentities = new WeakMap();
   const toolRestrictions = new WeakMap();
-  const userFiles = createUserFiles(cfg.home, { ttlDays: cfg.ttlDays });
-  const userWorkspaces = createUserWorkspaces(cfg.home, { quotaBytes: cfg.quotaBytes });
+  const userWorkspaces = createUserWorkspaces(cfg.home, { quotaBytes: cfg.quotaBytes, userDataDir: cfg.userDataDir });
+  const userFiles = createUserFiles(cfg.home, { ttlDays: cfg.ttlDays, publicOrigin: cfg.publicOrigin, workspaces: userWorkspaces });
   const diagnostics = createDiagnosticsService({
     configPath: cfg.configPath,
+    configDir: cfg.configDir,
     skillDirs: cfg.skillDirs,
     diagnostics: cfg.diagnostics,
   });
-  const fileFence = createFileFence(cfg);
+  const fileFence = createFileFence({
+    ...cfg, readAttachment,
+    adminWorkspace: id => ctx.workspaceRegistry.list().find(item => String(item.id) === id)?.path,
+  });
   let privacyReady = false;
   const envByWorkspaceId = new Map(); // workspaceId -> envCode
   const workspaceIdByEnv = new Map(); // envCode -> workspaceId
   const envByNormalizedPath = new Map(); // normalizedPath -> envCode
+  const envCodeByLower = new Map(); // lower(envCode) -> canonical envCode
+
+  function syncRegisteredWorkspaces() {
+    envByWorkspaceId.clear();
+    workspaceIdByEnv.clear();
+    const listed = ctx.workspaceRegistry.list();
+    for (const env of Object.values(cfg.environments)) {
+      const ws = listed.find((item) => normalizePath(item.path) === env.normalizedPath);
+      if (ws) {
+        envByWorkspaceId.set(String(ws.id), env.code);
+        workspaceIdByEnv.set(env.code, String(ws.id));
+      }
+    }
+  }
 
   // 1. Register configured environments in workspaceRegistry.
   for (const env of Object.values(cfg.environments)) {
     envByNormalizedPath.set(env.normalizedPath, env.code);
+    envCodeByLower.set(env.code.toLowerCase(), env.code);
     if (!existsSync(env.path)) {
       console.warn(`[workfollow-dsh-bridge] environment ${env.code} path does not exist: ${env.path}`);
       continue;
@@ -335,6 +250,14 @@ export async function apply(ctx) {
     } catch (err) {
       console.error(`[workfollow-dsh-bridge] failed to register workspace ${env.code}:`, err);
     }
+  }
+
+  function canonicalEnvCode(code) {
+    if (typeof code !== "string") return undefined;
+    const trimmed = code.trim();
+    if (!trimmed) return undefined;
+    if (Object.hasOwn(cfg.environments, trimmed)) return trimmed;
+    return envCodeByLower.get(trimmed.toLowerCase());
   }
 
   function findEnvByPath(targetPath) {
@@ -363,16 +286,20 @@ export async function apply(ctx) {
   }
 
   function authenticateRequest(req) {
+    const reject = (rejection, reason) => {
+      logAuthzDeny({ layer: "http", action: "authenticate", reason });
+      return { rejection };
+    };
     if (req?.socket?.remoteAddress && !isIpAllowed(req)) {
-      return { rejection: 403 };
+      return reject(403, "client-address");
     }
     const token = headerValue(req?.headers, "x-wf-internal-token");
     if (!safeEqual(token, cfg.internalToken)) {
-      return { rejection: 401 };
+      return reject(401, "invalid-identity");
     }
     const userId = headerValue(req?.headers, "x-wf-user-id")?.trim();
     if (!isSafeId(userId) || userId === SCHEDULE_USER) {
-      return { rejection: 401 };
+      return reject(401, "invalid-identity");
     }
     const role = (headerValue(req?.headers, "x-wf-user-role") || "USER").trim().toUpperCase();
     const codeReview = role === "USER" && headerValue(req?.headers, "x-wf-automation") === "code-review";
@@ -381,20 +308,15 @@ export async function apply(ctx) {
     const allowedEnvs = new Set(isOwner ? Object.keys(cfg.environments) :
       rawEnvs
         .split(",")
-        .map((s) => s.trim())
-        .filter((code) => code && Object.hasOwn(cfg.environments, code)),
+        .map(canonicalEnvCode)
+        .filter(Boolean),
     );
 
     const principal = { kind: WORKFOLLOW_PRINCIPAL_KIND, id: userId };
     const prev = actors.get(userId);
-    const scopedEnvs = (header) => new Set((headerValue(req.headers, header) || "").split(",")
-      .map(code => code.trim()).filter(code => allowedEnvs.has(code)));
-    const logEnvs = scopedEnvs("x-wf-log-envs");
-    const dbEnvs = scopedEnvs("x-wf-database-envs");
-    const actor = { userId, role, allowedEnvs, logEnvs, dbEnvs, codeReview, principal, isOwner };
+    const actor = { userId, role, allowedEnvs, codeReview, principal, isOwner };
     actors.set(userId, actor);
-    if (!prev || prev.isOwner !== isOwner || !sameStringSet(prev.allowedEnvs, allowedEnvs) ||
-        !sameStringSet(prev.logEnvs, logEnvs) || !sameStringSet(prev.dbEnvs, dbEnvs)) {
+    if (!prev || prev.isOwner !== isOwner || !sameStringSet(prev.allowedEnvs, allowedEnvs)) {
       if (prev) ctx.remoteAccess.invalidate(principal);
       for (const agent of ctx.agents.list()) {
         if (owners.get(String(agent.session.id))?.userId === userId) syncAgentAccess(agent);
@@ -405,11 +327,17 @@ export async function apply(ctx) {
 
   // 2. Register official RemoteAccess policy for WorkFollow users.
   const globalRole = Object.freeze({ actions: GLOBAL_USER_ACTIONS });
-  const globalAdminRole = Object.freeze({
-    actions: [
-      ...GLOBAL_USER_ACTIONS, ...ROOT_ACTIONS,
-      "permissionPresets/catalog", "event:permission-presets/catalog-changed",
-    ],
+  let globalAdminRole = adminPolicy();
+  ctx.inject(["typert"], (scope) => {
+    const { local } = scope.typert;
+    const refresh = () => {
+      globalAdminRole = adminPolicy([...local.list()]);
+      for (const actor of actors.values()) {
+        if (actor.isOwner) ctx.remoteAccess.invalidate(actor.principal);
+      }
+    };
+    refresh();
+    local.subscribe(refresh); // Cordis binds the subscription lifetime to scope.
   });
   const workspaceRole = Object.freeze({ actions: WORKSPACE_USER_ACTIONS });
   const workspaceAdminRole = Object.freeze({ actions: WORKSPACE_ADMIN_ACTIONS });
@@ -486,6 +414,9 @@ export async function apply(ctx) {
           }
         }
       } else {
+        if ([...allowedEnvs].some((envCode) => !workspaceIdByEnv.has(envCode))) {
+          syncRegisteredWorkspaces();
+        }
         for (const envCode of allowedEnvs) {
           const wsId = workspaceIdByEnv.get(envCode);
           if (wsId) {
@@ -533,12 +464,10 @@ export async function apply(ctx) {
   function allowedTools(agent) {
     if (agent && agentPreset(agent) === PATROL_PRESET) return PATROL_ALLOWED_TOOLS;
     const record = owners.get(String(agent?.session.id));
-    if (!record || record.isScheduled) return CHAT_READ_TOOLS;
+    if (!record || record.isScheduled) return record?.isScheduled ? PATROL_ALLOWED_TOOLS : NO_TOOLS;
     const actor = actors.get(record.userId);
     if (actor?.isOwner) return ADMIN_CHAT_TOOLS;
-    if (!actor?.allowedEnvs.has(record.envCode)) return CHAT_READ_TOOLS;
-    const mask = (actor.logEnvs.has(record.envCode) ? 1 : 0) | (actor.dbEnvs.has(record.envCode) ? 2 : 0);
-    return MEMBER_TOOL_SETS[mask];
+    return actor?.allowedEnvs.has(record.envCode) ? MEMBER_CHAT_TOOLS : NO_TOOLS;
   }
 
   function syncAgentAccess(agent) {
@@ -606,30 +535,44 @@ export async function apply(ctx) {
       if (!root || owner.isScheduled || !canAccessSession(actor, owner, "session/prompt")) return;
       if (!allowedTools(exec.agent).has(name)) return;
       if (!actor.isOwner && name.endsWith("_db")) {
-        const allowed = cfg.diagnostics.database_environments_by_env?.[owner.envCode] ?? [owner.envCode];
-        if (!Array.isArray(allowed) || !allowed.some(code => String(code).toLowerCase() === args.environment?.toLowerCase())) {
+        const allowed = cfg.diagnostics.database_environments_by_env?.[owner.envCode];
+        if (Array.isArray(allowed) && allowed.length && !allowed.some(code => String(code).toLowerCase() === args.environment?.toLowerCase())) {
+          logAuthzDeny({ ...actor, layer: "tool", action: name, reason: "database-environment" });
           throw new Error("数据库环境未授权，请联系管理员核对当前工作区的数据库映射。");
         }
       }
       return { sessionId, envCode: owner.envCode, root };
     }));
-    toolCtx.effect(() => toolCtx.tools.guard(({ name, agent, arguments: args }) => {
+    toolCtx.effect(() => toolCtx.tools.guard((exec) => {
+      const { name, agent, arguments: args } = exec;
       const sessionId = String(agent?.session.id);
       const owner = owners.get(sessionId);
-      const allowed = allowedTools(agent);
-      if (owner && !owner.isScheduled && !canAccessSession(actors.get(owner.userId), owner, "session/prompt")) {
-        return "当前工作区权限已变更。";
+      const actor = actors.get(owner?.userId);
+      const deny = (reason, message, target) => {
+        logAuthzDeny({ ...(actor ?? owner), layer: target ? "file" : "tool", action: name, target, reason });
+        return message;
+      };
+      if (owner && !owner.isScheduled && !canAccessSession(actor, owner, "session/prompt")) {
+        return deny("workspace-revoked", "当前工作区权限已变更。");
       }
-      if (!owner || !allowed.has(name)) return "该会话不能执行此工具。";
-      const path = name === "read" ? args?.file_path : args?.path ?? ".";
-      if (["read", "glob", "grep"].includes(name)) {
-        const target = fileFence.readTarget(owner, path);
-        if (!target) return allowed === ADMIN_CHAT_TOOLS ? undefined : "只能读取当前环境、允许的技能目录和本人的文件。";
-        const workspace = cfg.environments[owner.envCode]?.path;
-        if (workspace && normalizePath(workspace) === normalizePath(target.root)) {
-          return gitBranches.blockedWorkingTree(sessionId, target.root, target.path);
+      if (!owner || !allowedTools(agent).has(name)) return deny("tool-not-allowed", "该会话不能执行此工具。");
+      if (!["read", "glob", "grep", "present"].includes(name)) return;
+      const key = name === "read" ? "file_path" : "path";
+      const files = name === "present" ? args?.files : [{ path: args?.[key] ?? "." }];
+      if (!Array.isArray(files) || !files.length) return deny("invalid-path", "请提供文件路径。");
+      const normalized = [];
+      for (const file of files) {
+        const target = fileFence.readTarget(owner, file?.path);
+        if (!target) return deny("file-scope", "只能读取当前环境、允许的技能目录和本人的文件。", file?.path);
+        if (cfg.environments[owner.envCode]?.normalizedPath === normalizePath(target.root)) {
+          const blocked = gitBranches.blockedWorkingTree(sessionId, target.root, target.path);
+          if (blocked) return deny("branch-bound", blocked, file.path);
         }
+        normalized.push(Object.freeze({ ...file, path: target.path }));
       }
+      // Alpha.3 freezes the argument tree. Pass a detached, validated tree to execute.
+      exec.arguments = Object.freeze(name === "present"
+        ? { ...args, files: Object.freeze(normalized) } : { ...args, [key]: normalized[0].path });
     }));
   });
   ctx.inject(["subprocess"], (scope) => {
@@ -667,6 +610,7 @@ export async function apply(ctx) {
         const source = owners.get(sessionId);
         return source?.isScheduled || !canAccessSession(actor, source, "session/inspect");
       })) {
+        logAuthzDeny({ ...actor, layer: "rpc", action: "session/reference", reason: "session-owner" });
         throw new Error("只能引用本人有权查看的对话。");
       }
       return prepare.call(this, agent, content, references, ...rest);
@@ -703,6 +647,7 @@ export async function apply(ctx) {
     function scheduleTarget(target, actor) {
       if (target?.kind === "session") {
         if (canAccessSession(actor, owners.get(target.sessionId), "session/inspect")) return target;
+        logAuthzDeny({ ...actor, layer: "rpc", action: "schedule/target", reason: "session-owner" });
         throw new Error("请选择自己的会话或已有的定时任务会话。");
       }
       const envCode = findEnvByPath(target?.create?.cwd);
@@ -884,6 +829,7 @@ export async function apply(ctx) {
         const query = new URL(req.url, "http://localhost").searchParams;
         const sessionId = query.get("sessionId");
         if (!canAccessSession(actor, owners.get(sessionId), "fileUploads/upload")) {
+          logAuthzDeny({ ...actor, layer: "http", action: "upload", reason: "session-owner" });
           res.writeHead(403).end();
           return;
         }
@@ -922,7 +868,8 @@ export async function apply(ctx) {
     // `dsh-client-ui-theme` depend on its `configForms` service; strip every settings
     // sub-page (`dsh-client-ui-settings-*`), directory pickers, and permission preset switchers.
     return (
-      id === "ui-schedule" ||
+      id === "ui-schedule" || id === "ui-permission" || id.includes("ui-connector-account") ||
+      id.includes("ui-plugin-manager") || id.includes("ui-plugin-market") ||
       id.includes("dsh-client-ui-schedule") ||
       id.startsWith("ui-settings-") ||
       id.includes("dsh-client-ui-settings-") ||
@@ -987,6 +934,9 @@ export async function apply(ctx) {
         if (isRunning(id)) yield [id, owners.get(id)];
       }
     },
+    onEvent(event, details) {
+      console.log(`[workfollow-dsh-bridge] queue ${event} ${JSON.stringify(details)}`);
+    },
   });
   const disposeAgentStatus = ctx.on("agent/status", ({ agent, status }) => {
     if (!agent.session.header?.parentSession) concurrency.agentStatus(String(agent.session.id), status);
@@ -1003,13 +953,25 @@ export async function apply(ctx) {
         return actor;
       },
       scopedPeer: getOrCreatePeer,
+      scopedAction: action => globalAdminRole.scoped.has(action),
       requestContext,
       owners,
       readAttachment,
       fileFence,
+      branchBlocked: (id, target) => {
+        const env = cfg.environments[owners.get(id)?.envCode];
+        return env?.normalizedPath === normalizePath(target.root) &&
+          Boolean(gitBranches.blockedWorkingTree(id, target.root, target.path));
+      },
       acquire: concurrency.acquire,
       onWorkspaceChanged: (actor) => {
+        syncRegisteredWorkspaces();
         if (actor?.principal) ctx.remoteAccess.invalidate(actor.principal);
+        for (const other of actors.values()) {
+          if (other.principal && other.principal !== actor?.principal) {
+            ctx.remoteAccess.invalidate(other.principal);
+          }
+        }
       },
     });
     privacyReady = true;
@@ -1040,25 +1002,72 @@ export async function apply(ctx) {
     }
 
     const url = new URL(req.url || "/", "http://localhost");
+    // The native metadata endpoint is owner-only. Members can preview inline,
+    // but have no desktop on the bridge host and must never get a native opener.
+    if (!actor.isOwner && req.method === "GET" && url.pathname === "/api/present.host") {
+      res.writeHead(200, { "content-type": "application/json; charset=utf-8", "cache-control": "private, no-store" });
+      res.end(JSON.stringify({ name: "WorkFollow", available: false, fileManager: null }));
+      return;
+    }
+    // Native file, change and export handlers bypass Typert. Bind their URL
+    // parameters too, including handlers which interpret repeated keys differently.
+    const sessionIds = url.searchParams.getAll("sessionId");
+    if (sessionIds.some(id => !canAccessSession(actor, owners.get(id), "session/attachment"))) {
+      logAuthzDeny({ ...actor, layer: "http", action: "session-resource", reason: "session-owner" });
+      res.writeHead(403).end();
+      return;
+    }
     if (url.pathname === "/api/file") {
-      const record = owners.get(url.searchParams.get("sessionId"));
-      const permitted = canAccessSession(actor, record, "session/attachment");
-      if (!permitted || !fileFence.resolveRead(record, url.searchParams.get("path"))) {
+      if (!["GET", "HEAD"].includes(req.method)) return res.writeHead(405).end();
+      const filePath = url.searchParams.get("path");
+      const sessionId = url.searchParams.get("sessionId");
+      let target;
+      if (sessionId) {
+        const record = owners.get(sessionId);
+        target = fileFence.readTarget(record, filePath);
+        if (target && cfg.environments[record.envCode]?.normalizedPath === normalizePath(target.root) &&
+            gitBranches.blockedWorkingTree(sessionId, target.root, target.path)) target = undefined;
+      } else if (filePath) {
+        // The version redirect omits sessionId. Revalidate against the same user's grants.
+        for (const envCode of actor.allowedEnvs) {
+          target = fileFence.readTarget({ userId: actor.userId, envCode }, filePath);
+          if (target) break;
+        }
+      }
+      if (!target) {
+        logAuthzDeny({ ...actor, layer: "http", action: "file", target: filePath, reason: "file-scope" });
         res.writeHead(403, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
         res.end(JSON.stringify({ ok: false, error: { code: "remote-access/denied", message: "无法访问该文件。" } }));
         return;
       }
+      let file;
+      try {
+        file = openPreview(target.path, ctx.get("attachments")?.imageLimits?.maxImageBytes);
+      } catch {
+        // A file can disappear between validation and opening.
+      }
+      if (!file) return res.writeHead(404).end();
+      res.writeHead(200, {
+        "content-type": file.type, "content-length": file.size, "cache-control": "private, no-store",
+        "x-content-type-options": "nosniff", "content-security-policy": "sandbox; default-src 'none'",
+      });
+      if (req.method === "HEAD") {
+        closeSync(file.fd);
+        res.end();
+      } else {
+        await pipeline(createReadStream(null, { fd: file.fd }), res);
+      }
+      return;
     }
     await requestContext.run(actor, () => next());
   }, { global: true });
 
-  // DSH's selectModel RPC also saves the shared default. Scheduled reviews
-  // can choose a model for their own Session without changing that default.
+  // Only ROOT can change the shared default. Member choices stay session-local.
   ctx.inject(["agentDefaultModel"], (modelCtx) => {
     const service = modelCtx.agentDefaultModel;
     const saveSelection = service.saveSelection;
     service.saveSelection = function (selection, ...args) {
-      if (requestContext.getStore()?.codeReview) return Promise.resolve();
+      if (requestContext.getStore()?.isOwner === false) return Promise.resolve();
       return saveSelection.call(this, selection, ...args);
     };
     modelCtx.effect(() => () => { service.saveSelection = saveSelection; });
@@ -1103,6 +1112,55 @@ export async function apply(ctx) {
     });
   }
 
+  const disposeInspectRoute = ctx.webServer.register({
+    kind: "exact", path: "/internal/workfollow/access-inspect", auth: "anonymous",
+    handler(req, res) {
+      const actor = authenticateRequest(req);
+      if ("rejection" in actor) return res.writeHead(actor.rejection).end();
+      if (actor.role !== "ROOT") {
+        logAuthzDeny({ ...actor, layer: "http", action: "access-inspect", reason: "root-required" });
+        return res.writeHead(403).end();
+      }
+      if (req.method !== "GET") return res.writeHead(405).end();
+      const query = new URL(req.url, "http://localhost").searchParams;
+      const userId = query.get("user_id");
+      if (!isSafeId(userId)) return res.writeHead(400).end();
+      const admin = query.get("role") === "ROOT" && cfg.rootAsOwner;
+      const active = query.get("status") !== "DISABLED";
+      const codes = admin ? Object.keys(cfg.environments) : (query.get("allowed_envs") || "").split(",").filter(Boolean);
+      const reasons = [];
+      if (!active) reasons.push("账号已停用");
+      if (!privacyReady) reasons.push("会话隔离服务未就绪");
+      if (!codes.length) reasons.push(admin ? "桥接未配置工作区" : "未加入授权团队");
+      syncRegisteredWorkspaces();
+      const workspaces = codes.map(code => {
+        const name = canonicalEnvCode(code);
+        const env = cfg.environments[name];
+        const workspace_id = workspaceIdByEnv.get(name) ?? null;
+        let path_exists = false;
+        try { path_exists = !!env && statSync(env.path).isDirectory(); } catch { /* inaccessible */ }
+        if (!env) reasons.push(code + " 未在 bridge.json 配置");
+        else if (!path_exists) reasons.push(code + " 工作区目录不存在或不可访问");
+        else if (!workspace_id) reasons.push(code + " 工作区未注册");
+        return { env_code: code, workspace_id, path_exists };
+      });
+      const can_create_session = active && privacyReady && workspaces.some(row => row.path_exists && row.workspace_id);
+      // Agent-local tools are registered by the preset. Never create a probe session or impersonate the target.
+      const live = ctx.agents.list().find(agent => {
+        const record = owners.get(String(agent.session.id));
+        return record?.userId === userId && !record.isScheduled && codes.includes(record.envCode) &&
+          agentPreset(agent) === STANDARD_PRESET;
+      });
+      const allowed = admin ? ADMIN_CHAT_TOOLS : MEMBER_CHAT_TOOLS;
+      const tools = live ? live.ctx.tools.getAll(live).filter(tool => allowed.has(tool.name)) : null;
+      res.writeHead(200, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+      res.end(JSON.stringify({ workspaces, can_create_session, reasons,
+        tool_count: can_create_session ? (tools?.length ?? allowed.size) : 0,
+        tool_source: tools ? "session" : "policy",
+      }));
+    },
+  });
+
   const disposeLimitsRoute = ctx.webServer.register({
     kind: "exact",
     path: "/internal/workfollow/limits",
@@ -1121,6 +1179,7 @@ export async function apply(ctx) {
       }
       if (req.method === "PUT") {
         if (auth.role !== "ROOT") {
+          logAuthzDeny({ ...auth, layer: "http", action: "limits", reason: "root-required" });
           res.writeHead(403, { "content-type": "application/json; charset=utf-8" });
           res.end(JSON.stringify({ detail: "ROOT role required" }));
           return;
@@ -1143,7 +1202,7 @@ export async function apply(ctx) {
           !Number.isInteger(nextAdminReserved) || nextAdminReserved < 0 || nextAdminReserved > 10 ||
           !Number.isInteger(nextMaxPerUser) || nextMaxPerUser < 1 || nextMaxPerUser > 10 ||
           !Number.isInteger(nextMaxQueueSize) || nextMaxQueueSize < 0 || nextMaxQueueSize > 200 ||
-          !Number.isInteger(nextTimeoutSec) || nextTimeoutSec < 5 || nextTimeoutSec > 600
+          !Number.isInteger(nextTimeoutSec) || nextTimeoutSec < 5 || nextTimeoutSec > 3600
         ) {
           res.writeHead(400, { "content-type": "application/json; charset=utf-8" });
           res.end(JSON.stringify({ detail: "concurrency limit values out of range" }));
@@ -1197,6 +1256,11 @@ export async function apply(ctx) {
       res.setHeader("content-type", "application/json; charset=utf-8");
       try {
         const body = await readJsonBody(req);
+        if (!actor.isOwner && !actor.allowedEnvs.size && !["list", "download", "delete"].includes(body.action)) {
+          logAuthzDeny({ ...actor, layer: "http", action: "files", reason: "workspace-required" });
+          res.writeHead(403).end(JSON.stringify({ detail: "尚未获准使用工作区" }));
+          return;
+        }
         const result = managePersonalFile(userWorkspaces, userFiles, actor.userId, body);
         if (Buffer.isBuffer(result)) {
           res.writeHead(200, { "content-type": "application/octet-stream", "content-disposition": "attachment" }).end(result);
@@ -1204,6 +1268,7 @@ export async function apply(ctx) {
           res.end(JSON.stringify({ ...result, ttlDays: cfg.ttlDays }));
         }
       } catch (err) {
+        logAuthzDeny({ ...actor, layer: "file", action: "files", reason: "personal-file-unavailable" });
         const detail = err.code || err instanceof TypeError ? "无法访问该文件。" : err.message;
         res.writeHead(400).end(JSON.stringify({ detail }));
       }
@@ -1236,6 +1301,7 @@ export async function apply(ctx) {
       if (!shared) {
         const record = owners.get(fileRef);
         if (!canAccessSession(actor, record, "session/page") || record.userId !== actor.userId) {
+          logAuthzDeny({ ...actor, layer: "http", action: "download", reason: "session-owner" });
           res.writeHead(403).end();
           return;
         }
@@ -1334,6 +1400,7 @@ export async function apply(ctx) {
     disposeIpGuardWs();
     ctx.webServer.collectIndexInjections = origCollectIndexInjections;
     disposeWaterfall();
+    disposeInspectRoute();
     disposeLimitsRoute();
     disposePersonalFiles();
     disposeUserFileRoute();

@@ -288,8 +288,7 @@ function runSubprocess({ command, args, cwd, env, stdinText, timeoutMs, signal }
   });
 }
 
-export function createDiagnosticsService({ configPath, skillDirs = [], diagnostics = {} }) {
-  const configDir = dirname(resolve(configPath));
+export function createDiagnosticsService({ configPath, configDir = dirname(resolve(configPath)), skillDirs = [], diagnostics = {} }) {
   const raw = isPlainRecord(diagnostics) ? diagnostics : {};
   const enabled = raw.enabled !== false;
   const pythonBin = typeof raw.python_bin === 'string' && raw.python_bin.trim()
@@ -329,7 +328,10 @@ export function createDiagnosticsService({ configPath, skillDirs = [], diagnosti
     const candidates = [];
     if (byEnv) candidates.push(resolve(configDir, byEnv));
     else if (configuredEnvFile) candidates.push(resolve(configDir, configuredEnvFile));
-    else if (scope?.root) candidates.push(join(scope.root, 'kb-env.json'));
+    else {
+      candidates.push(join(configDir, '.secrets', 'kb-env.json'));
+      if (scope?.root) candidates.push(join(scope.root, 'kb-env.json'));
+    }
     for (const candidate of candidates) {
       const resolved = resolveRegularFile(candidate);
       if (resolved) return resolved;

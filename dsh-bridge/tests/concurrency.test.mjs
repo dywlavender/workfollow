@@ -130,3 +130,63 @@ test('a rejected prompt returns the reserved seat and the current role controls 
   controller.abort();
   assert.equal((await former).error.code, 'workfollow/cancelled');
 });
+
+test('queued tasks preserve earlier waiters when new tasks arrive, cancel, or skip ineligible heads', async (t) => {
+  const events = [];
+  const limits = { maxConcurrent: 1, adminReservedConcurrent: 0, maxPerUser: 1, maxQueueSize: 5, queueWaitTimeoutMs: 5000 };
+  const running = new Map();
+  const pools = createConcurrencyPools({
+    limits,
+    runningSessions: () => running,
+    isRunning: (id) => running.has(id),
+    onEvent: (event, details) => events.push({ event, ...details }),
+  });
+  t.after(() => pools.close());
+
+  const start = (record, id, slot) => {
+    assert.equal(slot.ok, true);
+    running.set(id, record);
+    pools.agentStatus(id, 'running');
+    slot.release(true);
+  };
+  const end = (id) => {
+    running.delete(id);
+    pools.agentStatus(id, 'idle');
+  };
+
+  // A running, B queues, then C queues, then D queues — B must stay at head and run first.
+  const a = member('a');
+  const b = member('b');
+  const c = member('c');
+  const d = member('d');
+  start(a, 's-a', pools.acquire(a, 's-a', new AbortController().signal, () => false));
+  const cB = new AbortController();
+  const cC = new AbortController();
+  const cD = new AbortController();
+  const pB = pools.acquire(b, 's-b', cB.signal, () => false);
+  const pC = pools.acquire(c, 's-c', cC.signal, () => false);
+  const pD = pools.acquire(d, 's-d', cD.signal, () => false);
+  assert.deepEqual(pools.load().queued_users.map((u) => u.user_id), ['b', 'c', 'd']);
+
+  // Cancelling C removes only C; B and D remain intact.
+  cC.abort();
+  assert.equal((await pC).error.code, 'workfollow/cancelled');
+  assert.deepEqual(pools.load().queued_users.map((u) => u.user_id), ['b', 'd']);
+
+  // A finishes -> B runs; aborting B's controller after admission must NOT evict D.
+  end('s-a');
+  const slotB = await pB;
+  cB.abort();
+  assert.deepEqual(pools.load().queued_users.map((u) => u.user_id), ['d']);
+  start(b, 's-b', slotB);
+  end('s-b');
+  const slotD = await pD;
+  assert.equal(slotD.ok, true);
+  start(d, 's-d', slotD);
+  end('s-d');
+  assert.equal(pools.load().queued, 0);
+  assert(events.some((e) => e.event === 'enqueue' && e.userId === 'b'));
+  assert(events.some((e) => e.event === 'admit' && e.userId === 'b'));
+  assert(events.some((e) => e.event === 'cancelled' && e.userId === 'c'));
+  assert(events.some((e) => e.event === 'admit' && e.userId === 'd'));
+});

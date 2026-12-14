@@ -37,11 +37,9 @@
   disabled: true
 - id: ui-open-in-app
   disabled: true
-- id: ui-settings-plugins
-  disabled: true
 - id: ui-settings-account
   disabled: true
-- id: ui-plugin-manager
+- id: ui-account-notifications
   disabled: true
 - id: cordis-client-runner
   disabled: true
