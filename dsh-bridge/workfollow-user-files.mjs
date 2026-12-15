@@ -144,6 +144,28 @@ export function createFileFence({
     return undefined;
   }
 
+  // Diagnostic only. A missing entry never becomes an authorized read target.
+  function missingCodeFile(record, path) {
+    const base = workspace(record);
+    if (!base || typeof path !== 'string' || !path) return false;
+    const file = resolve(base, path);
+    if (!under(base, file) || isPrivateRelativePath(relative(base, file))) return false;
+    for (const blocked of protectedRoots(record)) {
+      if (under(blocked, file) && !under(blocked, base)) return false;
+    }
+    let candidate = file;
+    while (!samePath(candidate, base)) {
+      try {
+        lstatSync(candidate);
+        return candidate !== file && samePath(readTarget(record, candidate)?.root, real(base));
+      } catch (error) {
+        if (error.code !== 'ENOENT') return false;
+        candidate = dirname(candidate);
+      }
+    }
+    return samePath(readTarget(record, base)?.root, real(base));
+  }
+
   function searchExclusions(cwd) {
     const blocked = Object.values(environments).map(({ path }) => real(path) ?? path)
       .concat(privateDirs.flatMap(dir => [dir, real(dir) ?? dir]));
@@ -155,7 +177,7 @@ export function createFileFence({
   }
 
   return {
-    readTarget, searchExclusions,
+    readTarget, missingCodeFile, searchExclusions,
     resolveRead: (record, path, base) => readTarget(record, path, base)?.path,
   };
 }

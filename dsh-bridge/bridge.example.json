@@ -13,6 +13,13 @@
   "custom_skill_dirs": [],
   "user_workspace_quota_mib": 1024,
   "user_files_ttl_days": 7,
+  "kb_eval": {
+    "enabled": true,
+    "notify_policy": "always",
+    "target_admin_usernames": [],
+    "blind_spot_min_steps": 8,
+    "missed_trigger_min_steps": 10
+  },
   "usage_audit": {
     "enabled": true,
     "retention_days": 30,

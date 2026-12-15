@@ -86,7 +86,7 @@ function parseEventResultPayload(payload) {
 // The real admin peer still owns the page and vetted management calls. All
 // other work uses the scoped peer so DSH also filters list and stream results.
 export function protectGateway(gateway, {
-  actorForPeer, scopedPeer, scopedAction, requestContext, owners, readAttachment, fileFence, branchBlocked, acquire, onWorkspaceChanged, beforePrompt,
+  actorForPeer, scopedPeer, scopedAction, requestContext, owners, readAttachment, fileFence, branchBlocked, acquire, onWorkspaceChanged, beforePrompt, onFeedback,
 }) {
   const { prepareInvocation, dispatchRpc, openWireStream, claimsEndpoint, startRemoteEvent } = gateway;
   if ([prepareInvocation, dispatchRpc, openWireStream, claimsEndpoint].some((method) => typeof method !== 'function')) {
@@ -271,6 +271,10 @@ export function protectGateway(gateway, {
     try {
       result = await requestContext.run({ ...actor, action }, () => dispatchRpc.call(this, action, payload, signal, peer));
       if (result.ok) {
+        if (result.value?.ok && !actor.isOwner && record?.userId === actor.userId && !record.isScheduled &&
+            (action === 'messageFeedback/put' || action === 'messageFeedback/delete')) {
+          try { onFeedback?.(actor,payload.args.request,action.endsWith('/delete')) } catch { console.warn('反馈采集失败') }
+        }
         if ((action === 'workspace/create' || action === 'workspace/delete') && actor.isOwner) {
           onWorkspaceChanged?.(actor);
         }

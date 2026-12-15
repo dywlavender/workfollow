@@ -1,3 +1,4 @@
+import { kbEvalTools } from '../workfollow-kb-eval.mjs'
 import { auditTools, auditWorker } from '../workfollow-usage-audit.mjs'
 import { randomUUID } from 'node:crypto'
 import { setImmediate as yieldToEvents } from 'node:timers/promises'
@@ -198,7 +199,7 @@ if (isMain(import.meta.url) && process.send) {
     const { name, args, session } = request
     let result
     try {
-      if (auditTools.has(name)) {
+      if (auditTools.has(name) || kbEvalTools.has(name)) {
         result = await auditWorker(name, args, controller.signal)
       } else {
         const config = loadPatrolConfig(name === 'wf_publish_patrol_report' && !args.run_id)

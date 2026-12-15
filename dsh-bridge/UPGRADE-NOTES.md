@@ -4,6 +4,15 @@
 
 ---
 
+## 0.1.22 升级要点
+
+需**同时更新 WorkFollow 与 DSH 桥接**（无数据库迁移，保留原有 `.env`、`bridge.json`、`.dsh-home`、`.secrets` 与自动化配置）：
+
+1. **新增线上「知识底座效果评估」闭环（仅统计普通成员，排除 `ROOT` 管理员）**：
+   - 桥接层在现有审计流中轻量补记 `tool_sequence`、`kb_docs_read`、`code_dirs_read`、`tool_errors`、`assistant_msg_ids` 与 DSH 原生点赞/点踩反馈（`messageFeedback`）；放宽单行缓冲至 `6 KiB` 并支持全字段安全裁剪，保留 `/api/...` 等正常接口路径。
+   - 新增原生定时任务专用工具 `wf_collect_kb_health` 与 `wf_publish_kb_health_report`（提示词以 `【知识评估】` 开头独立运行，与使用审计、代码巡检三者互斥），自动输出命中 vs 未命中效率对照、疑似过期文档、高频盲区、僵尸文档和典型难题草案，仅投递到 `ROOT` 个人笔记「知识底座效果评估」目录。
+2. **配套离线黄金题集 A/B 回归评测**：在 `知识底座/evals/` 提供 `run-eval.mjs`，支持「裸仓 vs 知识底座」和「改前 vs 改后」双模式回归验证。
+
 ## 0.1.21 升级要点
 
 需**同时更新 WorkFollow 与 DSH 桥接**（无数据库迁移，保留原有 `.env`、`bridge.json`、`.dsh-home`、`.secrets` 与自动化配置）：

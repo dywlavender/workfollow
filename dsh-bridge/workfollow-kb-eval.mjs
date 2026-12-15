@@ -1,0 +1,249 @@
+import { readdir } from 'node:fs/promises'
+import { createReadStream } from 'node:fs'
+import { createInterface } from 'node:readline'
+import { join, win32, posix } from 'node:path'
+import { reminderPrompt, wfReportDraft } from './workfollow-schedule-history.mjs'
+
+export const kbEvalTools = new Set(['wf_collect_kb_health','wf_publish_kb_health_report'])
+export const kbEvalPrompt = text => wfReportDraft(reminderPrompt(text)).text.trimStart().startsWith('【知识评估】')
+export const cleanText = value => String(value ?? '')
+  .replace(/(?<![a-z0-9_.-])(?:[a-z]:[\\/]|\\\\|\/(?:Users|home|etc|var|opt|tmp|root|usr|private|Volumes|mnt|proc|sys)\/)[^\s，。；、"'<>]+/gi,'[路径]')
+  .replace(/\x60{3}[\s\S]*?(?:\x60{3}|$)/g,'[代码省略]')
+
+function classify(path, cfg, env) {
+  if (!path || typeof path !== 'string') return {kind:'personal'}
+  const root = cfg.environments?.[env]?.path
+  const api = /^[a-z]:/i.test(root || path) ? win32 : posix
+  const target = api.resolve(root || '.', path)
+  function relative(dir) {
+    if (!dir) return
+    const rel = api.relative(dir,target).replaceAll('\\','/')
+    if (rel && !rel.startsWith('..') && !api.isAbsolute(rel)) return rel
+  }
+  if (relative(api.join(cfg.home,'attachments'))) return {kind:'attachment'}
+  if ([cfg.home,cfg.userDataDir,cfg.stateDir,cfg.configDir].some(relative)) return {kind:'personal'}
+  for (const dir of cfg.skillDirs ?? []) {
+    const rel = relative(dir)
+    if (rel) return {kind:'kb',target:rel}
+  }
+  const rel = relative(root)
+  if (rel && /(^|\/)(?:\.env|\.git|\.secrets|user-workspaces|attachments)(?:\/|$)/i.test(rel)) return {kind:'blocked'}
+  return rel ? {kind:'code',target:rel} : {kind:'personal'}
+}
+
+export function createTrace(row, cfg) {
+  const calls = new Map()
+  const secrets = new Set()
+  const seq = [], docs = [], dirs = [], errors = [], ids = []
+  Object.assign(row,{record_type:'turn',tool_sequence:seq,kb_docs_read:docs,code_dirs_read:dirs,
+    tool_errors:errors,assistant_msg_ids:ids, error_count:0, missing_count:0})
+  const unique = (arr,s,max=12) => { if (s && !arr.includes(s) && arr.length<max) arr.push(s) }
+  let lastDoc
+  return {
+    call(data,a) {
+      const path = a?.file_path ?? a?.path ?? a?.filename
+      const loc = data.name==='read' ? classify(path,cfg,row.env_code) : {}
+      const label = data.name==='skill' ? 'skill:'+String(a?.name ?? a?.skill ?? '').replace(/[^a-z0-9_-]/gi,'').slice(0,80)
+        : data.name==='read' ? 'read:'+loc.kind : data.name
+      const index=seq.length<24 ? seq.push(label)-1 : -1
+      calls.set(data.callId,{...loc,index,name:data.name,path,previous:lastDoc,skill:label.slice(6)})
+    },
+    read(path,resolved) {
+      for(const c of calls.values()) if(c.name==='read' && c.path===path) {
+        if(resolved===null) c.missing=true
+        else {
+          Object.assign(c,classify(resolved,cfg,row.env_code))
+          if(c.index>=0) seq[c.index]='read:'+c.kind
+        }
+      }
+    },
+    deny(path) {
+      for(const c of calls.values()) if(c.name==='read' && (!path || path===c.path)) c.denied=true
+    },
+    result(data) {
+      const id=data.message?.toolCallId ?? data.message?.callId ?? data.callId
+      const c=calls.get(id)
+      if (!c) return
+      calls.delete(id)
+      const failed=c.missing || c.denied || data.message?.isError || data.error?.code
+      const blocked=failed && (c.denied || /DENIED|FORBIDDEN|BLOCKED/.test(data.error?.code))
+      const kind=blocked?'blocked':c.kind
+      if (c.path && (blocked || !['code','kb'].includes(kind))) secrets.add(String(c.path).split(/[\\/]/).pop())
+      if (failed) {
+        row.error_count++
+        const code=String(c.missing?'FS_NOT_FOUND':data.error?.code || 'ERROR').replace(/[^A-Z0-9_]/g,'').slice(0,60)
+        if(code==='FS_NOT_FOUND') row.missing_count++
+        if(c.index>=0) seq[c.index]=(blocked?'read:blocked':seq[c.index])+':ERR'
+        if(errors.length<8) errors.push({tool:c.name,code,kind,
+          ...(kind==='code' && code==='FS_NOT_FOUND' ? {target:c.target.slice(0,300),after_doc:c.previous ?? null}: {})})
+      } else if(c.name==='skill') unique(row.skills_used,c.skill)
+      else if (kind==='kb') {
+        lastDoc=c.target.slice(0,300)
+        unique(docs,lastDoc)
+      } else if (kind==='code') unique(dirs,c.target.split('/').slice(0,-1).slice(0,3).join('/'))
+    },
+    assistant(id) { unique(ids,id,24) },
+    finish() {
+      for(const c of calls.values()) if(c.path && (c.denied||!['code','kb'].includes(c.kind))) secrets.add(String(c.path).split(/[\\/]/).pop())
+      for (const item of row.attachments) { secrets.add(item.name); item.name='attachment' }
+      for (const key of ['prompt_text','reply_excerpt']) {
+        row[key]=cleanText(row[key])
+        for (const name of secrets) if(name) row[key]=row[key].replaceAll(name,'[个人文件]')
+      }
+    }
+  }
+}
+
+async function inventory(roots) {
+  const skills=new Set(), docs=new Set()
+  async function scan(root, prefix='',refs=false) {
+    let entries
+    try { entries=await readdir(join(root,prefix),{withFileTypes:true}) }
+    catch(e) { if(e.code==='ENOENT' && prefix) return; throw e }
+    for (const item of entries) {
+      if(item.name.startsWith('.') || item.isSymbolicLink()) continue
+      const path=prefix+item.name
+      if(item.isFile() && item.name==='SKILL.md') {
+        skills.add(prefix.split('/')[0] || root.split(/[\\/]/).pop())
+        docs.add(path)
+      } else if(item.isFile() && refs && /\.md$/i.test(path)) docs.add(path)
+      else if(item.isDirectory() && (!prefix || refs || item.name==='references'))
+        await scan(root,path+'/',refs || item.name==='references')
+    }
+  }
+  for (const root of roots) await scan(root)
+  return {skills,docs}
+}
+
+const development=/业务|代码|系统|日志|需求|测试|研发|接口|评审|排查|故障|分支|数据库|SQL|bug/i
+const correction=/不对|错了|不是这个|漏了|没看全|看错分支|实际上是|应该是/
+const sum = a=>a.reduce((n,x)=>n+x,0)
+function averages(list) {
+  const avg=key=>list.length ? +(sum(list.map(s=>s[key]))/list.length).toFixed(2) : null
+  return {sessions:list.length,...Object.fromEntries(['steps','search','read','errors','missing','duration_ms','input_tokens'].map(k=>[k,avg(k)]))}
+}
+
+export async function collectKbHealth(dir,range,cfg,_post,args) {
+  const {skills,docs}=await inventory(cfg.skillDirs)
+  const groups=new Map(), votes=new Map(), stale=new Map(), blind=new Map(), samples=[]
+  let corrupt=0, turns=0, tokens=0, corrected=0, truncated=0
+  for (const day of range) {
+    try {
+      for await(const line of createInterface({input:createReadStream(join(dir,day+'.jsonl')),crlfDelay:Infinity})) {
+        if(!line.trim()) continue
+        let r
+        try { r=JSON.parse(line) } catch { corrupt++; continue }
+        if(!r?.session_id || !r.user_id || !Array.isArray(r.tool_errors??[]) || !Array.isArray(r.skills_used??[]) ||
+           !Array.isArray(r.kb_docs_read??[]) || !Array.isArray(r.code_dirs_read??[]) || !Array.isArray(r.tool_sequence??[])) {corrupt++; continue}
+        if(!cfg.include_admins && r.role==='ROOT') continue
+        if(!Array.isArray(r.assistant_msg_ids??[]) || (r.tool_errors??[]).some(e=>!e||typeof e!=='object') ||
+          Object.values(r.tools_used??{}).some(n=>!Number.isFinite(n))) {corrupt++;continue}
+        const key=r.user_id+':'+r.session_id
+        if(r.record_type==='feedback') {
+          const k=key+':'+r.message_id
+          if(r.rating==='delete') votes.delete(k)
+          else votes.set(k,{key,...r})
+          continue
+        }
+        if(!groups.has(key)) groups.set(key,[])
+        groups.get(key).push(r)
+      }
+    } catch(e) {if(e.code!=='ENOENT') throw e}
+  }
+  const sessions=[], members=new Set()
+  function sample(type,r,extra={}) {
+    samples.push({type,question:cleanText(r?.prompt_text).slice(0,2000),reply:cleanText(r?.reply_excerpt).slice(0,400),
+      docs:r?.kb_docs_read,sequence:r?.tool_sequence,...extra})
+  }
+  for(const v of votes.values()) if(v.rating==='negative') {
+    const rows=groups.get(v.key)
+    const match=rows?.find(r=>r.assistant_msg_ids?.includes(v.message_id))
+    sample('negative_feedback',match ?? (rows?.length===1&&!rows[0].assistant_msg_ids?.length?rows[0]:null),{category:v.category,note:cleanText(v.note),matched:!!match})
+  }
+  for(const rows of groups.values()) {
+    const s={steps:0,read:0,search:0,grep:0,errors:0,missing:0,input_tokens:0,duration_ms:0,skills:new Set(),dirs:new Set(),first:rows[0],hit:false}
+    for(const r of rows) {
+      const t=r.tools_used??{}
+      s.steps+=sum(Object.values(t))
+      s.read+=t.read??0
+      s.grep+=t.grep??0
+      s.search+=(t.grep??0)+(t.glob??0)
+      s.input_tokens+=r.usage?.input_tokens??0
+      s.duration_ms+=r.duration_ms??0
+      s.errors+=r.error_count??r.tool_errors?.length??0
+      s.missing+=r.missing_count??r.tool_errors?.filter(e=>e.code==='FS_NOT_FOUND').length??0
+      for(const name of r.skills_used??[]) {
+        s.skills.add(name)
+        if(/-knowledge$/i.test(name)) s.hit=true
+        docs.delete(name+'/SKILL.md')
+      }
+      for(const doc of r.kb_docs_read??[]) {docs.delete(doc);s.hit=true}
+      for(const d of r.code_dirs_read??[]) s.dirs.add(d)
+    }
+    if(!s.steps && !s.skills.size && !s.hit && !rows.some(r=>development.test(r.prompt_text))) continue
+    sessions.push(s)
+    members.add(s.first.user_id)
+    if(!s.skills.size && s.steps>=cfg.missed_trigger_min_steps && rows.some(r=>development.test(r.prompt_text))) sample('missed_skill_trigger',s.first)
+    if(!s.hit && s.read+s.grep>=cfg.blind_spot_min_steps) for(const d of s.dirs) blind.set(d,(blind.get(d)??0)+1)
+    let searches=0, docRow
+    for(const [i,r] of rows.entries()) {
+      turns++
+      tokens+=(r.usage?.input_tokens??0)+(r.usage?.output_tokens??0)
+      if(r.truncated) truncated++
+      if((i && correction.test(r.prompt_text)) || /abort|cancel/.test(r.status)) {corrected++;sample('implicit_correction',r)}
+      const seq=r.tool_sequence??[]
+      for(const step of seq) {
+        if(step==='read:kb') docRow=r
+        else if(docRow && /^(grep|glob)/.test(step) && ++searches===12) sample('stale_or_misleading',docRow,{reason:'search_after_doc'})
+      }
+      for(const e of r.tool_errors??[]) {
+        if(e.kind!=='code' || e.code!=='FS_NOT_FOUND') continue
+        const doc=e.after_doc===undefined && seq.indexOf('read:kb')>=0 && seq.indexOf('read:code:ERR')>seq.indexOf('read:kb')
+          ? r.kb_docs_read?.at(-1) : e.after_doc
+        if(!doc) continue
+        const entry=stale.get(doc)??{doc,count:0,examples:[]}
+        entry.count++
+        if(e.target && entry.examples.length<3) entry.examples.push(e.target)
+        stale.set(doc,entry)
+        sample('stale_or_misleading',r,{doc,missing:e.target})
+      }
+    }
+  }
+  const dirs=[...blind].sort((a,b)=>b[1]-a[1]).slice(0,15).map(([dir,count])=>({dir,count}))
+  for(const {dir} of dirs.slice(0,10)) {
+    const example=sessions.find(s=>!s.hit && s.read+s.grep>=cfg.blind_spot_min_steps && s.dirs.has(dir))
+    sample('repeated_hotspots',example.first,{dir})
+  }
+  const order=['negative_feedback','stale_or_misleading','implicit_correction','missed_skill_trigger','repeated_hotspots']
+  samples.sort((a,b)=>order.indexOf(a.type)-order.indexOf(b.type))
+  const triggered=sessions.filter(s=>s.skills.size).length
+  const metrics={skill_trigger_rate:sessions.length?triggered/sessions.length:null,users:members.size,sessions:sessions.length,turns,tokens,corrupt_lines:corrupt,truncated,implicit_corrections:corrected,
+    positive:[...votes.values()].filter(v=>v.rating==='positive').length,negative:samples.filter(s=>s.type==='negative_feedback').length,
+    skills:[...skills].sort().map(name=>{
+      const count=sessions.filter(s=>s.skills.has(name)).length
+      return {name,count,rate:sessions.length?count/sessions.length:null}
+    }),
+    hit:averages(sessions.filter(s=>s.hit)),miss:averages(sessions.filter(s=>!s.hit)),
+    stale_doc_candidates:[...stale.values()],blind_spot_dirs:dirs,unused_kb_docs:[...docs].sort()}
+  const page=args.page??1, limit=args.max_chars??120000
+  if(!Number.isInteger(page)||page<1||!Number.isInteger(limit)||limit<8192||limit>120000) throw new Error('分页参数无效')
+  const result={ok:true,date:range.at(-1),days:range.length,sessions:sessions.length,page,has_findings:samples.some(s=>s.type!=='repeated_hotspots'),items:[]}
+  const overflow=[]
+  for(const key of ['unused_kb_docs','stale_doc_candidates','skills','blind_spot_dirs']) {
+    if(JSON.stringify(metrics).length>limit-500) {
+      overflow.push(...metrics[key].map(value=>({metric:key,value})))
+      metrics[key]=[]
+    }
+  }
+  let current=1,used=500+JSON.stringify(metrics).length
+  for(const item of [...samples,...overflow]) {
+    const size=JSON.stringify(item).length+1
+    if(size>limit-500) throw new Error('请增大 max_chars')
+    if(used+size>limit){current++;used=500}
+    if(page===current) result.items.push(item)
+    used+=size
+  }
+  if(page>current) throw new Error('页码超出范围')
+  if(page===1) result.metrics=metrics
+  return {...result,pages:current}
+}

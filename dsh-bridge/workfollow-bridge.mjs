@@ -14,14 +14,14 @@ import {
 import { canAccessSession, protectGateway, protectSearchProcess, SCHEDULE_HISTORY_ACTIONS, SCHEDULE_USER } from "./workfollow-dsh-privacy.mjs";
 import { connectScheduleHistory, registerScheduleHistory } from "./workfollow-schedule-history.mjs";
 import { createConcurrencyPools } from "./workfollow-concurrency.mjs";
-import { auditTools, createUsageAudit } from "./workfollow-usage-audit.mjs";
+import { createUsageAudit } from "./workfollow-usage-audit.mjs";
 import { createGitBranchService, registerGitBranchTools } from "./workfollow-git-branch.mjs";
 import { registerTeamReportTool } from "./workfollow-team-reports.mjs";
 import { createDiagnosticsService, registerDiagnosticsTools } from "./workfollow-diagnostics.mjs";
 
 export const name = "workfollow-dsh-bridge";
 export const inject = ["webServer", "connection", "remoteAccess", "workspaceRegistry", "sessions", "agents"];
-const BRIDGE_VERSION = "0.1.21";
+const BRIDGE_VERSION = "0.1.22";
 const ADMIN_PERMISSION_VERSION = 2;
 
 const WORKFOLLOW_PRINCIPAL_KIND = "workfollow-user";
@@ -142,7 +142,7 @@ function loadBridgeConfig() {
     userDataDir: raw.user_data_dir ? resolve(dirname(configPath), raw.user_data_dir) : undefined,
     internalToken,
     publicOrigin,
-    usageAudit: raw.usage_audit,
+    usageAudit: raw.usage_audit, kbEval: raw.kb_eval,
     workfollowUrl: raw.workfollow_api_url,
     allowedClientIps,
     rootAsOwner: raw.root_as_owner !== false,
@@ -194,7 +194,7 @@ export async function apply(ctx) {
   const requestContext = new AsyncLocalStorage();
   const searchBypassContext = new AsyncLocalStorage();
   const owners = readOwnersFile(cfg.ownersFile);
-  const usageAudit = createUsageAudit(cfg.home, cfg.usageAudit);
+  const usageAudit = createUsageAudit(cfg.home, cfg.usageAudit, cfg);
   const disposeUsage = ctx.on("session/event", (session, event) => {
     const owner = owners.get(String(session.id));
     const actor = actors.get(owner?.userId);
@@ -600,15 +600,15 @@ export async function apply(ctx) {
       const owner = owners.get(sessionId);
       const actor = actors.get(owner?.userId);
       const deny = (reason, message, target) => {
-        usageAudit.deny(sessionId, reason);
+        usageAudit.deny(sessionId, reason, target);
         logAuthzDeny({ ...(actor ?? owner), layer: target ? "file" : "tool", action: name, target, reason });
         return message;
       };
       if (owner && !owner.isScheduled && !canAccessSession(actor, owner, "session/prompt")) {
         return deny("workspace-revoked", "当前工作区权限已变更。");
       }
-      if (usageAudit.restricted.has(sessionId) && !auditTools.has(name)) {
-        return deny("audit-only", "审计任务仅允许使用审计工具。");
+      if (usageAudit.restricted.has(sessionId) && !usageAudit.restricted.get(sessionId).has(name)) {
+        return deny("audit-only", "该任务只能使用对应的专用工具。");
       }
       if (!owner || !isToolAllowedForAgent(agent, name)) return deny("tool-not-allowed", "该会话不能执行此工具。");
       // System administrators have unrestricted host file read/write access in their own sessions.
@@ -620,6 +620,11 @@ export async function apply(ctx) {
       const normalized = [];
       for (const file of files) {
         const target = fileFence.readTarget(owner, file?.path);
+        if (!target && name === "read" && fileFence.missingCodeFile(owner, file?.path)) {
+          usageAudit.read(sessionId, file.path, null);
+          return "FS_NOT_FOUND";
+        }
+        if (target && name === "read") usageAudit.read(sessionId, file.path, target.path);
         if (!target) return deny("file-scope", "只能读取当前环境、允许的技能目录和本人的文件。", file?.path);
         if (cfg.environments[owner.envCode]?.normalizedPath === normalizePath(target.root)) {
           const blocked = gitBranches.blockedWorkingTree(sessionId, target.root, target.path);
@@ -1012,6 +1017,7 @@ export async function apply(ctx) {
 
   ctx.inject(["typertGateway"], (scope) => {
     const restore = protectGateway(scope.typertGateway, {
+      onFeedback: usageAudit.feedback,
       actorForPeer(peer) {
         const identity = peerIdentities.get(peer);
         const actor = actors.get(identity?.userId);

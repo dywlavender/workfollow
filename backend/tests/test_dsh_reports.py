@@ -290,3 +290,19 @@ def test_private_usage_report(unauthed_client, db, review_teams, dsh_settings):
     notification = db.scalars(select(Notification)).one()
     assert notification.user_id == "root" and notification.data_json["url"].endswith("view=all&note=" + note.id)
     assert db.scalars(select(ExternalNotificationDelivery)).one().username == "review-admin"
+
+
+def test_kb_health_is_private_and_not_a_warning(unauthed_client, db, review_teams, dsh_settings):
+    from app.models.note import Note
+
+    payload = dict(title="知识底座效果体检", folder_name="知识底座效果评估", summary="周报", markdown="## 知识体检",
+                   idempotency_key="kb-eval:2026-12-14:7", has_findings=False, notify_admins=True,
+                   target_usernames=["review-admin", "review-bob"])
+    for _ in range(2):
+        assert unauthed_client.post("/api/dsh/reports/admin-audit", json=payload, headers=HEADERS).status_code == 200
+    note = db.scalars(select(Note)).one()
+    assert note.owner_id == "root" and note.folder.name == "知识底座效果评估"
+    assert db.scalar(select(TeamNote)) is None
+    notification = db.scalars(select(Notification)).one()
+    assert notification.user_id == "root" and "重点关注" not in notification.body
+    assert db.scalars(select(ExternalNotificationDelivery)).one().username == "review-admin"

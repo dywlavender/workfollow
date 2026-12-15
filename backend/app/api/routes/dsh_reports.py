@@ -329,7 +329,7 @@ def publish_admin_audit(payload: AdminAudit, db: DbSession, settings: CurrentSet
             notification_dispatcher.dispatch_event(
                 db, event=action, participant_ids=[admin.id], actor_user_id=None,
                 in_app_type=NotificationType.CODE_REVIEW_REPORT, external_type=NotificationType.CODE_REVIEW_REPORT,
-                title=payload.title, body="发现重点关注会话，审计报告已归档，点击查看个人笔记。",
+                title=payload.title, body="报告已归档，点击查看个人笔记。",
                 external_message=f"【{payload.title}】已归档，请登录查看个人笔记。",
                 data_json={"eventType": action, "noteId": note.id, "url": url},
                 event_key=f"audit:{note.id}", settings=settings, commit=False,

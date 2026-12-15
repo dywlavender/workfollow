@@ -1,3 +1,4 @@
+import { createTrace, cleanText, kbEvalPrompt, kbEvalTools, collectKbHealth } from './workfollow-kb-eval.mjs'
 import { appendFile, mkdir, readdir, unlink } from 'node:fs/promises'
 import { join, dirname, resolve } from 'node:path'
 import { createReadStream } from 'node:fs'
@@ -31,14 +32,16 @@ const excerpt = (v,n) => redact(v).replace(/\x60{3}[\s\S]*?(?:\x60{3}|$)/g,'[代
 const textOf = parts => (parts ?? []).filter(p => p.type === 'text').map(p => p.text).join('\n')
 function encode(row) {
   let line = JSON.stringify(row)
-  while (Buffer.byteLength(line) >= 4095) {
-    const key = ['reply_excerpt','prompt_text','attachments','files_saved','skills_used','deny_reasons']
-      .find(k => row[k].length)
+  while (Buffer.byteLength(line) >= 6143) {
+    const key = ['reply_excerpt','prompt_text','note','attachments','files_saved','skills_used','deny_reasons','code_dirs_read','tool_sequence','assistant_msg_ids','kb_docs_read','tool_errors']
+      .find(k => row[k]?.length)
     if (key) row[key] = row[key].slice(0, Math.floor(row[key].length * 0.8))
-    else {
+    else if (row.tools_used && typeof row.tools_used === 'object') {
       const name = Object.keys(row.tools_used).pop()
       if (!name) throw new Error('oversize')
       delete row.tools_used[name]
+    } else {
+      throw new Error('oversize')
     }
     row.truncated = true
     line = JSON.stringify(row)
@@ -46,17 +49,27 @@ function encode(row) {
   return line + '\n'
 }
 
-export function createUsageAudit(home, options = {}) {
+export function createUsageAudit(home, options = {}, context = {}) {
   const cfg = { ...defaults, ...options }
   const dir = directory(home)
   const active = new Map()
-  const restricted = new Set()
+  const restricted = new Map()
+  const tracking = context.kbEval?.enabled !== false
+  function enqueue(row,now) {
+    pending=pending.then(async()=>{
+      await mkdir(dir,{recursive:true,mode:0o700})
+      await appendFile(join(dir,dayKey(now)+'.jsonl'),encode(row),{mode:0o600})
+    }).catch(warn)
+  }
   let pending = Promise.resolve()
   const warn = () => console.warn('[usage-audit] 审计记录处理失败')
   function event(session, {type, data = {}}, owner) {
     const id = String(session.id)
-    if (owner?.isScheduled && type === 'user/message' && data.source?.kind === 'schedule' &&
-        auditPrompt(textOf(data.content))) restricted.add(id)
+    if (owner?.isScheduled && type === 'user/message' && data.source?.kind === 'schedule') {
+      const prompt=textOf(data.content)
+      if (kbEvalPrompt(prompt)) restricted.set(id,kbEvalTools)
+      else if (auditPrompt(prompt)) restricted.set(id,auditTools)
+    }
     if (type === 'turn/end') restricted.delete(id)
     if (!cfg.enabled || owner?.codeReview || !owner?.userId || owner.userId === '__schedule__' || owner.isScheduled || session.header?.parentSession ||
         (owner.role === 'ROOT' && !cfg.include_admins)) {
@@ -69,11 +82,12 @@ export function createUsageAudit(home, options = {}) {
         prompt_text:'', reply_excerpt:'', attachments:[], tools_used:Object.create(null),
         skills_used:[], files_saved:[], deny_reasons:[], usage:{input_tokens:0,output_tokens:0,cached_tokens:0},
       }})
+      if(tracking) active.get(id).trace=createTrace(active.get(id).row,{...context,home})
       return
     }
     const current = active.get(id)
     if (!current) return
-    const {row, calls} = current
+    const {row, calls, trace} = current
     if (type === 'user/message') {
       if (data.source?.kind === 'schedule') return void active.delete(id)
       if (data.source?.kind && data.source.kind !== 'user') return
@@ -85,17 +99,20 @@ export function createUsageAudit(home, options = {}) {
     } else if (type === 'tool/call') {
       const name = String(data.name ?? '').slice(0, 64)
       row.tools_used[name] = (row.tools_used[name] ?? 0)+1
-      if (!['skill','wf_write_file','wf_save_user_file'].includes(name)) return
+
       let a = data.arguments ?? {}
       if (typeof a === 'string') {
-        try { a = JSON.parse(a) } catch { return }
+        try { a = JSON.parse(a) ?? {} } catch { a={} }
       }
-      if (name === 'skill') row.skills_used.push(String(a.name ?? a.skill ?? '').slice(0, 80))
+      trace?.call(data,a)
+      if (name === 'skill' && !trace) row.skills_used.push(String(a.name ?? a.skill ?? '').slice(0, 80))
       if (['wf_write_file','wf_save_user_file'].includes(name)) calls.set(data.callId, excerpt(a.path ?? a.file_path ?? (a.filename && '报告/'+a.filename),120))
     } else if (type === 'tool/result') {
+      trace?.result(data)
       const path = calls.get(data.message?.toolCallId ?? data.message?.callId)
-      if (path && !data.message.isError) row.files_saved.push(path)
+      if (path && !data.message?.isError && !data.error?.code) row.files_saved.push(/设计|方案|架构|实现/.test(path)?'personal:设计':'personal')
     } else if (type === 'assistant/message' || type === 'assistant/attempt') {
+      trace?.assistant(data.message?.id ?? data.messageId)
       const u = data.usage ?? {}
       row.usage.input_tokens += u.inputTokens ?? ((u.uncachedInputTokens ?? 0)+(u.cacheReadTokens ?? 0)+(u.cacheWriteTokens ?? 0))
       row.usage.output_tokens += u.outputTokens ?? 0
@@ -107,16 +124,21 @@ export function createUsageAudit(home, options = {}) {
       if (!row.prompt_text && !row.attachments.length && !row.deny_reasons.length) return
       const now = new Date()
       Object.assign(row,{ts:now.toISOString(),duration_ms:now-current.start,status:data.reason?.kind})
-      const file = join(dir,dayKey(now)+'.jsonl')
-      pending = pending.then(async () => {
-        await mkdir(dir,{recursive:true,mode:0o700})
-        await appendFile(file,encode(row),{mode:0o600})
-      }).catch(warn)
+      trace?.finish()
+      enqueue(row,now)
     }
   }
   return {
     event(...args) { try { event(...args) } catch { warn() } },
-    deny(id,reason) { active.get(id)?.row.deny_reasons.push(reason) },
+    feedback(actor,request,deleted) {
+      if (!tracking || !cfg.enabled || actor.isOwner || actor.role==='ROOT' || actor.codeReview || !request.messageId) return
+      const now=new Date()
+      enqueue({record_type:'feedback',ts:now.toISOString(),user_id:actor.userId,session_id:request.sessionId,
+        message_id:request.messageId,rating:deleted?'delete':request.rating,
+        ...(!deleted && {category:request.category,note:cleanText(redact(request.note)).slice(0,400)})},now)
+    },
+    read(id,path,resolved) { active.get(id)?.trace?.read(path,resolved) },
+    deny(id,reason,path) { active.get(id)?.trace?.deny(path); active.get(id)?.row.deny_reasons.push(reason) },
     restricted, flush:()=>pending,
     async sweep() {
       if (!Number.isInteger(cfg.retention_days) || cfg.retention_days < 1) return
@@ -141,6 +163,7 @@ async function collect(dir, range, cfg, post, args) {
         let row
         try { row = JSON.parse(line) } catch { corruptLines++; continue }
         if (!row || typeof row !== 'object' || !row.user_id || !row.session_id) { corruptLines++; continue }
+        if (row.record_type === 'feedback') continue
         if (row.role === 'ROOT' && !cfg.include_admins) continue
         const key = row.user_id+':'+row.session_id
         const group = groups.get(key) ?? {user_id:row.user_id,session_id:row.session_id,env_code:row.env_code,
@@ -205,7 +228,15 @@ async function collect(dir, range, cfg, post, args) {
 export async function auditWorker(name,args,signal) {
   const path = resolve(process.env.WF_DSH_BRIDGE_CONFIG)
   const bridge = readJson(path)
+  const kb=kbEvalTools.has(name)
   const cfg = {...defaults,...bridge.usage_audit}
+  if (kb) {
+    const options=bridge.kb_eval ?? {}
+    if(options.enabled===false) throw new Error('知识评估未启用')
+    Object.assign(cfg,{notify_policy:options.notify_policy ?? 'always',target_admin_usernames:options.target_admin_usernames ?? [],
+      blind_spot_min_steps:options.blind_spot_min_steps ?? 8,missed_trigger_min_steps:options.missed_trigger_min_steps ?? 10,
+      skillDirs:(bridge.custom_skill_dirs??[]).filter(Boolean).map(d=>resolve(dirname(path),d))})
+  }
   if (!cfg.enabled) throw new Error('审计未启用')
   if (!Array.isArray(cfg.target_admin_usernames) || cfg.target_admin_usernames.some(n=>typeof n !== 'string' || !n.trim()) ||
       !['never','always','findings_only'].includes(cfg.notify_policy)) throw new Error('审计投递配置错误')
@@ -224,10 +255,10 @@ export async function auditWorker(name,args,signal) {
   }
   const today = dayKey(new Date())
   const date = args.date ?? shift(today,-1)
-  const days = args.days ?? 1
-  if (!Number.isInteger(days) || days<1 || days>7 || date>=today) throw new Error('只允许已结束的 1 至 7 个自然日')
+  const days = args.days ?? (kb?7:1)
+  if (!Number.isInteger(days) || days<1 || days>(kb?30:7) || date>=today) throw new Error('日期范围无效或包含未结束的自然日')
   const range = Array.from({length:days},(_,i)=>shift(date,i-days+1))
-  const pending = join(home,'.automation-state','audit-pending')
+  const pending = join(home,'.automation-state',kb?'kb-eval-pending':'audit-pending')
   await mkdir(pending,{recursive:true,mode:0o700})
   async function deliver(file) {
     const saved = readJson(file)
@@ -241,20 +272,21 @@ export async function auditWorker(name,args,signal) {
     await unlink(file).catch(e=>{if(e.code!=='ENOENT') throw e})
     return {ok:true,recipients:result.published.length}
   }
-  if (name === 'wf_collect_usage_audit') {
+  if (name === 'wf_collect_usage_audit' || name === 'wf_collect_kb_health') {
     let failed = 0
     for (const file of await readdir(pending)) {
-      if (/^\d{4}-\d\d-\d\d-[1-7]\.json$/.test(file)) {
+      if (/^\d{4}-\d\d-\d\d-\d{1,2}\.json$/.test(file)) {
         try { await deliver(join(pending,file)) } catch { failed++ }
       }
     }
-    return {...await collect(directory(home),range,cfg,post,args),pending_failed:failed}
+    return {...await (kb?collectKbHealth:collect)(directory(home),range,cfg,post,args),pending_failed:failed}
   }
-  if (name !== 'wf_publish_admin_audit_report' || !args.markdown?.trim() || typeof args.has_findings !== 'boolean') throw new Error('审计报告参数无效')
+  if (name !== (kb?'wf_publish_kb_health_report':'wf_publish_admin_audit_report') || !args.markdown?.trim() || typeof args.has_findings !== 'boolean') throw new Error('审计报告参数无效')
   const file = join(pending,date+'-'+days+'.json')
-  const title = '代码助手使用审计 '+range[0]+(days>1?' 至 '+date:'')
+  const title = kb?'知识底座效果体检 '+range[0]+' 至 '+date:'代码助手使用审计 '+range[0]+(days>1?' 至 '+date:'')
   const report = {title,summary:title,target_usernames:cfg.target_admin_usernames,markdown:redact(args.markdown),has_findings:args.has_findings,
-    idempotency_key:'usage:'+date+':'+days,
+    ...(kb && {folder_name:'知识底座效果评估'}),
+    idempotency_key:(kb?'kb-eval:':'usage:')+date+':'+days,
     notify_admins:cfg.notify_policy==='always' || (cfg.notify_policy==='findings_only' && args.has_findings)}
   if (!readJson(file,null)) writePrivate(file,JSON.stringify(report))
   return deliver(file)
