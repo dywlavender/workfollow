@@ -263,3 +263,30 @@ def test_root_can_send_outside_own_teams_without_environment_grant(unauthed_clie
     [published] = response.json()["published"]
     assert published["team_name"] == "团队 C" and published["external_count"] == 1
     assert db.scalar(select(ExternalNotificationDelivery.username)) == "review-bob"
+
+
+def test_private_usage_report(unauthed_client, db, review_teams, dsh_settings):
+    from app.models.note import Note, Folder
+
+    directory = "/api/dsh/reports/user-directory"
+    publish = "/api/dsh/reports/admin-audit"
+    data = {"user_ids": ["bob"]}
+    report = dict(title="审计日报", summary="内部摘要", markdown="## 仅管理员可读", has_findings=True,
+                  idempotency_key="daily:2026-12-15")
+    for url, payload in [(directory, data), (publish, report)]:
+        assert unauthed_client.post(url, json=payload).status_code == 401
+    assert unauthed_client.post(directory, json=data, headers=HEADERS).json()["users"]["bob"]["teams"] == ["团队 B", "团队 C"]
+    assert unauthed_client.post(publish, json=dict(report, target_usernames=["review-bob"]), headers=HEADERS).status_code == 422
+    for repeat in [False, True]:
+        result = unauthed_client.post(publish, json=dict(report, target_usernames=["review-admin", "review-bob"]), headers=HEADERS)
+        assert result.json()["published"][0]["deduplicated"] is repeat
+    note = db.scalars(select(Note)).one()
+    assert note.owner_id == "root" and note.folder.name == "代码助手使用审计"
+    assert db.scalar(select(TeamNote)) is None
+    silent = dict(report, has_findings=False, idempotency_key="daily:2026-12-16", target_usernames=["review-admin"])
+    assert unauthed_client.post(publish, json=silent, headers=HEADERS).status_code == 200
+    assert len(db.scalars(select(Note)).all()) == 2
+    assert len(db.scalars(select(Folder)).all()) == 1
+    notification = db.scalars(select(Notification)).one()
+    assert notification.user_id == "root" and notification.data_json["url"].endswith("view=all&note=" + note.id)
+    assert db.scalars(select(ExternalNotificationDelivery)).one().username == "review-admin"

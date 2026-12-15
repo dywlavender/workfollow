@@ -142,8 +142,9 @@ onBeforeUnmount(() => {
             <main class="main-area">
               <div class="route-content-frame">
                 <RouterView v-slot="{ Component }">
+                  <!-- v-if 会自动生成固定的分支 key，需按页面区分缓存，避免跨路由复用。 -->
                   <KeepAlive :include="cachedPageNames">
-                    <component :is="Component" v-if="!assistantVisible" />
+                    <component :is="Component" v-if="!assistantVisible" :key="route.name" />
                   </KeepAlive>
                 </RouterView>
                 <component

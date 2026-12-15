@@ -1,3 +1,4 @@
+import { auditTools, auditWorker } from '../workfollow-usage-audit.mjs'
 import { randomUUID } from 'node:crypto'
 import { setImmediate as yieldToEvents } from 'node:timers/promises'
 import { isMain, isSameOrInsideReal, loadPatrolConfig, logger, readJson, sameDirectory, validateGitBranch, writeJson } from './config.mjs'
@@ -197,9 +198,13 @@ if (isMain(import.meta.url) && process.send) {
     const { name, args, session } = request
     let result
     try {
-      const config = loadPatrolConfig(name === 'wf_publish_patrol_report' && !args.run_id)
-      const operation = name === 'wf_sync_and_diff' ? syncAndDiff : publishPatrolReport
-      result = await operation(config, args, session, controller.signal)
+      if (auditTools.has(name)) {
+        result = await auditWorker(name, args, controller.signal)
+      } else {
+        const config = loadPatrolConfig(name === 'wf_publish_patrol_report' && !args.run_id)
+        const operation = name === 'wf_sync_and_diff' ? syncAndDiff : publishPatrolReport
+        result = await operation(config, args, session, controller.signal)
+      }
     } catch (error) {
       result = { ok: false, message: controller.signal.aborted ? '任务已取消' : error.message }
     }

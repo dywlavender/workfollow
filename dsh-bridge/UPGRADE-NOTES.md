@@ -4,6 +4,24 @@
 
 ---
 
+## 0.1.21 升级要点
+
+需**同时更新 WorkFollow 与 DSH 桥接**（无数据库迁移，保留原有 `.env`、`bridge.json`、`.dsh-home`、`.secrets` 与自动化配置）：
+
+1. **新增全员对话使用审计（仅审计普通成员、管理员个人笔记专属归档）**：
+   - 桥接层默认实时沉淀轻量审计流到 `DSH_HOME/workfollow-audit-logs/YYYY-MM-DD.jsonl`（默认保留 30 天，自动排除 `ROOT` 与定时巡检任务，精准脱敏密码/私钥/Bearer/JWT/API Key 且保留正常代码路径、类名与 Markdown 排版）。
+   - 新增原生定时任务专用工具 `wf_collect_usage_audit` 与 `wf_publish_admin_audit_report`（提示词以 `【使用审计】` 开头独立运行），支持多轮全量覆盖与损坏行容错；报告仅写入启用中 `ROOT` 管理员个人笔记「代码助手使用审计」目录，默认 `findings_only` 发现重点关注才发站内与外部通知（点击通知直达个人笔记）。
+2. **包含 0.1.20 全部修复**：系统管理员（`ROOT`）在个人对话、文件树与预览中拥有全部文件的完整读写权限，历史及新建管理员会话自动保持 `danger-full-access`；多管理员会话隔离与普通成员只读围栏不变。
+
+## 0.1.20 升级要点
+
+仅更新 `dsh-bridge` 桥接包即可（覆盖脚本，保留 `.dsh-home`、`bridge.json`、`.secrets` 与自动化配置，无需重启 WorkFollow）：
+
+1. **放开系统管理员（`ROOT`）对全部文件的读取与修改权限**：
+   - 系统管理员在个人对话中使用 `read` / `glob` / `grep` / `present` / `write` / `edit` / `apply_patch` / `str_replace_editor`、右侧文件树（`workspaceFiles/*`）与文件预览（`/api/file`）时，不再受 `fileFence` 路径围栏和 `rg` 私有排除规则限制，可直接读写代码仓库（含 `.git`、`.env`）及宿主机任意文件。
+   - 修复管理员旧会话升级或重启后停留在 `read-only` 的问题：自动将历史及新建管理员会话切换为 `danger-full-access`（完全权限），并在 `permissionPresets` 就绪和 `session/prompt` 前兜底同步，重启不再误降级。
+   - 多管理员之间的会话与附件隐私隔离保持不变，普通成员及定时巡检任务的只读围栏保持不变。
+
 ## 0.1.19 升级要点
 
 1. 同时更新 WorkFollow 和 DSH 桥接。覆盖程序文件，保留原 `.env`、`bridge.json`、自动化配置、凭据、`state_dir` 和整个 `DSH_HOME`。沿用原来的服务账号与路径。本次没有新增数据库迁移。重启后核对桥接版本。

@@ -1,9 +1,10 @@
+import { auditTools } from "./workfollow-usage-audit.mjs";
 import { GIT_QUERY_TOOLS, GIT_USE_BRANCH } from "./workfollow-git-branch.mjs";
 import { TEAM_REPORT_TOOL } from "./workfollow-team-reports.mjs";
 import { DIAGNOSTIC_TOOLS } from "./workfollow-diagnostics.mjs";
 
 export const PATROL_ALLOWED_TOOLS = new Set([
-  "read", "skill", "wf_sync_and_diff", "wf_publish_patrol_report", ...GIT_QUERY_TOOLS,
+  "read", "skill", "wf_sync_and_diff", "wf_publish_patrol_report", ...auditTools, ...GIT_QUERY_TOOLS,
 ]);
 export const MEMBER_CHAT_TOOLS = new Set([
   "read", "glob", "grep", "skill", "todo_write", "ask_user_question", "present",
@@ -11,9 +12,20 @@ export const MEMBER_CHAT_TOOLS = new Set([
   "wf_write_file", "wf_edit_file", "wf_save_user_file", TEAM_REPORT_TOOL,
 ]);
 export const ADMIN_CHAT_TOOLS = new Set([
-  ...MEMBER_CHAT_TOOLS, "write", "edit", "apply_patch", "bash", "pwsh",
+  ...MEMBER_CHAT_TOOLS, "write", "edit", "apply_patch", "str_replace_editor", "read_image",
+  "document_convert", "document_recalculate", "document_render",
+  "bash", "pwsh",
   "job_list", "job_output", "job_kill", "schedule_create", "schedule_list", "schedule_view", "schedule_edit",
 ]);
+// System admins get full host file read/write/shell tools, while cross-user session
+// inspection tools remain blocked to preserve multi-admin conversation privacy.
+export const ADMIN_BLOCKED_SESSION_TOOLS = new Set([
+  "session_search", "session_trace", "session_event_read", "session_event_search",
+  "session_event_trace", "session_send_message",
+]);
+export function isAdminToolAllowed(name) {
+  return typeof name === "string" && !auditTools.has(name) && !ADMIN_BLOCKED_SESSION_TOOLS.has(name);
+}
 
 export const GLOBAL_USER_ACTIONS = Object.freeze([
   "workspace/follow",

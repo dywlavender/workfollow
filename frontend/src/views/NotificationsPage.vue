@@ -45,6 +45,10 @@ async function read(notification: Notification) {
       await markNotificationRead(notification.id)
       notification.readAt = new Date().toISOString()
     }
+    if (notification.dataJson.eventType === 'DSH_USAGE_AUDIT_PUBLISHED' && typeof notification.dataJson.noteId === 'string') {
+      await router.push({ path: '/notes', query: { view: 'all', note: notification.dataJson.noteId } })
+      return
+    }
     const teamNoteId = typeof notification.dataJson.teamNoteId === 'string' ? notification.dataJson.teamNoteId : null
     const teamId = typeof notification.dataJson.teamId === 'string' ? notification.dataJson.teamId : null
     if (isTeamReport(notification) && teamNoteId && teamId) {

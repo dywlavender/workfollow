@@ -13,6 +13,16 @@
   "custom_skill_dirs": [],
   "user_workspace_quota_mib": 1024,
   "user_files_ttl_days": 7,
+  "usage_audit": {
+    "enabled": true,
+    "retention_days": 30,
+    "include_admins": false,
+    "prompt_max_chars": 2000,
+    "reply_max_chars": 400,
+    "high_token_threshold": 200000,
+    "notify_policy": "findings_only",
+    "target_admin_usernames": []
+  },
   "diagnostics": {
     "enabled": true,
     "python_bin": "",

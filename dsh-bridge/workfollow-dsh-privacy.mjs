@@ -86,7 +86,7 @@ function parseEventResultPayload(payload) {
 // The real admin peer still owns the page and vetted management calls. All
 // other work uses the scoped peer so DSH also filters list and stream results.
 export function protectGateway(gateway, {
-  actorForPeer, scopedPeer, scopedAction, requestContext, owners, readAttachment, fileFence, branchBlocked, acquire, onWorkspaceChanged,
+  actorForPeer, scopedPeer, scopedAction, requestContext, owners, readAttachment, fileFence, branchBlocked, acquire, onWorkspaceChanged, beforePrompt,
 }) {
   const { prepareInvocation, dispatchRpc, openWireStream, claimsEndpoint, startRemoteEvent } = gateway;
   if ([prepareInvocation, dispatchRpc, openWireStream, claimsEndpoint].some((method) => typeof method !== 'function')) {
@@ -171,26 +171,29 @@ export function protectGateway(gateway, {
     if (request.namespace === 'workspaceFiles' || action === 'officeKit/render') {
       const record = owners.get(args?.workspaceFileScopeId);
       if (!canAccessSession(actor, record, action)) throw denied(actor, action, 'session-owner');
-      if (action === 'workspaceFiles/search') {
-        if (!fileFence.resolveRead(record, '.')) throw denied(actor, action, 'file-scope');
-      } else {
-        const { path, options } = args;
-        const baseFile = options?.baseFile;
-        let base;
-        if (baseFile !== undefined) {
-          const allowedBase = fileFence.resolveRead(record, baseFile);
-          if (!allowedBase || typeof path !== 'string' || isAbsolute(path)) throw denied(actor, action, 'file-scope');
-          base = dirname(allowedBase);
-        }
-        fileTarget = fileFence.readTarget(record, path, base);
-        if (!fileTarget) throw denied(actor, action, 'file-scope');
-        if (action !== 'workspaceFiles/list' && branchBlocked?.(args.workspaceFileScopeId, fileTarget)) {
-          throw denied(actor, action, 'branch-bound');
-        }
-        args = { ...args, path: fileTarget.path };
-        if (baseFile !== undefined) {
-          const { baseFile: _, ...remaining } = options;
-          args.options = remaining;
+      const unrestrictedAdmin = actor.isOwner && !record.isScheduled;
+      if (!unrestrictedAdmin) {
+        if (action === 'workspaceFiles/search') {
+          if (!fileFence.resolveRead(record, '.')) throw denied(actor, action, 'file-scope');
+        } else {
+          const { path, options } = args;
+          const baseFile = options?.baseFile;
+          let base;
+          if (baseFile !== undefined) {
+            const allowedBase = fileFence.resolveRead(record, baseFile);
+            if (!allowedBase || typeof path !== 'string' || isAbsolute(path)) throw denied(actor, action, 'file-scope');
+            base = dirname(allowedBase);
+          }
+          fileTarget = fileFence.readTarget(record, path, base);
+          if (!fileTarget) throw denied(actor, action, 'file-scope');
+          if (action !== 'workspaceFiles/list' && branchBlocked?.(args.workspaceFileScopeId, fileTarget)) {
+            throw denied(actor, action, 'branch-bound');
+          }
+          args = { ...args, path: fileTarget.path };
+          if (baseFile !== undefined) {
+            const { baseFile: _, ...remaining } = options;
+            args.options = remaining;
+          }
         }
       }
     }
@@ -204,10 +207,12 @@ export function protectGateway(gateway, {
     if (action === 'workspaceFiles/search') {
       const { method } = prepared;
       const record = owners.get(args.workspaceFileScopeId);
-      prepared.method = async function (...parameters) {
-        const result = await method.apply(this, parameters);
-        return { ...result, matches: result.matches.filter(({ path }) => fileFence.resolveRead(record, path)) };
-      };
+      if (!(actor.isOwner && !record?.isScheduled)) {
+        prepared.method = async function (...parameters) {
+          const result = await method.apply(this, parameters);
+          return { ...result, matches: result.matches.filter(({ path }) => fileFence.resolveRead(record, path)) };
+        };
+      }
     }
     if (fileTarget && (action === 'workspaceFiles/list' || action === 'workspaceFiles/changes')) {
       prepared.args[0] = { ...prepared.args[0], workspaceRoot: fileTarget.root };
@@ -257,6 +262,7 @@ export function protectGateway(gateway, {
     let release;
     if (action === 'session/prompt') {
       if (!canAccessSession(actor, record, action)) return failure(denied(actor, action, 'session-owner'));
+      beforePrompt?.(sessionId, actor, record);
       const slot = await acquire(record, sessionId, signal, () => actorForPeer(peer)?.role === 'ROOT');
       if (!slot.ok) return failure(slot.error);
       release = slot.release;
@@ -307,9 +313,10 @@ export function protectGateway(gateway, {
   });
 }
 
-export function protectSearchProcess(subprocess, searchExclusions) {
+export function protectSearchProcess(subprocess, searchExclusions, bypassExclusions = () => false) {
   const { spawn } = subprocess;
   subprocess.spawn = function (spec) {
+    if (bypassExclusions()) return spawn.call(this, spec);
     const [program, first] = spec.argv;
     if (!/^rg(?:\.exe)?$/iu.test(basename(program)) || first !== '--no-config') return spawn.call(this, spec);
     const index = spec.argv.indexOf('--');

@@ -16,12 +16,15 @@ from app.core.dependencies import CurrentSettings, DbSession
 from app.models.audit import AuditLog
 from app.models.auth import SystemRole, User, UserStatus
 from app.models.dsh_grant import DshTeamEnvironmentGrant
+from app.models.note import Folder
 from app.models.notification import NotificationType
 from app.models.team import Team, TeamMember, TeamMemberRole, TeamMemberStatus, TeamStatus
 from app.models.team_note import TeamNoteCategory, TeamNoteSourceType
+from app.schemas.note import NoteCreate
 from app.schemas.team import TeamNoteCreate
 from app.services import notification_dispatcher, team_note_service
 from app.services.external_notification_service import public_route_url
+from app.services.note_service import create_note
 from app.services.markdown_import_service import MarkdownImportError, parse_markdown
 
 
@@ -129,7 +132,7 @@ def _chat_teams(db: Session, payload: ChatReport) -> list[Team]:
     return [team for team in teams if team.name in names]
 
 
-def _publish(db: Session, settings: Settings, payload: CodeReviewReport | ChatReport) -> dict:
+def _report_document(settings: Settings, payload: ReportContent) -> dict:
     if len(payload.markdown.encode()) > settings.max_markdown_import_bytes:
         raise HTTPException(status_code=413, detail="报告超过 Markdown 导入大小限制")
     try:
@@ -137,6 +140,11 @@ def _publish(db: Session, settings: Settings, payload: CodeReviewReport | ChatRe
     except MarkdownImportError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    return document
+
+
+def _publish(db: Session, settings: Settings, payload: CodeReviewReport | ChatReport) -> dict:
+    document = _report_document(settings, payload)
     # Serialize publishers before checking the audit record. SQLite requires a
     # write transaction in place of row locks. The note, audit and queues commit together.
     if db.get_bind().dialect.name == "sqlite":
@@ -250,3 +258,82 @@ def _publish(db: Session, settings: Settings, payload: CodeReviewReport | ChatRe
         })
     db.commit()
     return result
+
+
+class AuditDirectory(BaseModel):
+    user_ids: list[Annotated[str, StringConstraints(min_length=1, max_length=36)]] = Field(max_length=500)
+
+
+class AdminAudit(ReportContent):
+    has_findings: bool
+    notify_admins: bool | None = None
+    folder_name: str = Field(default="代码助手使用审计", min_length=1, max_length=200)
+    target_usernames: list[Annotated[str, StringConstraints(min_length=1, max_length=80)]] = Field(default_factory=list)
+
+
+@router.post("/user-directory")
+def audit_directory(payload: AuditDirectory, db: DbSession, settings: CurrentSettings,
+                    internal_token: InternalToken = None) -> dict:
+    _check_bridge(settings, internal_token)
+    users = {
+        user.id: dict(username=user.username, nickname=user.nickname, role=user.system_role.value, teams=[])
+        for user in db.scalars(select(User).where(User.id.in_(payload.user_ids)))
+    }
+    for user_id, name in db.execute(
+        select(TeamMember.user_id, Team.name).join(Team, Team.id == TeamMember.team_id)
+        .where(TeamMember.user_id.in_(payload.user_ids), TeamMember.status == TeamMemberStatus.ACTIVE,
+               Team.status == TeamStatus.ACTIVE).order_by(Team.name)
+    ):
+        if user_id in users:
+            users[user_id]["teams"].append(name)
+    return {"users": users}
+
+
+@router.post("/admin-audit")
+def publish_admin_audit(payload: AdminAudit, db: DbSession, settings: CurrentSettings,
+                        internal_token: InternalToken = None) -> dict:
+    _check_bridge(settings, internal_token)
+    document = _report_document(settings, payload)
+    action = "DSH_USAGE_AUDIT_PUBLISHED"
+    if db.get_bind().dialect.name == "sqlite":
+        db.execute(text("BEGIN IMMEDIATE"))
+    query = select(User).where(User.system_role == SystemRole.ROOT, User.status == UserStatus.ACTIVE)
+    if payload.target_usernames:
+        query = query.where(User.username.in_(payload.target_usernames))
+    admins = db.scalars(query.order_by(User.id).with_for_update()).all()
+    if not admins:
+        raise HTTPException(status_code=422, detail="没有匹配的启用中系统管理员")
+    published = []
+    notify = payload.has_findings if payload.notify_admins is None else payload.notify_admins
+    for admin in admins:
+        existing = db.scalar(select(AuditLog.resource_id).where(
+            AuditLog.action == action, AuditLog.actor_user_id == admin.id,
+            AuditLog.metadata_json["idempotency_key"].as_string() == payload.idempotency_key,
+        ))
+        if existing:
+            published.append({"note_id": existing, "deduplicated": True})
+            continue
+        folder = db.scalar(select(Folder).where(
+            Folder.owner_id == admin.id, Folder.parent_id.is_(None), Folder.name == payload.folder_name,
+        ))
+        if not folder:
+            folder = Folder(owner_id=admin.id, name=payload.folder_name)
+            db.add(folder)
+            db.flush()
+        note = create_note(db, NoteCreate(folder_id=folder.id, title=payload.title, content_json=document),
+                           admin.id, commit=False)
+        db.add(AuditLog(actor_user_id=admin.id, action=action, resource_type="note", resource_id=note.id,
+                        metadata_json={"idempotency_key": payload.idempotency_key, "has_findings": payload.has_findings}))
+        if notify:
+            url = public_route_url(f"/notes?view=all&note={note.id}", settings)
+            notification_dispatcher.dispatch_event(
+                db, event=action, participant_ids=[admin.id], actor_user_id=None,
+                in_app_type=NotificationType.CODE_REVIEW_REPORT, external_type=NotificationType.CODE_REVIEW_REPORT,
+                title=payload.title, body="发现重点关注会话，审计报告已归档，点击查看个人笔记。",
+                external_message=f"【{payload.title}】已归档，请登录查看个人笔记。",
+                data_json={"eventType": action, "noteId": note.id, "url": url},
+                event_key=f"audit:{note.id}", settings=settings, commit=False,
+            )
+        published.append({"note_id": note.id, "deduplicated": False})
+    db.commit()
+    return {"ok": True, "published": published}

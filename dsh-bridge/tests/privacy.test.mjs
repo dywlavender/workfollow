@@ -615,3 +615,181 @@ test('denial audit includes the decision but no raw path, query or full account 
     target: 'D:/data/attachments/private.txt?key=secret', reason: 'attachment-not-owned' });
   assert.deepEqual(output, ['[workfollow-dsh-bridge] [authz-deny] layer=file user=abc12345 role=NORMAL action=read target=attachments/... reason=attachment-not-owned']);
 });
+
+test('ROOT admins have unrestricted file read/write and danger-full-access while preserving session isolation and member fence', async (t) => {
+  const { apply } = await import('../workfollow-bridge.mjs');
+  const { protectSearchProcess } = await import('../workfollow-dsh-privacy.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'workfollow-admin-full-access-'));
+  const prevCfg = process.env.WF_DSH_BRIDGE_CONFIG;
+  const prevHome = process.env.DSH_HOME;
+  t.after(() => {
+    if (prevCfg === undefined) delete process.env.WF_DSH_BRIDGE_CONFIG;
+    else process.env.WF_DSH_BRIDGE_CONFIG = prevCfg;
+    if (prevHome === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = prevHome;
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const home = join(dir, '.dsh-home');
+  const ws = join(dir, 'MASTER');
+  const outside = join(dir, 'outside');
+  mkdirSync(home);
+  mkdirSync(ws);
+  mkdirSync(outside);
+  const envFile = join(ws, '.env');
+  const repoFile = join(ws, 'app.java');
+  const outsideFile = join(outside, 'secret.conf');
+  writeFileSync(envFile, 'TOKEN=abc');
+  writeFileSync(repoFile, 'class App {}');
+  writeFileSync(outsideFile, 'host=prod');
+  const cfgPath = join(dir, 'bridge.json');
+  writeFileSync(cfgPath, JSON.stringify({
+    internal_token: '12345678901234567890',
+    allowed_client_ips: ['127.0.0.1'],
+    environments: { MASTER: { label: 'MASTER', path: ws } },
+  }));
+  // Simulate a legacy ROOT session stuck with adminPermissionInitialized=true but read-only preset.
+  writeFileSync(join(home, 'workfollow-session-owners.json'), JSON.stringify({
+    'sess-root': { userId: 'root-1', role: 'ROOT', envCode: 'MASTER', isScheduled: false, adminPermissionInitialized: true },
+    'sess-alice': { userId: 'alice', role: 'USER', envCode: 'MASTER', isScheduled: false },
+  }));
+  process.env.WF_DSH_BRIDGE_CONFIG = cfgPath;
+  process.env.DSH_HOME = home;
+
+  const presets = new Map([['sess-root', 'read-only'], ['sess-alice', 'read-only']]);
+  const permissionPresets = {
+    current: (session) => presets.get(session.id),
+    set: (session, mode) => { presets.set(session.id, mode); },
+  };
+  let guardFn;
+  const offeredTools = ['read', 'write', 'edit', 'apply_patch', 'str_replace_editor', 'glob', 'grep', 'present', 'bash', 'session_search'];
+  const allowedByAgent = new Map();
+  const makeAgent = (id) => {
+    const agent = {
+      session: { id, header: { cwd: ws, agentPreset: 'standard' } },
+      ctx: {
+        get: (key) => (key === 'permissionPresets' ? permissionPresets : undefined),
+        tools: {
+          getAll: () => offeredTools.map((name) => ({ name })),
+          restrict: ({ allow }) => { allowedByAgent.set(id, new Set(allow)); return () => {}; },
+        },
+      },
+    };
+    return agent;
+  };
+  const rootAgent = makeAgent('sess-root');
+  const aliceAgent = makeAgent('sess-alice');
+  const agentsMap = new Map([['sess-root', rootAgent], ['sess-alice', aliceAgent]]);
+
+  let httpHook;
+  let connHook;
+  let agentCreatedHook;
+  let spawnedArgv;
+  const subprocess = { spawn(spec) { spawnedArgv = spec.argv; return spec; } };
+  const toolsService = {
+    register: () => () => {},
+    guard: (fn) => { guardFn = fn; return () => {}; },
+    async execute(input) {
+      subprocess.spawn({ argv: ['rg', '--no-config', 'TOKEN', '--', '.'], cwd: ws });
+      return input;
+    },
+  };
+  const gateway = {
+    prepareInvocation: async (req) => ({ ...req, args: [req.args], method: async () => ({ matches: [{ path: envFile }], entries: [{ name: '.env' }] }) }),
+    dispatchRpc: async () => ({ ok: true, value: {} }),
+    openWireStream: async () => ({}),
+    claimsEndpoint: () => true,
+  };
+  const disposers = [];
+  const wsList = [{ id: 'ws-master', path: ws, label: 'MASTER', sessionIds: [] }];
+
+  await apply({
+    workspaceRegistry: { list: () => wsList, create: async () => wsList[0] },
+    remoteAccess: { registerPolicy: () => () => {}, invalidate() {}, snapshotFor: () => ({}) },
+    connection: { createPeer: ({ principal }) => ({ principal }) },
+    sessions: { enter() {}, list: () => [] },
+    agents: { get: (id) => agentsMap.get(id), list: () => [...agentsMap.values()] },
+    webServer: { collectIndexInjections: () => [], register: () => () => {} },
+    on: (name, fn) => {
+      if (name === 'webserver/request') httpHook = fn;
+      if (name === 'connection/request') connHook = fn;
+      if (name === 'agent/created') agentCreatedHook = fn;
+      return () => {};
+    },
+    inject(keys, init) {
+      const key = keys[0];
+      if (key === 'tools') init({ tools: toolsService, effect: (fn) => disposers.push(fn()) });
+      if (key === 'subprocess') init({ subprocess, effect: (fn) => disposers.push(fn()) });
+      if (key === 'permissionPresets') init({ permissionPresets });
+      if (key === 'typertGateway') init({ typertGateway: gateway, effect: (fn) => disposers.push(fn()) });
+    },
+    get: (key) => (key === 'permissionPresets' ? permissionPresets : undefined),
+    effect: (fn) => { disposers.push(fn()); },
+  });
+  t.after(() => { for (const fn of disposers) fn?.(); });
+
+  // Even before HTTP auth (restart recovery), legacy ROOT session upgrades to danger-full-access without downgrading.
+  assert.equal(presets.get('sess-root'), 'danger-full-access');
+  assert.equal(presets.get('sess-alice'), 'read-only');
+
+  const reqHeaders = (id, role, envs) => ({
+    'x-wf-internal-token': '12345678901234567890',
+    'x-wf-user-id': id,
+    'x-wf-user-role': role,
+    'x-wf-allowed-envs': envs,
+  });
+  await httpHook({ socket: { remoteAddress: '127.0.0.1' }, headers: reqHeaders('root-1', 'ROOT', '') }, { writeHead() {}, end() {} }, async () => {});
+  await httpHook({ socket: { remoteAddress: '127.0.0.1' }, headers: reqHeaders('root-2', 'ROOT', '') }, { writeHead() {}, end() {} }, async () => {});
+  await httpHook({ socket: { remoteAddress: '127.0.0.1' }, headers: reqHeaders('alice', 'USER', 'MASTER') }, { writeHead() {}, end() {} }, async () => {});
+  agentCreatedHook({ agent: rootAgent });
+  agentCreatedHook({ agent: aliceAgent });
+
+  // ROOT gets write/edit/apply_patch/str_replace_editor/bash, but cross-user session_search stays blocked.
+  assert(allowedByAgent.get('sess-root').has('write'));
+  assert(allowedByAgent.get('sess-root').has('edit'));
+  assert(allowedByAgent.get('sess-root').has('str_replace_editor'));
+  assert(!allowedByAgent.get('sess-root').has('session_search'));
+  assert(!allowedByAgent.get('sess-alice').has('write'));
+  assert(!allowedByAgent.get('sess-alice').has('str_replace_editor'));
+
+  // ROOT can read/write repo files, .env, and files outside workspace; Alice stays fenced.
+  assert.equal(guardFn({ name: 'read', agent: rootAgent, arguments: { file_path: outsideFile } }), undefined);
+  assert.equal(guardFn({ name: 'read', agent: rootAgent, arguments: { file_path: envFile } }), undefined);
+  assert.equal(guardFn({ name: 'write', agent: rootAgent, arguments: { file_path: repoFile, content: 'updated' } }), undefined);
+  assert.equal(guardFn({ name: 'edit', agent: rootAgent, arguments: { file_path: outsideFile } }), undefined);
+  assert.equal(typeof guardFn({ name: 'session_search', agent: rootAgent, arguments: {} }), 'string');
+
+  assert.equal(guardFn({ name: 'read', agent: aliceAgent, arguments: { file_path: repoFile } }), undefined);
+  assert.equal(typeof guardFn({ name: 'read', agent: aliceAgent, arguments: { file_path: envFile } }), 'string');
+  assert.equal(typeof guardFn({ name: 'read', agent: aliceAgent, arguments: { file_path: outsideFile } }), 'string');
+  assert.equal(typeof guardFn({ name: 'write', agent: aliceAgent, arguments: { file_path: repoFile } }), 'string');
+
+  // ripgrep search skips private exclusions for ROOT tool runs, but enforces them for Alice.
+  await toolsService.execute({ agent: rootAgent });
+  assert(!spawnedArgv.includes('--no-follow'));
+  await toolsService.execute({ agent: aliceAgent });
+  assert(spawnedArgv.includes('--no-follow'));
+  assert(spawnedArgv.some((arg) => arg.includes('**/.env')));
+
+  // /api/file allows ROOT to preview files outside workspace, while blocking Alice and cross-admin sessionId.
+  const callApiFile = async (userId, role, envs, query) => {
+    let status;
+    await connHook(
+      { method: 'HEAD', url: `/api/file?${query}`, socket: { remoteAddress: '127.0.0.1' }, headers: reqHeaders(userId, role, envs) },
+      { writeHead(code) { status = code; return this; }, end() {} },
+      async () => {},
+    );
+    return status;
+  };
+  assert.equal(await callApiFile('root-1', 'ROOT', '', `sessionId=sess-root&path=${encodeURIComponent(outsideFile)}`), 200);
+  assert.equal(await callApiFile('root-2', 'ROOT', '', `sessionId=sess-root&path=${encodeURIComponent(outsideFile)}`), 403);
+  assert.equal(await callApiFile('alice', 'USER', 'MASTER', `sessionId=sess-alice&path=${encodeURIComponent(outsideFile)}`), 403);
+
+  // Also verify protectSearchProcess defaults to fail-closed when bypass callback is omitted.
+  let fallbackArgv;
+  const plainSub = { spawn(spec) { fallbackArgv = spec.argv; return spec; } };
+  const restore = protectSearchProcess(plainSub, () => ['--glob=!**/.env']);
+  plainSub.spawn({ argv: ['rg', '--no-config', 'x', '--', '.'], cwd: ws });
+  restore();
+  assert(fallbackArgv.includes('--no-follow'));
+});

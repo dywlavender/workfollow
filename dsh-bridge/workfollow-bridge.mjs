@@ -1,11 +1,11 @@
 import {
-  adminPolicy, logAuthzDeny, MEMBER_CHAT_TOOLS, PATROL_ALLOWED_TOOLS, ADMIN_CHAT_TOOLS,
+  adminPolicy, logAuthzDeny, MEMBER_CHAT_TOOLS, PATROL_ALLOWED_TOOLS, ADMIN_CHAT_TOOLS, isAdminToolAllowed,
   GLOBAL_USER_ACTIONS, WORKSPACE_USER_ACTIONS, WORKSPACE_ADMIN_ACTIONS, SESSION_USER_ACTIONS, SESSION_ADMIN_ACTIONS,
 } from "./workfollow-authz.mjs";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { timingSafeEqual } from "node:crypto";
 import { closeSync, createReadStream, existsSync, statSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { dirname, isAbsolute, resolve } from "node:path";
 import { pipeline } from "node:stream/promises";
 import {
   createFileFence, openPreview, createUserFiles, createUserWorkspaces, isReportShareId, isSafeFilename, isSafeId,
@@ -14,13 +14,15 @@ import {
 import { canAccessSession, protectGateway, protectSearchProcess, SCHEDULE_HISTORY_ACTIONS, SCHEDULE_USER } from "./workfollow-dsh-privacy.mjs";
 import { connectScheduleHistory, registerScheduleHistory } from "./workfollow-schedule-history.mjs";
 import { createConcurrencyPools } from "./workfollow-concurrency.mjs";
+import { auditTools, createUsageAudit } from "./workfollow-usage-audit.mjs";
 import { createGitBranchService, registerGitBranchTools } from "./workfollow-git-branch.mjs";
 import { registerTeamReportTool } from "./workfollow-team-reports.mjs";
 import { createDiagnosticsService, registerDiagnosticsTools } from "./workfollow-diagnostics.mjs";
 
 export const name = "workfollow-dsh-bridge";
 export const inject = ["webServer", "connection", "remoteAccess", "workspaceRegistry", "sessions", "agents"];
-const BRIDGE_VERSION = "0.1.19";
+const BRIDGE_VERSION = "0.1.21";
+const ADMIN_PERMISSION_VERSION = 2;
 
 const WORKFOLLOW_PRINCIPAL_KIND = "workfollow-user";
 const REMOTE_ACCESS_SNAPSHOT_KEY = "__DSH_REMOTE_ACCESS__";
@@ -140,6 +142,7 @@ function loadBridgeConfig() {
     userDataDir: raw.user_data_dir ? resolve(dirname(configPath), raw.user_data_dir) : undefined,
     internalToken,
     publicOrigin,
+    usageAudit: raw.usage_audit,
     workfollowUrl: raw.workfollow_api_url,
     allowedClientIps,
     rootAsOwner: raw.root_as_owner !== false,
@@ -189,7 +192,14 @@ function sameStringSet(a, b) {
 export async function apply(ctx) {
   const cfg = loadBridgeConfig();
   const requestContext = new AsyncLocalStorage();
+  const searchBypassContext = new AsyncLocalStorage();
   const owners = readOwnersFile(cfg.ownersFile);
+  const usageAudit = createUsageAudit(cfg.home, cfg.usageAudit);
+  const disposeUsage = ctx.on("session/event", (session, event) => {
+    const owner = owners.get(String(session.id));
+    const actor = actors.get(owner?.userId);
+    usageAudit.event(session, event, actor ? { ...owner, role: actor.role, codeReview: actor.codeReview } : owner);
+  }, { global: true });
   const gitBranches = createGitBranchService({
     configPath: cfg.configPath,
     bindings: readOwnersFile(cfg.branchesFile),
@@ -461,39 +471,69 @@ export async function apply(ctx) {
     presetCtx.effect(() => () => { service.remoteExportList = list; });
   });
 
+  function isAdminSession(agent, owner = owners.get(String(agent?.session.id))) {
+    if (!owner || owner.isScheduled) return false;
+    if (agent && agentPreset(agent) === PATROL_PRESET) return false;
+    const actor = actors.get(owner.userId);
+    if (actor) return actor.isOwner === true;
+    return owner.role === "ROOT" && cfg.rootAsOwner;
+  }
+
   function allowedTools(agent) {
     if (agent && agentPreset(agent) === PATROL_PRESET) return PATROL_ALLOWED_TOOLS;
     const record = owners.get(String(agent?.session.id));
     if (!record || record.isScheduled) return record?.isScheduled ? PATROL_ALLOWED_TOOLS : NO_TOOLS;
+    if (isAdminSession(agent, record)) return ADMIN_CHAT_TOOLS;
     const actor = actors.get(record.userId);
-    if (actor?.isOwner) return ADMIN_CHAT_TOOLS;
     return actor?.allowedEnvs.has(record.envCode) ? MEMBER_CHAT_TOOLS : NO_TOOLS;
   }
 
+  function isToolAllowedForAgent(agent, toolName) {
+    if (isAdminSession(agent)) return isAdminToolAllowed(toolName);
+    return allowedTools(agent).has(toolName);
+  }
+
   function syncAgentAccess(agent) {
+    if (!agent) return;
     const tools = agent.ctx?.tools;
     if (!tools) return;
-    const allowed = allowedTools(agent);
-    const previous = toolRestrictions.get(agent);
-    if (previous?.allowed !== allowed) {
-      previous?.dispose();
-      const offered = previous?.offered ?? tools.getAll(agent).map(({ name }) => name);
-      const dispose = tools.restrict({ allow: offered.filter((name) => allowed.has(name)) });
-      toolRestrictions.set(agent, { allowed, offered, dispose });
-    }
-
     const sessionId = String(agent.session.id);
     const owner = owners.get(sessionId);
-    const admin = allowed === ADMIN_CHAT_TOOLS;
-    if (!owner || owner.isScheduled || Boolean(owner.adminPermissionInitialized) === admin) return;
+    const admin = isAdminSession(agent, owner);
+    const allowed = allowedTools(agent);
+    const restrictionKey = admin ? "admin" : allowed;
+    const previous = toolRestrictions.get(agent);
+    if (previous?.allowed !== restrictionKey) {
+      previous?.dispose();
+      const offered = previous?.offered ?? tools.getAll(agent).map(({ name }) => name);
+      const permit = admin ? isAdminToolAllowed : (name) => allowed.has(name);
+      const dispose = tools.restrict({ allow: offered.filter(permit) });
+      toolRestrictions.set(agent, { allowed: restrictionKey, offered, dispose });
+    }
+
+    if (!owner || owner.isScheduled) return;
+    const actor = actors.get(owner.userId);
     const permissions = agent.ctx?.get("permissionPresets") ?? ctx.get("permissionPresets");
     if (!permissions) return;
     if (admin) {
-      if (permissions.current(agent.session) === "read-only") permissions.set(agent.session, ADMIN_PERMISSION_PRESET);
-    } else {
-      permissions.set(agent.session, "read-only");
+      if (owner.adminPermissionVersion === ADMIN_PERMISSION_VERSION) return;
+      if (permissions.current(agent.session) !== ADMIN_PERMISSION_PRESET) {
+        permissions.set(agent.session, ADMIN_PERMISSION_PRESET);
+      }
+      const updated = { ...owner, adminPermissionInitialized: true, adminPermissionVersion: ADMIN_PERMISSION_VERSION };
+      owners.set(sessionId, updated);
+      try {
+        writeOwnersFile(cfg.ownersFile, owners);
+      } catch (error) {
+        owners.set(sessionId, owner);
+        throw error;
+      }
+      return;
     }
-    const updated = { ...owner, adminPermissionInitialized: admin };
+    // Only downgrade when the live actor is explicitly known to be non-admin.
+    if (!actor || (!owner.adminPermissionInitialized && !owner.adminPermissionVersion)) return;
+    permissions.set(agent.session, "read-only");
+    const updated = { ...owner, adminPermissionInitialized: false, adminPermissionVersion: 0 };
     owners.set(sessionId, updated);
     try {
       writeOwnersFile(cfg.ownersFile, owners);
@@ -508,7 +548,17 @@ export async function apply(ctx) {
   const disposeToolRestrictions = ctx.on("agent/created", ({ agent }) => {
     syncAgentAccess(agent);
   }, { global: true });
+  ctx.inject(["permissionPresets"], () => {
+    for (const agent of ctx.agents.list()) syncAgentAccess(agent);
+  });
   ctx.inject(["tools"], (toolCtx) => {
+    if (typeof toolCtx.tools.execute === "function") {
+      const origExecute = toolCtx.tools.execute;
+      toolCtx.tools.execute = function wrappedToolsExecute(input, ...rest) {
+        return searchBypassContext.run(isAdminSession(input?.agent), () => origExecute.call(this, input, ...rest));
+      };
+      toolCtx.effect(() => () => { toolCtx.tools.execute = origExecute; });
+    }
     toolCtx.effect(() => registerTeamReportTool(toolCtx, cfg, (sessionId) => {
       const owner = owners.get(sessionId);
       const actor = actors.get(owner?.userId);
@@ -533,10 +583,11 @@ export async function apply(ctx) {
       const actor = actors.get(owner?.userId);
       const root = environment?.path ?? (actor?.isOwner && !owner?.isScheduled ? exec.agent?.session?.header?.cwd : undefined);
       if (!root || owner.isScheduled || !canAccessSession(actor, owner, "session/prompt")) return;
-      if (!allowedTools(exec.agent).has(name)) return;
+      if (!isToolAllowedForAgent(exec.agent, name)) return;
       if (!actor.isOwner && name.endsWith("_db")) {
         const allowed = cfg.diagnostics.database_environments_by_env?.[owner.envCode];
         if (Array.isArray(allowed) && allowed.length && !allowed.some(code => String(code).toLowerCase() === args.environment?.toLowerCase())) {
+          usageAudit.deny(sessionId, "database-environment");
           logAuthzDeny({ ...actor, layer: "tool", action: name, reason: "database-environment" });
           throw new Error("数据库环境未授权，请联系管理员核对当前工作区的数据库映射。");
         }
@@ -549,13 +600,19 @@ export async function apply(ctx) {
       const owner = owners.get(sessionId);
       const actor = actors.get(owner?.userId);
       const deny = (reason, message, target) => {
+        usageAudit.deny(sessionId, reason);
         logAuthzDeny({ ...(actor ?? owner), layer: target ? "file" : "tool", action: name, target, reason });
         return message;
       };
       if (owner && !owner.isScheduled && !canAccessSession(actor, owner, "session/prompt")) {
         return deny("workspace-revoked", "当前工作区权限已变更。");
       }
-      if (!owner || !allowedTools(agent).has(name)) return deny("tool-not-allowed", "该会话不能执行此工具。");
+      if (usageAudit.restricted.has(sessionId) && !auditTools.has(name)) {
+        return deny("audit-only", "审计任务仅允许使用审计工具。");
+      }
+      if (!owner || !isToolAllowedForAgent(agent, name)) return deny("tool-not-allowed", "该会话不能执行此工具。");
+      // System administrators have unrestricted host file read/write access in their own sessions.
+      if (isAdminSession(agent, owner)) return;
       if (!["read", "glob", "grep", "present"].includes(name)) return;
       const key = name === "read" ? "file_path" : "path";
       const files = name === "present" ? args?.files : [{ path: args?.[key] ?? "." }];
@@ -576,7 +633,15 @@ export async function apply(ctx) {
     }));
   });
   ctx.inject(["subprocess"], (scope) => {
-    scope.effect(() => protectSearchProcess(scope.subprocess, fileFence.searchExclusions));
+    scope.effect(() => protectSearchProcess(
+      scope.subprocess,
+      fileFence.searchExclusions,
+      () => {
+        if (searchBypassContext.getStore() === true) return true;
+        const reqActor = requestContext.getStore();
+        return reqActor?.isOwner === true && reqActor?.action === "workspaceFiles/search";
+      },
+    ));
   });
 
   ctx.inject(["skills"], (scope) => {
@@ -584,6 +649,7 @@ export async function apply(ctx) {
     const { snapshot, get } = service;
     const skillAllowed = (skill, options) => {
       const owner = owners.get(String(options?.scope?.session?.id));
+      if (owner && isAdminSession(undefined, owner)) return Boolean(skill.path);
       // The host catalog has no current session, so only configured skill roots apply.
       return skill.path && fileFence.resolveRead(owner ?? { isScheduled: true }, skill.path, cfg.home);
     };
@@ -964,6 +1030,10 @@ export async function apply(ctx) {
           Boolean(gitBranches.blockedWorkingTree(id, target.root, target.path));
       },
       acquire: concurrency.acquire,
+      beforePrompt: (sessionId) => {
+        const agent = ctx.agents.get(sessionId);
+        if (agent) syncAgentAccess(agent);
+      },
       onWorkspaceChanged: (actor) => {
         syncRegisteredWorkspaces();
         if (actor?.principal) ctx.remoteAccess.invalidate(actor.principal);
@@ -1022,8 +1092,24 @@ export async function apply(ctx) {
       const filePath = url.searchParams.get("path");
       const sessionId = url.searchParams.get("sessionId");
       let target;
-      if (sessionId) {
-        const record = owners.get(sessionId);
+      const record = sessionId ? owners.get(sessionId) : undefined;
+      if (actor.isOwner && (!record || !record.isScheduled)) {
+        if (typeof filePath === "string" && filePath && !filePath.includes("\0")) {
+          const base = record
+            ? (cfg.environments[record.envCode]?.path
+              ?? ctx.workspaceRegistry.list().find((w) => String(w.id) === String(record.workspaceId))?.path
+              ?? ctx.agents.get(sessionId)?.session?.header?.cwd)
+            : Object.values(cfg.environments)[0]?.path;
+          const candidate = isAbsolute(filePath) ? resolve(filePath) : (base ? resolve(base, filePath) : undefined);
+          if (candidate) {
+            try {
+              target = { path: realpathSync.native(candidate) };
+            } catch {
+              target = { path: candidate };
+            }
+          }
+        }
+      } else if (sessionId) {
         target = fileFence.readTarget(record, filePath);
         if (target && cfg.environments[record.envCode]?.normalizedPath === normalizePath(target.root) &&
             gitBranches.blockedWorkingTree(sessionId, target.root, target.path)) target = undefined;
@@ -1145,14 +1231,18 @@ export async function apply(ctx) {
         return { env_code: code, workspace_id, path_exists };
       });
       const can_create_session = active && privacyReady && workspaces.some(row => row.path_exists && row.workspace_id);
+      const canonicalCodes = new Set(codes.map(canonicalEnvCode).filter(Boolean));
       // Agent-local tools are registered by the preset. Never create a probe session or impersonate the target.
       const live = ctx.agents.list().find(agent => {
         const record = owners.get(String(agent.session.id));
-        return record?.userId === userId && !record.isScheduled && codes.includes(record.envCode) &&
+        return record?.userId === userId && !record.isScheduled &&
+          (admin || canonicalCodes.has(record.envCode)) &&
           agentPreset(agent) === STANDARD_PRESET;
       });
       const allowed = admin ? ADMIN_CHAT_TOOLS : MEMBER_CHAT_TOOLS;
-      const tools = live ? live.ctx.tools.getAll(live).filter(tool => allowed.has(tool.name)) : null;
+      const tools = live
+        ? live.ctx.tools.getAll(live).filter(tool => (admin ? isAdminToolAllowed(tool.name) : allowed.has(tool.name)))
+        : null;
       res.writeHead(200, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
       res.end(JSON.stringify({ workspaces, can_create_session, reasons,
         tool_count: can_create_session ? (tools?.length ?? allowed.size) : 0,
@@ -1236,6 +1326,7 @@ export async function apply(ctx) {
 
   function sweepUserFiles() {
     try {
+      void usageAudit.sweep();
       userFiles.sweep();
     } catch (error) {
       console.warn("[workfollow-dsh-bridge] failed to clean expired user files:", error.message);
@@ -1392,6 +1483,7 @@ export async function apply(ctx) {
     concurrency.close();
     if (welcomeAckTimer) clearTimeout(welcomeAckTimer);
     restoreConfigEditorReconcile();
+    disposeUsage();
     disposeAgentStatus();
     disposePolicy();
     disposeToolRestrictions();
