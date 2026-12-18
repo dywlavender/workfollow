@@ -306,3 +306,38 @@ def test_kb_health_is_private_and_not_a_warning(unauthed_client, db, review_team
     notification = db.scalars(select(Notification)).one()
     assert notification.user_id == "root" and "重点关注" not in notification.body
     assert db.scalars(select(ExternalNotificationDelivery)).one().username == "review-admin"
+
+
+@pytest.mark.parametrize("route", [CHAT_REPORT, REPORT])
+def test_public_report_origin_in_response_retry_and_delivery(
+    route, unauthed_client, db, user_id, dsh_settings, review_teams,
+):
+    dsh_settings.server_url = "http://backend.internal:8123"
+    headers = {**HEADERS, "X-WF-Report-Origin": "https://browser.test:8443"}
+    body = chat_report(user_id, "团队 A") if route == CHAT_REPORT else PAYLOAD
+    created = unauthed_client.post(route, json=body, headers=headers)
+    assert created.status_code == 200, created.text
+    links = {item["team_id"]: item["knowledge_url"] for item in created.json()["published"]}
+    assert links and all(url.startswith("https://browser.test:8443/notes?") for url in links.values())
+    for item in created.json()["published"]:
+        assert parse_qs(urlsplit(item["knowledge_url"]).query) == {
+            "view": ["knowledge"], "knowledge": [item["note_id"]], "teamId": [item["team_id"]],
+        }
+    retried = unauthed_client.post(route, json=body, headers=headers).json()["published"]
+    assert all(item["deduplicated"] and item["knowledge_url"] == links[item["team_id"]] for item in retried)
+    rows = db.scalars(select(ExternalNotificationDelivery)).all()
+    assert len(rows) == 2 * len(links)
+    for row in rows:
+        url = links[row.data_json["teamId"]]
+        assert row.data_json["url"] == row.data_json["knowledgeUrl"] == url
+        assert url in row.message and "backend.internal" not in row.message
+
+
+def test_report_public_base_override_and_invalid_origin(unauthed_client, db, dsh_settings, review_teams):
+    bad = {**HEADERS, "X-WF-Report-Origin": "https://bad.test/dsh/"}
+    assert unauthed_client.post(REPORT, json=PAYLOAD, headers=bad).status_code == 422
+    assert db.scalar(select(TeamNote)) is None
+    dsh_settings.dsh_report_public_url = "https://portal.test/workfollow/"
+    headers = {**HEADERS, "X-WF-Report-Origin": "http://bridge.test"}
+    results = unauthed_client.post(REPORT, json=PAYLOAD, headers=headers).json()["published"]
+    assert all(item["knowledge_url"].startswith("https://portal.test/workfollow/notes?") for item in results)

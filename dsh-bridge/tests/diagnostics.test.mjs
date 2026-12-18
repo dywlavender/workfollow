@@ -15,7 +15,10 @@ function makeStubDiagnosticsScript(root) {
     'cmd_idx = args.index("--env") + 2',
     'cmd = args[cmd_idx]',
     'rest = args[cmd_idx + 1:]',
-    'if cmd == "list-log-sources":',
+    'if "--source=missing" in rest:',
+    '    sys.stderr.write("Knowledge base rejected: requires paramiko")',
+    '    sys.exit(2)',
+    'if cmd in ("list-log-sources", "list-log-files", "read-log-lines"):',
     '    print(json.dumps({"status": "log_applications_listed", "args": rest, "token": os.environ.get("DIAG_TEST_TOKEN"), "leaked": os.environ.get("WORKFOLLOW_DSH_INTERNAL_TOKEN")}))',
     'elif cmd == "search-logs":',
     '    if "--source=broken" in rest:',
@@ -69,20 +72,16 @@ test('diagnostics tools run read-only log/db subcommands, handle partial search 
   const partial = await service.wf_diag_search_logs(scope, {
     application: 'pay-api',
     sources: ['node-a', 'broken'],
-    start: '2026-12-11T10:00:00+08:00',
-    end: '2026-12-11T10:30:00+08:00',
-    trace_id: '-leading-dash-trace',
-    transport: 'sftp',
-    levels: ['info', 'ERROR'],
-    limit: 20,
+    keyword: '-leading-dash-trace', ignore_case: true, before_lines: 0,
   });
-  assert.equal(partial.status, 'log_sources_partial');
   assert.equal(partial.partial_failure, true);
-  assert(partial.args.includes('--sftp'));
-  assert(partial.args.includes('--trace-id=-leading-dash-trace'));
-  assert(partial.args.includes('--level=INFO'));
-  assert(partial.args.includes('--level=ERROR'));
-
+  assert(partial.args.includes('--ignore-case'));
+  assert(partial.args.includes('--keyword=-leading-dash-trace'));
+  assert(partial.args.includes('--before-lines=0'));
+  const node = { application: 'pay-api', source: 'node-a' };
+  assert((await service.wf_diag_list_log_files(scope, { ...node, file_pattern: '*.log' })).args.includes('--file-pattern=*.log'));
+  assert((await service.wf_diag_read_log_lines(scope, { ...node, file: 'a.log', tail_lines: 10 })).args.includes('--tail-lines=10'));
+  await assert.rejects(service.wf_diag_read_log_lines(scope, { ...node, file: '../a.log' }), /格式无效/);
   const described = await service.wf_diag_describe_db(scope, {
     application: 'pay-api', environment: 'uat', schema: 'APP', table: 'APPLICATIONS',
   });
@@ -105,20 +104,11 @@ test('diagnostics tools run read-only log/db subcommands, handle partial search 
     /Only SELECT queries are allowed/,
   );
 
-  // Input validation rejects unsafe flags/values.
-  await assert.rejects(
-    () => service.wf_diag_search_logs(scope, {
-      application: '--evil', sources: ['a'], start: '2026-12-11T10:00:00+08:00', end: '2026-12-11T10:30:00+08:00',
-    }),
-    /格式无效/,
-  );
-  await assert.rejects(
-    () => service.wf_diag_search_logs(scope, {
-      application: 'pay-api', sources: ['a'], start: '2026-12-11T10:00:00+08:00', end: '2026-12-11T10:30:00+08:00',
-      transport: 'sftp', receipt_id: 'a'.repeat(64),
-    }),
-    /receipt_id/,
-  );
+  await assert.rejects(service.wf_diag_list_log_files(scope, { ...node, source: 'missing' }), /需要安装 paramiko/);
+  const search = { application: 'app', sources: ['a'], keyword: 'test' };
+  for (const invalid of [{ application: '--evil' }, { transport: 'sftp' }, { after_lines: 51 }, { keyword: 'x\n' }]) {
+    await assert.rejects(service.wf_diag_search_logs(scope, { ...search, ...invalid }));
+  }
 });
 
 test('kb-env.json and .kb-local are blocked by fileFence while registerDiagnosticsTools enforces scope', async (t) => {
@@ -150,7 +140,8 @@ test('kb-env.json and .kb-local are blocked by fileFence while registerDiagnosti
     (exec) => (exec.allowed ? { sessionId: 's1', envCode: 'MASTER', root: ws } : undefined),
   );
   assert.deepEqual([...registered.keys()], [...DIAGNOSTIC_TOOLS]);
-  await assert.rejects(() => registered.get('wf_diag_list_log_sources').execute({}, { allowed: false }), /无法执行/);
+  assert.equal(registered.size, 6);
+  for (const tool of registered.values()) await assert.rejects(() => tool.execute({}, { allowed: false }), /无法执行/);
   await assert.rejects(() => registered.get('wf_diag_list_log_sources').execute({}, { allowed: true }), /关闭/);
   dispose();
   assert.equal(registered.size, 0);

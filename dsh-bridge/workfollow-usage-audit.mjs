@@ -1,4 +1,4 @@
-import { createTrace, cleanText, kbEvalPrompt, kbEvalTools, collectKbHealth } from './workfollow-kb-eval.mjs'
+import { knowledgeRoots, createTrace, cleanText, kbEvalPrompt, kbEvalTools, collectKbHealth } from './workfollow-kb-eval.mjs'
 import { appendFile, mkdir, readdir, unlink } from 'node:fs/promises'
 import { join, dirname, resolve } from 'node:path'
 import { createReadStream } from 'node:fs'
@@ -55,6 +55,7 @@ export function createUsageAudit(home, options = {}, context = {}) {
   const active = new Map()
   const restricted = new Map()
   const tracking = context.kbEval?.enabled !== false
+  const roots = knowledgeRoots(context.skillDirs)
   function enqueue(row,now) {
     pending=pending.then(async()=>{
       await mkdir(dir,{recursive:true,mode:0o700})
@@ -82,7 +83,7 @@ export function createUsageAudit(home, options = {}, context = {}) {
         prompt_text:'', reply_excerpt:'', attachments:[], tools_used:Object.create(null),
         skills_used:[], files_saved:[], deny_reasons:[], usage:{input_tokens:0,output_tokens:0,cached_tokens:0},
       }})
-      if(tracking) active.get(id).trace=createTrace(active.get(id).row,{...context,home})
+      if(tracking) active.get(id).trace=createTrace(active.get(id).row,{...context,home,knowledgeRoots:roots})
       return
     }
     const current = active.get(id)

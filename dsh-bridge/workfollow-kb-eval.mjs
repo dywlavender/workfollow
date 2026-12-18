@@ -1,7 +1,7 @@
 import { readdir } from 'node:fs/promises'
-import { createReadStream } from 'node:fs'
+import { createReadStream, existsSync } from 'node:fs'
 import { createInterface } from 'node:readline'
-import { join, win32, posix } from 'node:path'
+import { basename, join, win32, posix } from 'node:path'
 import { reminderPrompt, wfReportDraft } from './workfollow-schedule-history.mjs'
 
 export const kbEvalTools = new Set(['wf_collect_kb_health','wf_publish_kb_health_report'])
@@ -9,6 +9,20 @@ export const kbEvalPrompt = text => wfReportDraft(reminderPrompt(text)).text.tri
 export const cleanText = value => String(value ?? '')
   .replace(/(?<![a-z0-9_.-])(?:[a-z]:[\\/]|\\\\|\/(?:Users|home|etc|var|opt|tmp|root|usr|private|Volumes|mnt|proc|sys)\/)[^\s，。；、"'<>]+/gi,'[路径]')
   .replace(/\x60{3}[\s\S]*?(?:\x60{3}|$)/g,'[代码省略]')
+
+// Match kb_check.py::iter_doc_files, including optional root topics and nested business domains.
+const visible = name => !!name && !name.startsWith('.') && !name.startsWith('_')
+function documentPath(path) {
+  if (typeof path !== 'string') return
+  const rel = path.replaceAll('\\','/').normalize('NFC')
+  if (/\.md$/i.test(rel) && !rel.includes(':') && rel.split('/').every(visible)) return rel
+}
+
+// Both a parent containing several Skills and a single Skill are valid configured roots.
+// Resolve this once per bridge startup, outside the session event handler.
+export function knowledgeRoots(dirs = []) {
+  return dirs.map(dir => ({dir, prefix: existsSync(join(dir,'SKILL.md')) ? basename(dir)+'/' : ''}))
+}
 
 function classify(path, cfg, env) {
   if (!path || typeof path !== 'string') return {kind:'personal'}
@@ -22,9 +36,11 @@ function classify(path, cfg, env) {
   }
   if (relative(api.join(cfg.home,'attachments'))) return {kind:'attachment'}
   if ([cfg.home,cfg.userDataDir,cfg.stateDir,cfg.configDir].some(relative)) return {kind:'personal'}
-  for (const dir of cfg.skillDirs ?? []) {
+  for (const {dir,prefix} of cfg.knowledgeRoots) {
     const rel = relative(dir)
-    if (rel) return {kind:'kb',target:rel}
+    if (!rel) continue
+    const doc = documentPath(prefix+rel)
+    return doc ? {kind:'kb',target:doc} : {kind:'resource'}
   }
   const rel = relative(root)
   if (rel && /(^|\/)(?:\.env|\.git|\.secrets|user-workspaces|attachments)(?:\/|$)/i.test(rel)) return {kind:'blocked'}
@@ -32,6 +48,7 @@ function classify(path, cfg, env) {
 }
 
 export function createTrace(row, cfg) {
+  if (!cfg.knowledgeRoots) cfg = {...cfg,knowledgeRoots:knowledgeRoots(cfg.skillDirs)}
   const calls = new Map()
   const secrets = new Set()
   const seq = [], docs = [], dirs = [], errors = [], ids = []
@@ -95,24 +112,58 @@ export function createTrace(row, cfg) {
 }
 
 async function inventory(roots) {
-  const skills=new Set(), docs=new Set()
-  async function scan(root, prefix='',refs=false) {
-    let entries
-    try { entries=await readdir(join(root,prefix),{withFileTypes:true}) }
-    catch(e) { if(e.code==='ENOENT' && prefix) return; throw e }
-    for (const item of entries) {
-      if(item.name.startsWith('.') || item.isSymbolicLink()) continue
-      const path=prefix+item.name
-      if(item.isFile() && item.name==='SKILL.md') {
-        skills.add(prefix.split('/')[0] || root.split(/[\\/]/).pop())
-        docs.add(path)
-      } else if(item.isFile() && refs && /\.md$/i.test(path)) docs.add(path)
-      else if(item.isDirectory() && (!prefix || refs || item.name==='references'))
-        await scan(root,path+'/',refs || item.name==='references')
+  const skills = new Set(), docs = new Set(), legacy = new Map()
+  const entries = dir => readdir(dir,{withFileTypes:true})
+  const hasSkill = files => files.some(f=>f.isFile() && f.name==='SKILL.md')
+  async function scan(dir,files,prefix,direct) {
+    for (const item of files) {
+      if (!visible(item.name) || item.isSymbolicLink()) continue
+      const path = prefix + '/' + item.name
+      if (item.isDirectory()) {
+        const child = join(dir,item.name)
+        await scan(child,await entries(child),path,direct)
+      } else if (item.isFile()) {
+        const doc = documentPath(path)
+        if (!doc) continue
+        docs.add(doc)
+        // Older direct-root traces omitted the Skill name. Never guess between two systems.
+        if (direct) {
+          const alias = doc.slice(doc.indexOf('/')+1)
+          if (!legacy.has(alias)) legacy.set(alias,doc)
+          else if (legacy.get(alias)!==doc) legacy.set(alias,null)
+        }
+      }
     }
   }
-  for (const root of roots) await scan(root)
-  return {skills,docs}
+  for (const root of roots) {
+    const files = await entries(root)
+    if (hasSkill(files)) {
+      const name = basename(root)
+      skills.add(name)
+      await scan(root,files,name,true)
+      continue
+    }
+    for (const item of files) {
+      if (!item.isDirectory() || !visible(item.name)) continue
+      const dir = join(root,item.name)
+      const children = await entries(dir)
+      if (!hasSkill(children)) continue
+      skills.add(item.name)
+      await scan(dir,children,item.name,false)
+    }
+  }
+  const canonical = new Map()
+  for (const doc of docs) {
+    canonical.set(doc,doc)
+    if (process.platform==='win32') canonical.set(doc.toLowerCase(),doc)
+  }
+  function resolveDoc(path) {
+    const doc = documentPath(path)
+    if (!doc) return
+    const key = process.platform==='win32' ? doc.toLowerCase() : doc
+    return canonical.get(key) ?? (legacy.has(doc) ? legacy.get(doc) : doc)
+  }
+  return {skills,docs,resolveDoc}
 }
 
 const development=/业务|代码|系统|日志|需求|测试|研发|接口|评审|排查|故障|分支|数据库|SQL|bug/i
@@ -124,7 +175,7 @@ function averages(list) {
 }
 
 export async function collectKbHealth(dir,range,cfg,_post,args) {
-  const {skills,docs}=await inventory(cfg.skillDirs)
+  const {skills,docs,resolveDoc}=await inventory(cfg.skillDirs ?? [])
   const groups=new Map(), votes=new Map(), stale=new Map(), blind=new Map(), samples=[]
   let corrupt=0, turns=0, tokens=0, corrected=0, truncated=0
   for (const day of range) {
@@ -145,6 +196,7 @@ export async function collectKbHealth(dir,range,cfg,_post,args) {
           else votes.set(k,{key,...r})
           continue
         }
+        r.kb_docs_read=(r.kb_docs_read??[]).map(resolveDoc).filter(Boolean)
         if(!groups.has(key)) groups.set(key,[])
         groups.get(key).push(r)
       }
@@ -175,7 +227,7 @@ export async function collectKbHealth(dir,range,cfg,_post,args) {
       for(const name of r.skills_used??[]) {
         s.skills.add(name)
         if(/-knowledge$/i.test(name)) s.hit=true
-        docs.delete(name+'/SKILL.md')
+        docs.delete(resolveDoc(name+'/SKILL.md'))
       }
       for(const doc of r.kb_docs_read??[]) {docs.delete(doc);s.hit=true}
       for(const d of r.code_dirs_read??[]) s.dirs.add(d)
@@ -199,7 +251,7 @@ export async function collectKbHealth(dir,range,cfg,_post,args) {
       for(const e of r.tool_errors??[]) {
         if(e.kind!=='code' || e.code!=='FS_NOT_FOUND') continue
         const doc=e.after_doc===undefined && seq.indexOf('read:kb')>=0 && seq.indexOf('read:code:ERR')>seq.indexOf('read:kb')
-          ? r.kb_docs_read?.at(-1) : e.after_doc
+          ? r.kb_docs_read?.at(-1) : resolveDoc(e.after_doc)
         if(!doc) continue
         const entry=stale.get(doc)??{doc,count:0,examples:[]}
         entry.count++

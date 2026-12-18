@@ -4,6 +4,19 @@
 
 ---
 
+## 0.1.23 诊断升级
+
+同步更新桥接和知识底座的 `knowledge-log-analysis`。日志改用 SSH 远端检索，旧快照和导出凭条参数停用。数据库只支持 Oracle 19c 和 OceanBase Oracle。旧 Oracle TLS 配置请显式填写 `protocol` 为 `tcps`。本次不会自动改写私有配置。
+
+用桥接配置 `diagnostics.python_bin` 对应的解释器安装所需驱动。Windows 示例使用 `py`。
+
+```powershell
+py -m pip install paramiko oracledb
+py -m pip install PyMySQL
+```
+
+OceanBase Oracle 默认先用 `pymysql_ob`。请用只读账号验证租户兼容性。若不兼容，显式改为 `"driver": "jaydebeapi"`，运行 `py -m pip install JayDeBeApi JPype1`，安装 JDK、配置 `JAVA_HOME` 并将官方驱动放到 `jdbc_jar` 指向的位置。Linux 日志机需具备 GNU find、grep、zgrep、gzip、sed、tail。正式环境建议配置 `known_hosts_file` 并开启 `strict_host_key_checking`。Oracle TCP 是明文连接，需加密时用 `protocol` 设为 `tcps` 并核对证书和端口。
+
 ## 0.1.22 升级要点
 
 需**同时更新 WorkFollow 与 DSH 桥接**（无数据库迁移，保留原有 `.env`、`bridge.json`、`.dsh-home`、`.secrets` 与自动化配置）：
@@ -195,7 +208,7 @@ D:/
 - `diagnostics.script_path`：留空会自动在 `custom_skill_dirs` 中查找 `knowledge-log-analysis/scripts/diagnostics.py`。
 - `diagnostics.python_bin`：Windows 已把 Python 3.11+ 加入 PATH 可留空；否则填具体路径如 `"C:/Python312/python.exe"`。
 - `diagnostics.max_concurrent` / `diagnostics.metadata_cache_ttl_seconds`：控制只读诊断子进程独立最大并发（默认 `2`，避免多人排障压垮日志机/只读库）与元数据查询（`wf_diag_list_log_sources` / `wf_diag_describe_db`）内存短缓存秒数（默认 `60`，修改 `kb-env.json` 时自动失效；填 `0` 关闭）。
-- `diagnostics.extra_env`：可选留空 `{}`——现在日志 Token、Oracle 密码/CA 路径、SFTP 密钥路径都支持**直接写在 `D:/dsh-bridge/.secrets/kb-env.json` 中**（无需再拆到环境变量或 `extra_env`）。暂不启用日志/查库时可设 `"enabled": false`。
+- `diagnostics.extra_env`：可选留空 `{}`——现在SSH 密码、数据库密码、CA 和 JDBC 驱动路径都支持**直接写在 `D:/dsh-bridge/.secrets/kb-env.json` 中**（无需再拆到环境变量或 `extra_env`）。暂不启用日志/查库时可设 `"enabled": false`。
 
 ### 2. `D:/dsh-bridge/automation/automation.json`
 由 `automation/automation.example.json` 复制并填写：
@@ -257,49 +270,58 @@ D:/
 - 若 `kb-skills/knowledge-base` 不是 Git 仓库（纯手工复制），把 `sync_targets` 设为 `[]` 即可，不影响 `auto_discover` 自动发现 `MASTER` 下的所有微服务。
 
 ### 3. `D:/dsh-bridge/.secrets/kb-env.json`（开启只读日志/查库时填写）
-所有诊断连接信息、账号密码、Token 与密钥路径均支持直接写在这一个文件里（也向下兼容原 `*_env` 环境变量写法；输出与报错均严格脱敏，且文件受文件围栏保护，普通用户和模型无法读取原文）：
+使用只读账号，限制文件 ACL。可用 `password_env` 替代 `password`。以下地址、密码和驱动位置均需按现场替换。
 
 ```json
 {
-  "system": "<系统ID>",
+  "system": "loan-system",
   "apps": {
-    "service-order": { "path": "service-order" }
+    "loan-api": "loan-api"
   },
   "logs": {
-    "storage_dir": ".kb-local/logs",
+    "audit_dir": ".kb-local/diagnostics",
     "sources": {
-      "service-order": {
-        "app-node1": {
-          "server_ip": "10.0.0.11",
-          "remote_path": "/var/log/service-order",
-          "local_file": "service-order/node1.log",
-          "description": "订单服务节点1日志",
-          "format": {
-            "kind": "jsonl",
-            "description": "JSON应用日志",
-            "fields": { "timestamp": "ts", "level": "level", "trace_id": "traceId" }
-          },
-          "sftp_export": {
-            "username": "logreader",
-            "port": 22,
-            "identity_file": "D:/dsh-bridge/.secrets/id_ed25519",
-            "known_hosts_file": "D:/dsh-bridge/.secrets/known_hosts"
-          }
+      "loan-api": {
+        "uat-node1": {
+          "environment": "uat",
+          "host": "192.0.2.11",
+          "port": 22,
+          "username": "logreader",
+          "password": "your_ssh_password",
+          "log_dir": "/var/log/loan-api",
+          "file_globs": [
+            "*.log",
+            "*.log.*"
+          ],
+          "encoding": "utf-8",
+          "strict_host_key_checking": false,
+          "description": "UAT 节点 1 应用日志（含按天 .gz 归档）"
         }
       }
     }
   },
   "databases": {
-    "order-uat": {
+    "loan-uat-oracle": {
       "engine": "oracle19c",
-      "app": "service-order",
-      "environment": "UAT",
-      "host": "db-uat.internal",
-      "port": 2484,
-      "service_name": "pdbuat",
-      "username": "APP_READONLY",
-      "password": "<直接填写只读密码>",
-      "ca_file": "D:/dsh-bridge/.secrets/oracle-ca.pem"
+      "app": "loan-api",
+      "environment": "uat",
+      "protocol": "tcp",
+      "host": "192.0.2.50",
+      "port": 1521,
+      "service_name": "orclpdb1",
+      "username": "LOAN_RO",
+      "password": "your_oracle_password"
+    },
+    "loan-sit-ob": {
+      "engine": "oceanbase_oracle",
+      "app": "loan-api",
+      "environment": "sita",
+      "driver": "pymysql_ob",
+      "host": "192.0.2.60",
+      "port": 2883,
+      "schema": "LOAN_APP",
+      "username": "LOAN_RO@ob_oracle_tenant#ob_cluster",
+      "password": "your_ob_password"
     }
   }
 }

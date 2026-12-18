@@ -21,7 +21,7 @@ import { createDiagnosticsService, registerDiagnosticsTools } from "./workfollow
 
 export const name = "workfollow-dsh-bridge";
 export const inject = ["webServer", "connection", "remoteAccess", "workspaceRegistry", "sessions", "agents"];
-const BRIDGE_VERSION = "0.1.22";
+const BRIDGE_VERSION = "0.1.23";
 const ADMIN_PERMISSION_VERSION = 2;
 
 const WORKFOLLOW_PRINCIPAL_KIND = "workfollow-user";
@@ -142,6 +142,7 @@ function loadBridgeConfig() {
     userDataDir: raw.user_data_dir ? resolve(dirname(configPath), raw.user_data_dir) : undefined,
     internalToken,
     publicOrigin,
+    reportPublicUrl: rawPublicUrl,
     usageAudit: raw.usage_audit, kbEval: raw.kb_eval,
     workfollowUrl: raw.workfollow_api_url,
     allowedClientIps,

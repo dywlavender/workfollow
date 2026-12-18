@@ -7,6 +7,23 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 const DEFAULT_CONFIG = fileURLToPath(new URL('./automation.json', import.meta.url))
 const TARGET_ID = /^[A-Za-z0-9_-]{1,32}$/
 
+// A shared browser entry ends in /dsh/. Never substitute an internal API address.
+export function reportHeaders(token, publicUrl) {
+  const headers = { 'x-wf-internal-token': token }
+  if (!publicUrl) return headers
+  try {
+    const url = new URL(publicUrl)
+    if (['http:', 'https:'].includes(url.protocol) && !url.username && !url.password
+        && !url.search && !url.hash && /^\/(dsh\/?)?$/.test(url.pathname)
+        && !/^(localhost\.?|127\..*|0\.0\.0\.0|\[::1\]|\[::\])$/i.test(url.hostname)) {
+      headers['x-wf-report-origin'] = url.origin
+    }
+  } catch {
+    // Missing or malformed public_url leaves the backend's configured URL in effect.
+  }
+  return headers
+}
+
 export function readJson(path, fallback) {
   try {
     return JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, ''))

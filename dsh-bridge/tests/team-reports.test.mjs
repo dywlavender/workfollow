@@ -12,11 +12,12 @@ test('chat reports use the WorkFollow principal and keep one key through DSH sys
     tools: { register: entry => entry },
     get: () => ({ observeSession: async () => ({ events, [Symbol.dispose]() {} }) }),
   }
-  const tool = registerTeamReportTool(ctx, { workfollowUrl: 'http://localhost:8123', internalToken: 'fixture' }, () => 'member')
+  const tool = registerTeamReportTool(ctx, { workfollowUrl: 'http://localhost:8123', internalToken: 'fixture', reportPublicUrl: 'https://browser.test:8443/dsh/' }, () => 'member')
   const exec = { agent: { session: { id: 'chat' } }, signal: new AbortController().signal }
   const calls = []
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     assert.equal(url, 'http://localhost:8123/api/dsh/reports/send')
+    assert.equal(options.headers['x-wf-report-origin'], 'https://browser.test:8443')
     const body = JSON.parse(options.body)
     assert.equal(body.sender_id, 'member')
     assert.equal(body.team_ids, undefined)
@@ -46,5 +47,12 @@ test('notification choices round trip through the native schedule reminder witho
     const reminder = '[SCHEDULE REMINDER]\nreminder_prompt_json: ' + JSON.stringify(stored)
     assert.deepEqual(wfReportDraft(reminderPrompt(reminder)), { policy, text })
     assert.equal(wfReportPrompt(text, 'issues_only'), text)
+  }
+})
+
+test('report links ignore invalid URLs and local bridge defaults', async () => {
+  const { reportHeaders } = await import('../automation/config.mjs')
+  for (const url of ['', 'http://127.0.0.1:8123/dsh/', 'http://localhost/dsh/', 'file:///dsh/', 'https://user@example.test/dsh/']) {
+    assert.deepEqual(reportHeaders('fixture', url), { 'x-wf-internal-token': 'fixture' })
   }
 })

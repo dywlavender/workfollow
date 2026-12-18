@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { rmSync } from 'node:fs'
 import { join } from 'node:path'
-import { readJson, validateGitBranch, writeJson, writePrivate } from './config.mjs'
+import { readJson, reportHeaders, validateGitBranch, writeJson, writePrivate } from './config.mjs'
 import { postJson } from './dsh-client.mjs'
 
 const REVIEW_RUN_ID = /^[0-9a-f-]{36}$/
@@ -68,11 +68,12 @@ export function queueReport(config, env, day, pending, branch) {
 }
 
 export async function deliverPendingReport(config, env, pending, fallbackTeams, state, token, signal, branch) {
+  const publicUrl = process.env.WF_DSH_PUBLIC_URL || (config.bridgePath && readJson(config.bridgePath, {}).public_url)
   const requestTimeout = AbortSignal.timeout(30_000)
   const { status, body } = await postJson(`${config.workfollowUrl}/api/dsh/reports/publish`, {
     ...pending.report,
     team_ids: pending.team_ids?.length ? pending.team_ids : fallbackTeams,
-  }, { 'x-wf-internal-token': token }, signal ? AbortSignal.any([signal, requestTimeout]) : requestTimeout, 'WorkFollow 发布')
+  }, reportHeaders(token, publicUrl), signal ? AbortSignal.any([signal, requestTimeout]) : requestTimeout, 'WorkFollow 发布')
   if (status !== 200 || body?.ok !== true || body.idempotency_key !== pending.report.idempotency_key
       || !Array.isArray(body.published)) {
     throw new Error('WorkFollow 未确认发布')

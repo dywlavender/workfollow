@@ -63,7 +63,7 @@ function fixture(t, { initialAgeHours = 48, diffLimit = 120_000, trunk = 'main' 
 }
 
 function mockServices(t, { env = 'SITA', verdict = '' } = {}) {
-  const calls = { methods: [], prompts: [], publications: [] }
+  const calls = { methods: [], prompts: [], publications: [], origins: [] }
   let publication = 200
   let hold = false
   t.mock.method(globalThis, 'fetch', async (url, options) => {
@@ -71,6 +71,7 @@ function mockServices(t, { env = 'SITA', verdict = '' } = {}) {
     assert.equal(options.redirect, 'error')
     const request = JSON.parse(options.body)
     if (url === 'http://workfollow.example.test/api/dsh/reports/publish') {
+      calls.origins.push(options.headers['x-wf-report-origin'])
       calls.publications.push(request)
       if (publication !== 200) return Response.json({}, { status: publication })
       return Response.json({
@@ -127,6 +128,7 @@ function mockServices(t, { env = 'SITA', verdict = '' } = {}) {
 
 test('hourly sync and nightly review share an incremental cursor', async (t) => {
   const { config, target, mirror, review, cursor, update, initial } = fixture(t)
+  writeJson(config.bridgePath, { ...readJson(config.bridgePath), public_url: 'https://members.test:8443/dsh/' })
   const service = mockServices(t)
   assert.equal((await review({ dryRun: true })).results[0].status, 'skipped')
   assert.equal(existsSync(config.stateDir), false)
@@ -146,6 +148,7 @@ test('hourly sync and nightly review share an incremental cursor', async (t) => 
   assert.match(prompt, /-original line/)
   assert.match(prompt, /\+new line/)
   assert.doesNotMatch(prompt, /sample\.lock|IGNORE-LOCK|IGNORE-SECRET/)
+  assert.equal(service.origins[0], 'https://members.test:8443')
   assert.equal(service.publications[0].summary, '合成评审摘要')
   assert.match(service.publications[0].markdown, /合成评审报告/)
   assert.equal(cursor(), next)

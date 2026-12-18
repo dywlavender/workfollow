@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections import Counter
 from hmac import compare_digest
 from typing import Annotated
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
@@ -76,12 +76,26 @@ def _report_category(db: Session, team_id: str, name: str) -> TeamNoteCategory:
         return category
 
 
-def _knowledge_url(settings: Settings, team_id: str, note_id: str) -> str:
-    query = urlencode({"view": "knowledge", "knowledge": note_id, "teamId": team_id})
-    return public_route_url(f"/notes?{query}", settings)
+def _report_base(settings: Settings, bridge_origin: str | None) -> str:
+    # Only authenticated bridge requests supply this hint. Never use Host or forwarded headers.
+    override = settings.dsh_report_public_url.strip()
+    candidate = (override or bridge_origin or "").strip().rstrip("/")
+    if not candidate:
+        return ""
+    try:
+        parsed = urlsplit(candidate)
+        if (parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.port == 0
+                or parsed.username is not None or parsed.query or parsed.fragment
+                or (parsed.path and not override) or "\\" in candidate
+                or any(c.isspace() or not c.isprintable() for c in candidate)):
+            raise ValueError
+    except ValueError:
+        raise HTTPException(status_code=422, detail="团队报告公开入口地址无效，请核对配置") from None
+    return candidate
 
 
 InternalToken = Annotated[str | None, Header(alias="X-WF-Internal-Token")]
+ReportOrigin = Annotated[str | None, Header(alias="X-WF-Report-Origin")]
 
 
 def _check_bridge(settings: Settings, internal_token: str | None) -> None:
@@ -96,19 +110,21 @@ def _check_bridge(settings: Settings, internal_token: str | None) -> None:
 @router.post("/publish")
 def publish_code_review(
     payload: CodeReviewReport, db: DbSession, settings: CurrentSettings, internal_token: InternalToken = None,
+    report_origin: ReportOrigin = None,
 ) -> dict:
     _check_bridge(settings, internal_token)
     if payload.env_code not in settings.dsh_environments:
         raise HTTPException(status_code=422, detail="代码环境未配置")
-    return _publish(db, settings, payload)
+    return _publish(db, settings, payload, _report_base(settings, report_origin))
 
 
 @router.post("/send")
 def send_chat_report(
     payload: ChatReport, db: DbSession, settings: CurrentSettings, internal_token: InternalToken = None,
+    report_origin: ReportOrigin = None,
 ) -> dict:
     _check_bridge(settings, internal_token)
-    return _publish(db, settings, payload)
+    return _publish(db, settings, payload, _report_base(settings, report_origin))
 
 
 def _chat_teams(db: Session, payload: ChatReport) -> list[Team]:
@@ -143,7 +159,7 @@ def _report_document(settings: Settings, payload: ReportContent) -> dict:
     return document
 
 
-def _publish(db: Session, settings: Settings, payload: CodeReviewReport | ChatReport) -> dict:
+def _publish(db: Session, settings: Settings, payload: CodeReviewReport | ChatReport, base: str) -> dict:
     document = _report_document(settings, payload)
     # Serialize publishers before checking the audit record. SQLite requires a
     # write transaction in place of row locks. The note, audit and queues commit together.
@@ -222,37 +238,39 @@ def _publish(db: Session, settings: Settings, payload: CodeReviewReport | ChatRe
                 resource_type="TEAM_NOTE", resource_id=note_id,
                 metadata_json={"idempotency_key": payload.idempotency_key, "notify_members": notify_members, **metadata},
             ))
-            if notify_members:
-                url = _knowledge_url(settings, team.id, note_id)
-                event_key = f"{payload.idempotency_key}:{team.id}"
-                label = (f"代码评审｜{team.name}｜{environment_label}" if environment_label
-                         else f"团队报告｜{team.name}｜{payload.title}")
-                dispatched = notification_dispatcher.dispatch_event(
-                    db,
-                    event=event.value,
-                    participant_ids=[user_id for user_id, _ in active_members],
-                    actor_user_id=actor_id,
-                    include_actor=True,
-                    in_app_type=event,
-                    external_type=event,
-                    title=payload.title,
-                    body=payload.summary,
-                    external_message=f"【{label}】{payload.summary}",
-                    data_json={
-                        "eventType": event.value, "eventKey": event_key, "teamId": team.id, "teamName": team.name,
-                        **extra_data,
-                        "noteId": note_id, "teamNoteId": note_id,
-                        "url": url, "knowledgeUrl": url,
-                    },
-                    event_key=event_key,
-                    settings=settings,
-                    commit=False,
-                )
-                in_app_count, external_count = dispatched.in_app_count, dispatched.external_count
+        query = urlencode({"view": "knowledge", "knowledge": note_id, "teamId": team.id})
+        path = f"/notes?{query}"
+        url = f"{base}{path}" if base else public_route_url(path, settings)
+        if notify_members and not deduplicated:
+            event_key = f"{payload.idempotency_key}:{team.id}"
+            label = (f"代码评审｜{team.name}｜{environment_label}" if environment_label
+                     else f"团队报告｜{team.name}｜{payload.title}")
+            dispatched = notification_dispatcher.dispatch_event(
+                db,
+                event=event.value,
+                participant_ids=[user_id for user_id, _ in active_members],
+                actor_user_id=actor_id,
+                include_actor=True,
+                in_app_type=event,
+                external_type=event,
+                title=payload.title,
+                body=payload.summary,
+                external_message=f"【{label}】{payload.summary}",
+                data_json={
+                    "eventType": event.value, "eventKey": event_key, "teamId": team.id, "teamName": team.name,
+                    **extra_data,
+                    "noteId": note_id, "teamNoteId": note_id,
+                    "url": url, "knowledgeUrl": url,
+                },
+                event_key=event_key,
+                settings=settings,
+                commit=False,
+            )
+            in_app_count, external_count = dispatched.in_app_count, dispatched.external_count
 
         result["published"].append({
             "team_id": team.id, "team_name": team.name, "note_id": note_id,
-            "knowledge_url": _knowledge_url(settings, team.id, note_id),
+            "knowledge_url": url,
             "in_app_count": in_app_count, "external_count": external_count, "deduplicated": deduplicated,
             "notified": bool(in_app_count or external_count),
         })

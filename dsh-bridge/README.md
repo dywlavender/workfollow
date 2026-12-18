@@ -95,6 +95,76 @@
 
 获得该工作区数据库权限的团队可查询所列环境。若两组成员只能查不同的库，分别配置工作区与对应的诊断文件。系统管理员可使用已配置的所有诊断环境。
 
+#### Windows 只读诊断
+
+桥接 0.1.23 与新版知识底座配套。私有文件 `.secrets/kb-env.json` 仅授权运行账号读取，切勿提交。普通用户的文件工具受文件围栏限制，具备系统脚本执行权限的管理员仍需按主机权限管理。
+
+用桥接配置 `diagnostics.python_bin` 对应的解释器安装所需驱动。Windows 示例使用 `py`。
+
+```powershell
+py -m pip install paramiko oracledb
+py -m pip install PyMySQL
+```
+
+OceanBase Oracle 默认先用 `pymysql_ob`。请用只读账号验证租户兼容性。若不兼容，显式改为 `"driver": "jaydebeapi"`，运行 `py -m pip install JayDeBeApi JPype1`，安装 JDK、配置 `JAVA_HOME` 并将官方驱动放到 `jdbc_jar` 指向的位置。Linux 日志机需具备 GNU find、grep、zgrep、gzip、sed、tail。正式环境建议配置 `known_hosts_file` 并开启 `strict_host_key_checking`。Oracle TCP 是明文连接，需加密时用 `protocol` 设为 `tcps` 并核对证书和端口。
+
+```json
+{
+  "system": "loan-system",
+  "apps": {
+    "loan-api": "loan-api"
+  },
+  "logs": {
+    "audit_dir": ".kb-local/diagnostics",
+    "sources": {
+      "loan-api": {
+        "uat-node1": {
+          "environment": "uat",
+          "host": "192.0.2.11",
+          "port": 22,
+          "username": "logreader",
+          "password": "your_ssh_password",
+          "log_dir": "/var/log/loan-api",
+          "file_globs": [
+            "*.log",
+            "*.log.*"
+          ],
+          "encoding": "utf-8",
+          "strict_host_key_checking": false,
+          "description": "UAT 节点 1 应用日志（含按天 .gz 归档）"
+        }
+      }
+    }
+  },
+  "databases": {
+    "loan-uat-oracle": {
+      "engine": "oracle19c",
+      "app": "loan-api",
+      "environment": "uat",
+      "protocol": "tcp",
+      "host": "192.0.2.50",
+      "port": 1521,
+      "service_name": "orclpdb1",
+      "username": "LOAN_RO",
+      "password": "your_oracle_password"
+    },
+    "loan-sit-ob": {
+      "engine": "oceanbase_oracle",
+      "app": "loan-api",
+      "environment": "sita",
+      "driver": "pymysql_ob",
+      "host": "192.0.2.60",
+      "port": 2883,
+      "schema": "LOAN_APP",
+      "username": "LOAN_RO@ob_oracle_tenant#ob_cluster",
+      "password": "your_ob_password"
+    }
+  }
+}
+```
+
+可在助手中依次提问「列出 loan-api 在 uat 的日志文件」「查 LOAN202601 并展开异常后 30 行」「查看 uat 的 APP.APPLICATIONS 表结构」。来源和表结构使用短时缓存，文件列表、搜索、按行读取和业务查询实时执行。
+
 个人工作区原文长期保留，新分享链接只记录原文位置和文件版本，默认 7 天有效。之前仅存于临时目录的旧报告仍按原期限过期，请在升级前保存有用的旧报告。
 
 ## 三、对话查询 Git 分支
@@ -114,7 +184,7 @@ cp bridge.example.json bridge.json
 
 所有能使用助手对话的成员都可以说「把这份周报发给研发一组和验证小组全体成员」。工具 `wf_send_team_report` 按完整团队名匹配，普通成员可发给已加入的团队，系统管理员可指定所有有效团队。名称重复、找不到或无权发送时，整批都不会发布。每个团队的报告以发送人的名义保存到「笔记 → 团队知识 → 团队报告」。只要求保存文件或生成下载链接时不触发群发。
 
-对话发送使用 `bridge.json` 中的 `workfollow_api_url`，留空时读取 `automation/automation.json` 中的同名配置，再回退到 `http://127.0.0.1:8123`。跨机部署请填写桥接服务能够访问的 WorkFollow 服务地址。WorkFollow 端的 `WORKFOLLOW_NOTIFICATION_HTTP_URL` 指向外部通知接口，`WORKFOLLOW_SERVER_URL` 应能从成员浏览器打开。外部请求按团队逐人发送，包含登录账号、摘要和知识库链接。助手回复的入队数量不代表对方已经收到。
+对话发送使用 `bridge.json` 中的 `workfollow_api_url`，留空时读取 `automation/automation.json` 中的同名配置，再回退到 `http://127.0.0.1:8123`。跨机部署请填写桥接服务能够访问的 WorkFollow 服务地址。WorkFollow 端的 `WORKFOLLOW_NOTIFICATION_HTTP_URL` 指向外部通知接口。团队报告链接优先使用后端 WORKFOLLOW_DSH_REPORT_PUBLIC_URL，留空时使用桥接 public_url 的协议、主机和端口（去掉 /dsh/）。桥接未传入口或配置为回环地址时，回退到后端 WORKFOLLOW_SERVER_URL。若桥接与 WorkFollow 使用不同域名，请显式指定报告地址为 WorkFollow 网页入口。外部请求按团队逐人发送，包含登录账号、摘要和知识库链接。助手回复的入队数量不代表对方已经收到。
 
 WorkFollow `ROOT` 管理员可以在「助手 → 自动化任务」手动创建任务，也可以在管理员自己的对话中创建。原生质量巡检使用独立的只读预设。复用管理员已有对话的任务沿用该会话的执行权限，完全权限下能写文件和运行脚本。选择「每次新建会话」后，在「报告通知（站内及外部）」中选择每次通知全员、仅发现问题时通知（默认）或仅保存报告。任务配置、提示词和 CLI 排障见[自动化部署说明](automation/README.md)。
 
@@ -151,7 +221,9 @@ WorkFollow `ROOT` 管理员可以在「助手 → 自动化任务」手动创建
 
 升级 WorkFollow 与 DSH 桥接后重启。无需迁移数据库。采集服从 usage_audit.enabled、include_admins、retention_days。kb_eval.enabled 默认 true，设为 false 关闭知识轨迹和反馈采集及评估任务。告知成员反馈和脱敏摘录的使用范围，选择获准处理这些数据的模型。升级前的日志没有完整轨迹，建议积累一周再做首份正式周报。
 
-检查 bridge.json 中 custom_skill_dirs 指向已安装的 Skill 目录。kb_eval.target_admin_usernames 默认空数组，投递给全部启用的 ROOT。notify_policy 默认 always，可设 findings_only 或 never。待发报告独立存放在 DSH_HOME/.automation-state/kb-eval-pending，采集时按当前配置补发。报告仅写入 ROOT 个人笔记「知识底座效果评估」。原生任务历史沿用管理员查看权限。
+检查 bridge.json 中 custom_skill_dirs 指向已安装的 Skill 目录。可指定包含多个 Skill 的父目录，也可直接指定含 SKILL.md 的单个 Skill 目录。评估按「Skill 目录名/相对路径」记录文档，递归统计 architecture.md、business/（含 INDEX.md 与各级业务域）、references/ 以及检索、机制等独立 Markdown 专题。跳过以点或下划线开头的文件与目录、符号链接和非 Markdown 文件。成功加载 Skill 只计其 SKILL.md，其他文档须实际读取成功。旧日志若缺少 Skill 名，仅在能唯一匹配时归入对应文档。
+
+kb_eval.target_admin_usernames 默认空数组，投递给全部启用的 ROOT。notify_policy 默认 always，可设 findings_only 或 never。待发报告独立存放在 DSH_HOME/.automation-state/kb-eval-pending，采集时按当前配置补发。报告仅写入 ROOT 个人笔记「知识底座效果评估」。原生任务历史沿用管理员查看权限。
 
 ROOT 在自动化任务中选 MASTER、每次新建会话、质量巡检预设，每周一主机当地时间 09:00 运行。保留提示词开头的专用标记。
 

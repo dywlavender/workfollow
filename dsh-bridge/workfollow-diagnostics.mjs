@@ -4,15 +4,15 @@ import { dirname, join, resolve } from 'node:path';
 
 export const DIAGNOSTIC_TOOLS = Object.freeze([
   'wf_diag_list_log_sources',
+  'wf_diag_list_log_files',
   'wf_diag_search_logs',
+  'wf_diag_read_log_lines',
   'wf_diag_describe_db',
   'wf_diag_query_db',
 ]);
 
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$/u;
 const DB_NAME_RE = /^[A-Za-z0-9_$#][A-Za-z0-9_$#.-]{0,127}$/u;
-const RECEIPT_RE = /^[a-f0-9]{64}$/u;
-const LEVELS = new Set(['TRACE', 'DEBUG', 'INFO', 'WARN', 'WARNING', 'ERROR', 'FATAL']);
 const FORBIDDEN_ENV_PREFIXES = ['WORKFOLLOW_', 'WF_DSH_', 'KB_GATEWAY_', 'PYTHON'];
 const MAX_STDOUT_BYTES = 512 * 1024;
 const MAX_STDERR_BYTES = 16 * 1024;
@@ -108,18 +108,57 @@ function safeDbObject(value, label) {
   return value;
 }
 
-function safeFilterValue(value, label) {
-  if (typeof value !== 'string' || !value || value.length > 200 || /[\r\n\0]/u.test(value)) {
-    throw new Error(`${label}无效`);
-  }
-  return value;
-}
+const id = { type: 'string' };
+const range = (minimum, maximum) => ({ type: 'integer', minimum, maximum });
+const pattern = { type: 'string', pattern: '^(?!.*[.][.])[A-Za-z0-9_.*?+-]{1,200}$' };
+const logTools = {
+  wf_diag_list_log_sources: ['列出已登记的日志节点，可按应用和环境过滤。',
+    { system: id, application: id, environment: id }, []],
+  wf_diag_list_log_files: ['按修改时间从新到旧列出节点的日志文件。',
+    { system: id, application: id, source: id, file_pattern: pattern, limit: range(1, 50) }, ['application', 'source']],
+  wf_diag_search_logs: ['按关键词搜索节点日志和堆栈，默认字面匹配，每节点查最新 5 个文件。',
+    { system: id, application: id, sources: { type: 'array', items: id, minItems: 1, maxItems: 20, uniqueItems: true },
+      keyword: { type: 'string', minLength: 1, maxLength: 200 }, mode: { type: 'string', enum: ['fixed', 'regex'] },
+      ignore_case: { type: 'boolean' }, file_pattern: pattern, max_files: range(1, 10),
+      before_lines: range(0, 20), after_lines: range(0, 50), limit: range(1, 100) }, ['application', 'sources', 'keyword']],
+  wf_diag_read_log_lines: ['展开日志片段。指定 start_line 和可选 line_count，或仅传 tail_lines。默认末尾 80 行。',
+    { system: id, application: id, source: id, file: { type: 'string', pattern: '^(?!.*[.][.])[A-Za-z0-9_][A-Za-z0-9_.+-]{0,199}$' },
+      start_line: range(1, 2147483647), line_count: range(1, 200), tail_lines: range(1, 200) }, ['application', 'source', 'file']],
+};
 
-function safeTimestamp(value, label) {
-  if (typeof value !== 'string' || !value || value.length > 64 || value.startsWith('-') || /[\s\0]/u.test(value)) {
-    throw new Error(`${label}必须是带时区的 ISO 时间字符串`);
+function logArguments(name, args) {
+  const [, fields, required] = logTools[name];
+  const out = [];
+  for (const key of Object.keys(args)) {
+    if (!Object.hasOwn(fields, key)) throw new Error('不支持的日志参数 ' + key);
   }
-  return value;
+  if ((args.line_count !== undefined && args.start_line === undefined)
+      || (args.tail_lines !== undefined && args.start_line !== undefined)) throw new Error('日志行范围格式无效');
+  for (const [key, spec] of Object.entries(fields)) {
+    const value = args[key];
+    if (value === undefined && !required.includes(key)) continue;
+    const flag = '--' + key.replaceAll('_', '-');
+    if (spec.type === 'array') {
+      if (!Array.isArray(value) || value.length < spec.minItems || value.length > spec.maxItems
+          || new Set(value).size !== value.length) throw new Error('sources 格式无效');
+      for (const source of value) out.push('--source=' + safeId(source, 'source'));
+      continue;
+    }
+    if (spec.type === 'boolean') {
+      if (typeof value !== 'boolean') throw new Error('ignore_case 格式无效');
+      if (value) out.push(flag);
+      continue;
+    }
+    if (spec === id) safeId(value, key);
+    if (spec.type === 'integer' ? !Number.isInteger(value) || value < spec.minimum || value > spec.maximum
+        : typeof value !== 'string' || !value.length || /\p{Cc}/u.test(value)
+          || (spec.enum && !spec.enum.includes(value)) || (spec.pattern && !new RegExp(spec.pattern).test(value))
+          || (key === 'keyword' && [...value].length > (args.mode === 'regex' ? 120 : 200))) {
+      throw new Error(key + ' 格式无效');
+    }
+    out.push(flag + '=' + value);
+  }
+  return out;
 }
 
 function safeLimit(value, fallback = 30) {
@@ -183,6 +222,10 @@ function sanitizeExtraEnv(raw) {
 
 function sanitizeErrorMessage(stderr, exitCode) {
   const text = stderr.trim();
+  if (/paramiko/i.test(text)) return 'SSH 日志检索需要安装 paramiko。';
+  if (/jaydebeapi|jpype|JVM|JAVA_HOME/i.test(text)) return '请检查 JayDeBeApi、JPype1、JDK、JAVA_HOME 和 OceanBase 驱动 JAR。';
+  if (/pymysql/i.test(text)) return '请检查 PyMySQL 依赖。';
+  if (/oracledb/i.test(text)) return '请检查 oracledb 驱动与客户端配置。';
   const rejected = /Knowledge base rejected:\s*([^\r\n]+)/u.exec(text);
   if (rejected) return rejected[1].trim();
   if (/No module named ['"]fcntl['"]|module 'os' has no attribute 'geteuid'/u.test(text)) {
@@ -452,61 +495,12 @@ export function createDiagnosticsService({ configPath, configDir = dirname(resol
   }
 
   return {
-    async wf_diag_list_log_sources(scope, args, signal) {
-      const cliArgs = [];
-      if (args.system !== undefined && args.system !== '') cliArgs.push(`--system=${safeId(args.system, 'system')}`);
-      if (args.application !== undefined && args.application !== '') {
-        cliArgs.push(`--application=${safeId(args.application, 'application')}`);
-      }
-      return executeCli(scope, 'list-log-sources', cliArgs, { cacheable: true, signal });
-    },
-
-    async wf_diag_search_logs(scope, args, signal) {
-      const application = safeId(args.application, 'application');
-      const start = safeTimestamp(args.start, 'start');
-      const end = safeTimestamp(args.end, 'end');
-      if (!Array.isArray(args.sources) || args.sources.length === 0 || args.sources.length > 20) {
-        throw new Error('sources 必须提供 1 到 20 个已登记的日志来源 ID');
-      }
-      const sources = args.sources.map((item) => safeId(item, 'source'));
-      const cliArgs = [`--application=${application}`, `--start=${start}`, `--end=${end}`];
-      if (args.system !== undefined && args.system !== '') cliArgs.push(`--system=${safeId(args.system, 'system')}`);
-      for (const source of sources) cliArgs.push(`--source=${source}`);
-      if (args.trace_id !== undefined && args.trace_id !== '') {
-        cliArgs.push(`--trace-id=${safeFilterValue(args.trace_id, 'trace_id')}`);
-      }
-      if (args.business_id !== undefined && args.business_id !== '') {
-        cliArgs.push(`--business-id=${safeFilterValue(args.business_id, 'business_id')}`);
-      }
-      const transport = args.transport ?? 'local';
-      if (!['local', 'remote', 'sftp'].includes(transport)) {
-        throw new Error('transport 只能是 local、remote 或 sftp');
-      }
-      if (args.receipt_id !== undefined && args.receipt_id !== '') {
-        if (transport !== 'local') throw new Error('receipt_id 只能与 local 传输方式一起使用');
-        if (typeof args.receipt_id !== 'string' || !RECEIPT_RE.test(args.receipt_id)) {
-          throw new Error('receipt_id 必须是 64 位小写十六进制 SHA-256');
-        }
-        cliArgs.push(`--receipt-id=${args.receipt_id}`);
-      } else if (transport === 'remote') {
-        cliArgs.push('--remote');
-      } else if (transport === 'sftp') {
-        cliArgs.push('--sftp');
-      }
-      if (args.levels !== undefined) {
-        if (!Array.isArray(args.levels) || args.levels.length > 10) {
-          throw new Error('levels 必须是日志级别列表');
-        }
-        for (const rawLevel of args.levels) {
-          const level = typeof rawLevel === 'string' ? rawLevel.trim().toUpperCase() : '';
-          if (!LEVELS.has(level)) throw new Error(`不支持的日志级别：${String(rawLevel)}`);
-          cliArgs.push(`--level=${level}`);
-        }
-      }
-      cliArgs.push(`--limit=${safeLimit(args.limit, 30)}`);
-      return executeCli(scope, 'search-logs', cliArgs, { allowExitOne: true, signal });
-    },
-
+    ...Object.fromEntries(Object.keys(logTools).map((name) => [name, async (scope, args = {}, signal) => {
+      const command = name.slice('wf_diag_'.length).replaceAll('_', '-');
+      return executeCli(scope, command, logArguments(name, args), {
+        signal, allowExitOne: command !== 'list-log-sources', cacheable: command === 'list-log-sources',
+      });
+    }])),
     async wf_diag_describe_db(scope, args, signal) {
       const cliArgs = [
         `--application=${safeId(args.application, 'application')}`,
@@ -561,32 +555,7 @@ export function registerDiagnosticsTools(ctx, service, scopeFor) {
   }
 
   const disposers = [
-    register(
-      'wf_diag_list_log_sources',
-      '发现已登记的诊断应用及其日志来源、读取方式和可查字段。排查具体故障且无 bash 权限时，请优先使用 wf_diag_* 工具替代命令行运行 diagnostics.py。',
-      {
-        system: { ...string, description: '可选系统 ID 校验。' },
-        application: { ...string, description: '可选应用 ID；省略时列出全部已登记应用。' },
-      },
-    ),
-    register(
-      'wf_diag_search_logs',
-      '按时间窗（带时区，最长 24 小时）和请求号或业务单号只读检索已登记的应用日志来源。支持 local、remote（HTTPS 导出）、sftp 读取方式。',
-      {
-        system: { ...string, description: '可选系统 ID 校验。' },
-        application: { ...string, description: '已登记的应用 ID。' },
-        sources: { type: 'array', items: string, description: '一个或多个已登记的日志来源 ID。' },
-        start: { ...string, description: '起始时间（含时区，如 2026-11-24T10:00:00+08:00）。' },
-        end: { ...string, description: '结束时间（含时区，左闭右开）。' },
-        trace_id: { ...string, description: '可选请求号精确过滤。' },
-        business_id: { ...string, description: '可选业务单号精确过滤（保留前导零）。' },
-        transport: { type: 'string', enum: ['local', 'remote', 'sftp'], description: '读取方式，默认 local。' },
-        receipt_id: { ...string, description: '仅 local 方式可用：已登记的 64 位 SHA-256 采集凭条 ID。' },
-        levels: { type: 'array', items: string, description: '日志级别列表，如 ["INFO","WARN","ERROR","FATAL"]。' },
-        limit: { ...integer, description: '最多返回条数，1~100，默认 30。' },
-      },
-      ['application', 'sources', 'start', 'end'],
-    ),
+    ...Object.entries(logTools).map(([name, definition]) => register(name, ...definition)),
     register(
       'wf_diag_describe_db',
       '查看已授权只读数据库的表、字段、类型、主键与外键元数据。执行 query 前请先调用本工具核对表名与字段名。',

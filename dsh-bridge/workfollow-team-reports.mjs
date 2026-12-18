@@ -1,4 +1,4 @@
-import { httpUrl, readJson } from './automation/config.mjs'
+import { httpUrl, readJson, reportHeaders } from './automation/config.mjs'
 
 export const TEAM_REPORT_TOOL = 'wf_send_team_report'
 
@@ -62,7 +62,7 @@ export function registerTeamReportTool(ctx, cfg, senderFor) {
       const key = ['chat', sender, session.id, message.data.id].join(':')
       const response = await fetch(backendUrl(cfg.workfollowUrl) + '/api/dsh/reports/send', {
         method: 'POST', redirect: 'error',
-        headers: { 'content-type': 'application/json', 'x-wf-internal-token': cfg.internalToken },
+        headers: { 'content-type': 'application/json', ...reportHeaders(cfg.internalToken, cfg.reportPublicUrl) },
         body: JSON.stringify({ team_names, title, summary, markdown, sender_id: sender, idempotency_key: key }),
         signal: AbortSignal.any([exec.signal, AbortSignal.timeout(30_000)]),
       })

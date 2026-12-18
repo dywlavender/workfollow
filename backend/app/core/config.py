@@ -47,6 +47,7 @@ class Settings(BaseSettings):
     # Optional official DeepSeek Harness Web reverse-proxy integration.
     # When ``dsh_web_url`` is empty, the assistant entry stays hidden.
     dsh_web_url: str = ""
+    dsh_report_public_url: str = ""
     dsh_internal_token: str = ""
     dsh_environments: list[str] = ["SITA", "SITB", "SITC", "UAT"]
 

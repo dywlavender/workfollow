@@ -5,7 +5,7 @@ import {join} from 'node:path'
 import {tmpdir} from 'node:os'
 import {AsyncLocalStorage} from 'node:async_hooks'
 import {createUsageAudit,auditWorker} from '../workfollow-usage-audit.mjs'
-import {kbEvalTools} from '../workfollow-kb-eval.mjs'
+import {kbEvalTools,collectKbHealth} from '../workfollow-kb-eval.mjs'
 import {protectGateway} from '../workfollow-dsh-privacy.mjs'
 import {isAdminToolAllowed,MEMBER_CHAT_TOOLS,PATROL_ALLOWED_TOOLS} from '../workfollow-authz.mjs'
 import {apply,authorizePatrolTool} from '../workfollow-patrol-tools.mjs'
@@ -115,4 +115,62 @@ test('cleanText redacts host paths while preserving REST API routes', async () =
   assert.ok(cleaned.includes('/api/v1/loan/apply'))
   assert.ok(cleaned.includes('/order/cancel'))
   assert.doesNotMatch(cleaned, /D:\/secret|\/Users\/alice/)
+})
+
+test('skill inventory, successful reads and unused documents agree for both root configurations',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'wf-kb-docs-'))
+  t.after(()=>rm(root,{recursive:true,force:true}))
+  const parent=join(root,'skills')
+  const skill=join(parent,'loan-knowledge')
+  const valid=['SKILL.md','architecture.md','business/INDEX.md','business/提款.md',
+    'business/放款/重试/幂等.md','references/topic.md','mechanisms.md']
+  const skipped=['.hidden.md','business/_draft.md','_research/x.md','business/.cache/y.md','scripts/run.py']
+  for(const file of [...valid,...skipped]){
+    await mkdir(join(skill,file,'..'),{recursive:true})
+    await writeFile(join(skill,file),'')
+  }
+  const day='2026-12-15'
+  for(const [i,skillDirs] of [[parent],[skill],[parent,skill]].entries()){
+    const home=join(root,'home'+i)
+    const dir=join(home,'workfollow-audit-logs')
+    const config={skillDirs,environments:{MASTER:{path:join(root,'code')}}}
+    const collect=async()=> (await collectKbHealth(dir,[day],config,null,{})).metrics
+    const full=valid.map(f=>'loan-knowledge/'+f).sort()
+    assert.deepEqual((await collect()).unused_kb_docs,full)
+    const audit=createUsageAudit(home,{},config)
+    const emit=(type,data)=>audit.event({id:'s'},{type,data},{userId:'u',role:'NORMAL',envCode:'MASTER'})
+    emit('turn/start',{turn:1})
+    emit('user/message',{content:[{type:'text',text:'业务排查'}]})
+    function call(name,args,error){
+      emit('tool/call',{name,callId:'c',arguments:args})
+      emit('tool/result',{message:{toolCallId:'c'},error})
+    }
+    call('skill',{name:'loan-knowledge'})
+    for(const file of ['architecture.md','business/放款/重试/幂等.md',...skipped]) call('read',{file_path:join(skill,file)})
+    call('read',{file_path:join(skill,'business/提款.md')},{code:'DENIED'})
+    call('read',{file_path:'service/old.java'},{code:'FS_NOT_FOUND'})
+    emit('turn/end',{})
+    await audit.flush()
+    const raw=await readFile(join(dir,(await readdir(dir))[0]),'utf8')
+    const row=JSON.parse(raw)
+    assert.deepEqual(row.kb_docs_read,['loan-knowledge/architecture.md','loan-knowledge/business/放款/重试/幂等.md'])
+    await writeFile(join(dir,day+'.jsonl'),raw)
+    const result=await collect()
+    assert.equal(result.stale_doc_candidates[0].doc,row.kb_docs_read[1])
+    assert.deepEqual(result.unused_kb_docs,full.filter(f=>!row.kb_docs_read.includes(f)&&!f.endsWith('/SKILL.md')))
+  }
+})
+
+test('legacy direct-root reads only resolve unambiguous names across systems',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'wf-kb-legacy-'))
+  t.after(()=>rm(root,{recursive:true,force:true}))
+  const skillDirs=['a-knowledge','b-knowledge'].map(name=>join(root,name))
+  for(const dir of skillDirs){
+    await mkdir(dir)
+    for(const file of ['SKILL.md','architecture.md']) await writeFile(join(dir,file),'')
+  }
+  await writeFile(join(root,'2026-12-15.jsonl'),JSON.stringify({session_id:'s',user_id:'u',kb_docs_read:['architecture.md']}))
+  const unused=async dirs=>(await collectKbHealth(root,['2026-12-15'],{skillDirs:dirs},null,{})).metrics.unused_kb_docs
+  assert.deepEqual(await unused([skillDirs[0]]),['a-knowledge/SKILL.md'])
+  assert.equal((await unused(skillDirs)).length,4)
 })
