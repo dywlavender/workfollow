@@ -18,7 +18,8 @@ export function canAccessSession(actor, record, action) {
 function denied(actor, action, reason) {
   logAuthzDeny({ ...actor, layer: reason === 'file-scope' ? 'file' : 'rpc', action, reason });
   // DSH's remoteErrorOf uses this structural marker across module copies.
-  return Object.assign(new Error('当前账号无权执行此操作。'), {
+  const message = reason === 'teams-disabled' ? '管理员尚未向普通成员开放智能体团队协作。' : '当前账号无权执行此操作。';
+  return Object.assign(new Error(message), {
     isDSHRemoteError: true, code: 'remote-access/denied', details: { action, reason },
   });
 }
@@ -86,7 +87,7 @@ function parseEventResultPayload(payload) {
 // The real admin peer still owns the page and vetted management calls. All
 // other work uses the scoped peer so DSH also filters list and stream results.
 export function protectGateway(gateway, {
-  actorForPeer, scopedPeer, scopedAction, requestContext, owners, readAttachment, fileFence, branchBlocked, acquire, onWorkspaceChanged, beforePrompt, onFeedback,
+  actorForPeer, scopedPeer, scopedAction, requestContext, owners, membersCanCollaborate, readAttachment, fileFence, branchBlocked, acquire, onWorkspaceChanged, beforePrompt, onFeedback,
 }) {
   const { prepareInvocation, dispatchRpc, openWireStream, claimsEndpoint, startRemoteEvent } = gateway;
   if ([prepareInvocation, dispatchRpc, openWireStream, claimsEndpoint].some((method) => typeof method !== 'function')) {
@@ -150,6 +151,9 @@ export function protectGateway(gateway, {
       args?.request?.sessionId ?? args?.request?.address?.sessionId;
     if ((targetId || request.namespace === 'commands') && !canAccessSession(actor, owners.get(targetId), action)) {
       throw denied(actor, action, 'session-owner');
+    }
+    if (action === 'agentTeams/setEnabled' && !actor.isOwner && !membersCanCollaborate?.()) {
+      throw denied(actor, action, 'teams-disabled');
     }
     if (action === 'commands/execute' && !actor.isOwner && /^\s*\/permission(?:\s|$)/u.test(args?.line)) {
       throw denied(actor, action, 'admin-permission-command');

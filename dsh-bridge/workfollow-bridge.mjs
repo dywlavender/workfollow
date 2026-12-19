@@ -1,5 +1,7 @@
+import { createTaskControl, runKey } from "./workfollow-task-control.mjs";
+import { apply as installPatrolTools } from "./workfollow-patrol-tools.mjs";
 import {
-  adminPolicy, logAuthzDeny, MEMBER_CHAT_TOOLS, PATROL_ALLOWED_TOOLS, ADMIN_CHAT_TOOLS, isAdminToolAllowed,
+  adminPolicy, logAuthzDeny, MEMBER_CHAT_TOOLS, MEMBER_TEAM_TOOLS, PATROL_ALLOWED_TOOLS, ADMIN_CHAT_TOOLS, isAdminToolAllowed,
   GLOBAL_USER_ACTIONS, WORKSPACE_USER_ACTIONS, WORKSPACE_ADMIN_ACTIONS, SESSION_USER_ACTIONS, SESSION_ADMIN_ACTIONS,
 } from "./workfollow-authz.mjs";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -21,7 +23,7 @@ import { createDiagnosticsService, registerDiagnosticsTools } from "./workfollow
 
 export const name = "workfollow-dsh-bridge";
 export const inject = ["webServer", "connection", "remoteAccess", "workspaceRegistry", "sessions", "agents"];
-const BRIDGE_VERSION = "0.1.23";
+const BRIDGE_VERSION = "0.1.24";
 const ADMIN_PERMISSION_VERSION = 2;
 
 const WORKFOLLOW_PRINCIPAL_KIND = "workfollow-user";
@@ -195,10 +197,23 @@ export async function apply(ctx) {
   const requestContext = new AsyncLocalStorage();
   const searchBypassContext = new AsyncLocalStorage();
   const owners = readOwnersFile(cfg.ownersFile);
+  const taskControl = createTaskControl(cfg.stateDir, async () => {
+    for (const actor of actors.values()) ctx.remoteAccess.invalidate(actor.principal);
+    for (const agent of ctx.agents.list()) {
+      syncAgentAccess(agent);
+      await syncTeamMode(agent);
+    }
+  });
   const usageAudit = createUsageAudit(cfg.home, cfg.usageAudit, cfg);
   const disposeUsage = ctx.on("session/event", (session, event) => {
     const owner = owners.get(String(session.id));
     const actor = actors.get(owner?.userId);
+    if (event.type === "team/mode" && owner && !owner.isScheduled) {
+      for (const agent of ctx.agents.list()) {
+        if (owners.get(String(agent.session.id))?.userId === owner.userId) syncAgentAccess(agent);
+      }
+    }
+    if (owner?.isScheduled) ctx.agents.get(String(session.id))?.[runKey]?.event(event);
     usageAudit.event(session, event, actor ? { ...owner, role: actor.role, codeReview: actor.codeReview } : owner);
   }, { global: true });
   const gitBranches = createGitBranchService({
@@ -330,7 +345,9 @@ export async function apply(ctx) {
     if (!prev || prev.isOwner !== isOwner || !sameStringSet(prev.allowedEnvs, allowedEnvs)) {
       if (prev) ctx.remoteAccess.invalidate(principal);
       for (const agent of ctx.agents.list()) {
-        if (owners.get(String(agent.session.id))?.userId === userId) syncAgentAccess(agent);
+        if (owners.get(String(agent.session.id))?.userId !== userId) continue;
+        syncAgentAccess(agent);
+        void syncTeamMode(agent).catch(() => console.warn("协作权限更新失败"));
       }
     }
     return actor;
@@ -353,6 +370,7 @@ export async function apply(ctx) {
   const workspaceRole = Object.freeze({ actions: WORKSPACE_USER_ACTIONS });
   const workspaceAdminRole = Object.freeze({ actions: WORKSPACE_ADMIN_ACTIONS });
   const sessionRole = Object.freeze({ actions: SESSION_USER_ACTIONS });
+  const memberTeamRole = Object.freeze({ actions: [...SESSION_USER_ACTIONS, "agentTeams/setEnabled"] });
   const sessionAdminRole = Object.freeze({ actions: SESSION_ADMIN_ACTIONS });
   const scheduleHistoryRole = Object.freeze({ actions: SCHEDULE_HISTORY_ACTIONS });
 
@@ -362,6 +380,11 @@ export async function apply(ctx) {
       if (!actor) return [];
       const { userId, allowedEnvs, isOwner } = actor;
       function condition({ action, resource, args }) {
+        if (action === "agentTeams/setEnabled" && ((!isOwner && !taskControl.members) ||
+            (args !== undefined && args?.agentId !== resource.id) ||
+            !canAccessSession(actor, owners.get(resource.id), action))) {
+          return { kind: "deny", reason: "agent-team-disabled" };
+        }
         if (!isOwner && action === "agentPresets/read" && args?.agentPreset === PATROL_PRESET) {
           return { kind: "deny", reason: "admin-preset" };
         }
@@ -444,7 +467,7 @@ export async function apply(ctx) {
         if (!canAccessSession(actor, record, "session/inspect")) continue;
         result.push({
           resource: { kind: "session", id: sessionId },
-          role: record.isScheduled ? scheduleHistoryRole : (isOwner ? sessionAdminRole : sessionRole),
+          role: record.isScheduled ? scheduleHistoryRole : (isOwner ? sessionAdminRole : taskControl.members ? memberTeamRole : sessionRole),
           condition,
         });
       }
@@ -480,13 +503,27 @@ export async function apply(ctx) {
     return owner.role === "ROOT" && cfg.rootAsOwner;
   }
 
+  // Never change the DSH-wide default. Respect a ROOT user's explicit off selection.
+  async function syncTeamMode(agent) {
+    const owner = owners.get(String(agent.session.id));
+    if (!owner || owner.isScheduled || agent.session.header?.origin === "subagent" || agentPreset(agent) === PATROL_PRESET) return;
+    const service = agent.ctx?.get("agentTeams") ?? ctx.get("agentTeams");
+    if (!service) return;
+    const selected = service.projection.stateOf(agent.session).enabled;
+    if (isAdminSession(agent, owner)) {
+      if (selected === undefined) await service.setEnabled(agent, true);
+    } else if (!taskControl.members && selected) await service.setEnabled(agent, false);
+  }
+
   function allowedTools(agent) {
     if (agent && agentPreset(agent) === PATROL_PRESET) return PATROL_ALLOWED_TOOLS;
     const record = owners.get(String(agent?.session.id));
     if (!record || record.isScheduled) return record?.isScheduled ? PATROL_ALLOWED_TOOLS : NO_TOOLS;
     if (isAdminSession(agent, record)) return ADMIN_CHAT_TOOLS;
     const actor = actors.get(record.userId);
-    return actor?.allowedEnvs.has(record.envCode) ? MEMBER_CHAT_TOOLS : NO_TOOLS;
+    if (!actor?.allowedEnvs.has(record.envCode)) return NO_TOOLS;
+    const teams = agent.ctx?.get("agentTeams") ?? ctx.get("agentTeams");
+    return taskControl.members && teams?.isEnabled(agent) ? MEMBER_TEAM_TOOLS : MEMBER_CHAT_TOOLS;
   }
 
   function isToolAllowedForAgent(agent, toolName) {
@@ -506,9 +543,11 @@ export async function apply(ctx) {
     const previous = toolRestrictions.get(agent);
     if (previous?.allowed !== restrictionKey) {
       previous?.dispose();
-      const offered = previous?.offered ?? tools.getAll(agent).map(({ name }) => name);
+      // Include dynamically activated team-board declarations as well as currently visible tools.
+      const inherited = tools.names?.(agent)?.restrictable;
+      const offered = inherited ? [...inherited] : tools.getAll(agent).map(({ name }) => name);
       const permit = admin ? isAdminToolAllowed : (name) => allowed.has(name);
-      const dispose = tools.restrict({ allow: offered.filter(permit) });
+      const dispose = tools.restrict({ allow: offered.filter(name => name !== "run_code" && permit(name)) });
       toolRestrictions.set(agent, { allowed: restrictionKey, offered, dispose });
     }
 
@@ -546,9 +585,21 @@ export async function apply(ctx) {
 
   // Presets can mount tools independently of the host overlay. Guard execution
   // as well as filtering the model-facing catalog.
-  const disposeToolRestrictions = ctx.on("agent/created", ({ agent }) => {
+  const disposeToolRestrictions = ctx.on("agent/created", async ({ agent }) => {
+    const parent = agent.session.header?.parentSession;
+    const inherited = parent && owners.get(String(parent));
+    if (inherited && !inherited.isScheduled && agent.session.header.origin === "subagent") {
+      owners.set(String(agent.session.id), { ...inherited, child: true });
+    }
     syncAgentAccess(agent);
+    await syncTeamMode(agent);
   }, { global: true });
+  const disposeTaskAgent = ctx.on("agent/disposed", ({ agent }) => {
+    if (agent) taskControl.detach(agent);
+  }, { global: true });
+  ctx.inject(["agentTeams"], () => {
+    for (const agent of ctx.agents.list()) void syncTeamMode(agent).catch(() => console.warn("协作模式初始化失败"));
+  });
   ctx.inject(["permissionPresets"], () => {
     for (const agent of ctx.agents.list()) syncAgentAccess(agent);
   });
@@ -608,10 +659,17 @@ export async function apply(ctx) {
       if (owner && !owner.isScheduled && !canAccessSession(actor, owner, "session/prompt")) {
         return deny("workspace-revoked", "当前工作区权限已变更。");
       }
+      if (agent?.[runKey] && !/^[\w.-]+$/u.test(name)) {
+        agent[runKey].stop("工具调用格式异常");
+        return deny("invalid-tool", "工具调用格式异常。");
+      }
       if (usageAudit.restricted.has(sessionId) && !usageAudit.restricted.get(sessionId).has(name)) {
         return deny("audit-only", "该任务只能使用对应的专用工具。");
       }
-      if (!owner || !isToolAllowedForAgent(agent, name)) return deny("tool-not-allowed", "该会话不能执行此工具。");
+      if (!owner || !isToolAllowedForAgent(agent, name)) {
+        agent?.[runKey]?.fail("工具不可用");
+        return deny("tool-not-allowed", "该会话不能执行此工具。");
+      }
       // System administrators have unrestricted host file read/write access in their own sessions.
       if (isAdminSession(agent, owner)) return;
       if (!["read", "glob", "grep", "present"].includes(name)) return;
@@ -755,6 +813,13 @@ export async function apply(ctx) {
     }
     if (![STANDARD_PRESET, PATROL_PRESET].includes(agentPreset(agent))) throw new Error("定时任务的会话模式不可用。");
     recordOwnedSession(sessionId, cwd, { userId: SCHEDULE_USER, role: "SYSTEM", isScheduled: true });
+    ctx.get("permissionPresets")?.set(agent.session, "scheduled-read-only");
+    // Standard scheduled sessions acquire ownership only after agent/created.
+    syncAgentAccess(agent);
+    if (!agent.ctx.tools.getAll(agent).some(t => t.name === "wf_sync_and_diff")) {
+      installPatrolTools({ tools: agent.ctx.tools, sessionQuery: ctx.get("sessionQuery") });
+    }
+    taskControl.attach(agent, owners.get(sessionId).envCode);
     return agent;
   }, { global: true });
 
@@ -1025,6 +1090,7 @@ export async function apply(ctx) {
         if (actor && identity.asOwner && !actor.isOwner) return { ...actor, isOwner: false };
         return actor;
       },
+      membersCanCollaborate: () => taskControl.members,
       scopedPeer: getOrCreatePeer,
       scopedAction: action => globalAdminRole.scoped.has(action),
       requestContext,
@@ -1256,6 +1322,27 @@ export async function apply(ctx) {
         tool_source: tools ? "session" : "policy",
       }));
     },
+  });
+
+  const disposeTaskRoute = ctx.webServer.register({
+    kind: "exact", path: "/internal/workfollow/task-control", auth: "anonymous",
+    handler: async (req,res) => {
+      const auth = authenticateRequest(req);
+      const reply = (status,data) => {
+        res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+        res.end(JSON.stringify(data));
+      };
+      if (auth.rejection || !auth.isOwner) return reply(auth.rejection ?? 403,{detail:"仅系统管理员可管理任务"});
+      if (req.method !== "POST") return reply(405,{detail:"POST required"});
+      try {
+        const body = await readJsonBody(req);
+        const result = await taskControl.manage(ctx.get("schedule"),body);
+        reply(200,result);
+      } catch (error) {
+        const detail = /^(?:[\u4e00-\u9fff]|Git 分支)/u.test(error?.message) && error.message.length < 60 ? error.message : "任务操作失败，请检查设置和任务状态";
+        reply(400,{detail});
+      }
+    }
   });
 
   const disposeLimitsRoute = ctx.webServer.register({
@@ -1500,6 +1587,9 @@ export async function apply(ctx) {
     ctx.webServer.collectIndexInjections = origCollectIndexInjections;
     disposeWaterfall();
     disposeInspectRoute();
+    disposeTaskRoute();
+    disposeTaskAgent();
+    taskControl.close();
     disposeLimitsRoute();
     disposePersonalFiles();
     disposeUserFileRoute();

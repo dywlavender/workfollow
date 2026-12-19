@@ -284,3 +284,27 @@ def test_access_check_offline_does_not_claim_access(client, db, user_id, monkeyp
     db.commit()
     row, = client.get("/api/dsh/access-check", params={"q": user.username}).json()["users"]
     assert row["bridge"] is None and row["role"] == "ROOT"
+
+
+def test_dsh_task_control_root_only(client, db, user_id, monkeypatch):
+    calls = []
+
+    def handle(request):
+        calls.append(request)
+        assert request.url.path == "/internal/workfollow/task-control"
+        assert request.headers["x-wf-user-role"] == "ROOT"
+        return httpx.Response(200, json={"members": True, "tasks": []})
+
+    mock_bridge(monkeypatch, handle)
+    path = "/api/dsh/task-control"
+    user = db.get(User, user_id)
+    user.system_role = SystemRole.NORMAL
+    db.commit()
+    for action in ("list", "teams", "save", "run"):
+        assert client.post(path, json={"action": action}).status_code == 403
+    assert not calls
+    user.system_role = SystemRole.ROOT
+    db.commit()
+    assert client.post(path, json={"action": "teams", "enabled": True}).json()["members"]
+    assert len(calls) == 1
+    assert client.post(path, json={"action": "teams", "enabled": "false"}).status_code == 422

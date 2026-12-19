@@ -240,7 +240,7 @@ copy_dsh_bridge() {
   tar -C "$ROOT_DIR/dsh-bridge" -cf - \
     README.md UPGRADE-NOTES.md bridge.example.json start-dsh.sh start-dsh.ps1 start-dsh.bat stop-dsh.ps1 stop-dsh.bat install-dsh-task.ps1 \
     workfollow-bridge.mjs workfollow-authz.mjs workfollow-dsh-privacy.mjs workfollow-user-files.mjs workfollow-schedule-history.mjs \
-    workfollow-concurrency.mjs workfollow-git-branch.mjs workfollow-diagnostics.mjs \
+    workfollow-concurrency.mjs workfollow-task-control.mjs workfollow-git-branch.mjs workfollow-diagnostics.mjs \
     workfollow-kb-eval.mjs workfollow-usage-audit.mjs workfollow-patrol-tools.mjs workfollow-team-reports.mjs workfollow-dsh.patch.yml \
     automation/README.md automation/automation.example.json \
     automation/config.mjs automation/git-auth-helper.mjs automation/sync-repos.mjs \

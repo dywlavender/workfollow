@@ -14,6 +14,7 @@ import {
 } from 'naive-ui'
 import { computed, reactive, ref, watch } from 'vue'
 
+import DshTaskControl from '@/components/DshTaskControl.vue'
 import DshFilesDrawer from '@/components/DshFilesDrawer.vue'
 import { dshPoolLoad, type DshTeamGrant, type DshAccessResult, useDshAssistantStore, type DshGrantsResponse } from '@/stores/dshAssistant'
 
@@ -266,6 +267,9 @@ watch(isAdmin, (admin) => {
             </div>
           </section>
 
+          <NDivider />
+
+          <DshTaskControl v-if="isAdmin && drawerOpen" />
           <NDivider />
 
           <section class="dsh-section">

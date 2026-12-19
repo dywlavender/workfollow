@@ -1,5 +1,6 @@
 import { kbEvalTools, kbEvalPrompt } from './workfollow-kb-eval.mjs'
 import { auditPrompt, auditTools } from './workfollow-usage-audit.mjs'
+import { runKey } from './workfollow-task-control.mjs'
 import { fork } from 'node:child_process'
 import { dirname, resolve } from 'node:path'
 import { readJson } from './automation/config.mjs'
@@ -115,28 +116,32 @@ export function apply(ctx) {
       },
       async execute(args, exec) {
         const session = await authorizePatrolTool(ctx.sessionQuery, exec, name)
-        if (!auditTools.has(name) && !kbEvalTools.has(name)) return runPatrolWorker(name, args, session, exec.signal)
-        const saved = collections.get(exec.agent)
-        const current = saved?.turn === session.turn ? saved : undefined
-        const kb=kbEvalTools.has(name)
-        if (name.startsWith('wf_publish_')) {
-          if (!current || current.kb!==kb || current.next <= current.pages || !current.sessions) throw new Error('请先完整采集非空审计数据')
-          return runPatrolWorker(name, { ...args, date: current.date, days: current.days }, session, exec.signal)
-        }
-        const page = args.page ?? 1
-        if (page === 1) collections.delete(exec.agent)
-        else if (current?.next !== page || current.kb!==kb || page>current.pages) throw new Error('请按顺序读取审计页')
-        const request = page === 1 ? args : { page, date: current.date, days: current.days, max_chars: current.limit }
-        const result = await runPatrolWorker(name, request, session, exec.signal)
-        if (result.ok) {
-          const { date, days, pages, sessions } = result
-          if (page>1 && (pages!==current.pages || sessions!==current.sessions)) {
-            collections.delete(exec.agent)
-            throw new Error('采集数据已变化，请从第一页重新读取')
+        const currentRun = exec.agent[runKey]
+        const perform = async () => {
+          if (!auditTools.has(name) && !kbEvalTools.has(name)) return runPatrolWorker(name, args, session, exec.signal)
+          const saved = collections.get(exec.agent)
+          const current = saved?.turn === session.turn ? saved : undefined
+          const kb=kbEvalTools.has(name)
+          if (name.startsWith('wf_publish_')) {
+            if (!current || current.kb!==kb || current.next <= current.pages || !current.sessions) throw new Error('请先完整采集非空审计数据')
+            return runPatrolWorker(name, { ...args, date: current.date, days: current.days }, session, exec.signal)
           }
-          collections.set(exec.agent, { kb, turn:session.turn, date, days, pages, sessions, next: page + 1, limit: request.max_chars })
+          const page = args.page ?? 1
+          if (page === 1) collections.delete(exec.agent)
+          else if (current?.next !== page || current.kb!==kb || page>current.pages) throw new Error('请按顺序读取审计页')
+          const request = page === 1 ? args : { page, date: current.date, days: current.days, max_chars: current.limit }
+          const result = await runPatrolWorker(name, request, session, exec.signal)
+          if (result.ok) {
+            const { date, days, pages, sessions } = result
+            if (page>1 && (pages!==current.pages || sessions!==current.sessions)) {
+              collections.delete(exec.agent)
+              throw new Error('采集数据已变化，请从第一页重新读取')
+            }
+            collections.set(exec.agent, { kb, turn:session.turn, date, days, pages, sessions, next: page + 1, limit: request.max_chars })
+          }
+          return result
         }
-        return result
+        return currentRun ? currentRun.invoke(name,args,perform) : perform()
       },
     })
   }

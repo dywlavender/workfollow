@@ -9,6 +9,10 @@
       read-only:
         sandbox: read-only
         approval: ask
+      scheduled-read-only:
+        name: 定时只读
+        sandbox: read-only
+        approval: never
       danger-full-access:
         sandbox: danger-full-access
         approval: never

@@ -290,5 +290,11 @@ export async function auditWorker(name,args,signal) {
     idempotency_key:(kb?'kb-eval:':'usage:')+date+':'+days,
     notify_admins:cfg.notify_policy==='always' || (cfg.notify_policy==='findings_only' && args.has_findings)}
   if (!readJson(file,null)) writePrivate(file,JSON.stringify(report))
-  return deliver(file)
+  try {
+    return await deliver(file)
+  } catch (error) {
+    // The next collection retries this private file without regenerating it.
+    error.pendingReport = true
+    throw error
+  }
 }

@@ -207,7 +207,7 @@ if (isMain(import.meta.url) && process.send) {
         result = await operation(config, args, session, controller.signal)
       }
     } catch (error) {
-      result = { ok: false, message: controller.signal.aborted ? '任务已取消' : error.message }
+      result = { ok: false, ...(error.pendingReport && {pending: true}), message: controller.signal.aborted ? '任务已取消' : error.message }
     }
     if (process.connected) process.send(result, () => process.disconnect())
   })

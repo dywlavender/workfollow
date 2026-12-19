@@ -12,6 +12,11 @@ export const MEMBER_CHAT_TOOLS = new Set([
   ...GIT_QUERY_TOOLS, GIT_USE_BRANCH, ...DIAGNOSTIC_TOOLS,
   "wf_write_file", "wf_edit_file", "wf_save_user_file", TEAM_REPORT_TOOL,
 ]);
+export const TEAM_TOOLS = new Set([
+  "team_task_create", "team_task_list", "team_task_get", "team_task_update",
+  "subagent", "list_agents", "wait_agent", "send_message", "interrupt_agent", "list_subagent_models",
+]);
+export const MEMBER_TEAM_TOOLS = new Set([...MEMBER_CHAT_TOOLS, ...TEAM_TOOLS]);
 export const ADMIN_CHAT_TOOLS = new Set([
   ...MEMBER_CHAT_TOOLS, "write", "edit", "apply_patch", "str_replace_editor", "read_image",
   "document_convert", "document_recalculate", "document_render",
@@ -135,6 +140,7 @@ export const SESSION_USER_ACTIONS = Object.freeze([
 
 export const SESSION_ADMIN_ACTIONS = Object.freeze([
   ...SESSION_USER_ACTIONS,
+  "agentTeams/setEnabled",
   "permissionPresets/set",
   "agentPresets/select",
   "job/kill",

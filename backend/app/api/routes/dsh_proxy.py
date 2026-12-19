@@ -300,6 +300,38 @@ async def update_concurrency_limits(
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="DSH 服务暂不可用") from exc
 
 
+class TaskControlAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["list", "teams", "run", "save"]
+    id: str | None = Field(default=None, max_length=200)
+    enabled: bool | None = Field(default=None, strict=True)
+    primary: str = Field(default="", max_length=301)
+    fallback: str = Field(default="", max_length=301)
+    branches: list[str] = Field(default_factory=list, max_length=16)
+
+
+@api_router.post("/task-control")
+async def manage_scheduled_tasks(
+    payload: TaskControlAction, user: CurrentUser, db: DbSession, settings: CurrentSettings,
+) -> dict:
+    _require_enabled(settings)
+    _require_root(user)
+    headers = _build_bridge_headers({"Content-Type": "application/json"}, user, resolve_access(user, db, settings), settings)
+    try:
+        async with httpx.AsyncClient(timeout=15, trust_env=False) as client:
+            response = await client.post(
+                _upstream_http_url(settings, "internal/workfollow/task-control", ""),
+                headers=headers, json=payload.model_dump(exclude_none=True, exclude_unset=True),
+            )
+            if response.status_code == 400:
+                raise HTTPException(status_code=400, detail=response.json().get("detail", "任务操作失败"))
+            if response.status_code != 200:
+                raise HTTPException(status_code=502, detail="请检查 DSH 桥接版本和管理员权限")
+            return response.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        raise HTTPException(status_code=502, detail="DSH 任务管理暂不可用") from exc
+
+
 class PersonalFileAction(BaseModel):
     model_config = ConfigDict(extra="forbid")
     action: Literal["list", "download", "rename", "delete", "share"]

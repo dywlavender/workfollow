@@ -4,6 +4,10 @@
 
 ---
 
+## 0.1.24 智能体团队协作与定时任务
+
+同时更新 WorkFollow 前后端和 DSH 桥接，确认包含 `workfollow-task-control.mjs` 和新版 `workfollow-dsh.patch.yml`，使用原启动脚本重新启动桥接。无需数据库迁移，保留现有配置、会话和状态目录。首次更新后检查管理员会话的协作开关和「助手管理」中的成员总开关。定时评审请使用每次新建独立会话，先在测试团队中验证发布和通知策略。详见 [协作开关与定时任务管理](README.md#协作开关与定时任务管理)。
+
 ## 0.1.23 诊断升级
 
 同步更新桥接和知识底座的 `knowledge-log-analysis`。日志改用 SSH 远端检索，旧快照和导出凭条参数停用。数据库只支持 Oracle 19c 和 OceanBase Oracle。旧 Oracle TLS 配置请显式填写 `protocol` 为 `tcps`。本次不会自动改写私有配置。

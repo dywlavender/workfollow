@@ -3,6 +3,7 @@ import { closeSync, existsSync, statSync, mkdirSync, mkdtempSync, readFileSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { Readable } from 'node:stream';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { canAccessSession, protectGateway } from '../workfollow-dsh-privacy.mjs';
 import { createFileFence, createUserFiles, createUserWorkspaces, managePersonalFile, openPreview, registerUserFileTool } from '../workfollow-user-files.mjs';
@@ -448,6 +449,28 @@ test('remoteAccess snapshots preserve session/create for allowed users and works
   refresh();
   assert(!snapshotActions('root-1', { kind: 'global' }).has('futureSettings/open'));
 
+  const canToggle = (id, session) => snapshotActions(id, {kind:'session',id:session}).has('agentTeams/setEnabled');
+  const toggle = async (role, enabled) => {
+    const request = Readable.from([Buffer.from(JSON.stringify({action:'teams',enabled}))]);
+    request.method = 'POST';
+    request.headers = {'x-wf-internal-token':'12345678901234567890','x-wf-user-id':'operator','x-wf-user-role':role};
+    let status;
+    await routes.get('/internal/workfollow/task-control')(request, {
+      writeHead(value) { status=value; }, end() {},
+    });
+    return status;
+  };
+  assert(canToggle('root-1','sess-root'));
+  assert(!canToggle('root-1','sess-alice'));
+  assert.equal(await toggle('USER',true),403);
+  assert(!canToggle('alice','sess-alice'));
+  assert.equal(await toggle('ROOT',true),200);
+  assert(canToggle('alice','sess-alice'));
+  assert(!canToggle('alice','sess-root'));
+  assert(!snapshotActions('alice',{kind:'session',id:'sess-alice'}).has('permissionPresets/set'));
+  assert.equal(await toggle('ROOT',false),200);
+  assert(!canToggle('alice','sess-alice'));
+
   const inspect = (role, codes) => {
     let status, body;
     routes.get('/internal/workfollow/access-inspect')({
@@ -664,11 +687,16 @@ test('ROOT admins have unrestricted file read/write and danger-full-access while
   let guardFn;
   const offeredTools = ['read', 'write', 'edit', 'apply_patch', 'str_replace_editor', 'glob', 'grep', 'present', 'bash', 'session_search'];
   const allowedByAgent = new Map();
+  const selections = new Map();
+  const teamService = {
+    projection: {stateOf: session => ({enabled:selections.get(session.id)})},
+    setEnabled(agent, enabled) { selections.set(agent.session.id,enabled); },
+  };
   const makeAgent = (id) => {
     const agent = {
       session: { id, header: { cwd: ws, agentPreset: 'standard' } },
       ctx: {
-        get: (key) => (key === 'permissionPresets' ? permissionPresets : undefined),
+        get: (key) => (key === 'permissionPresets' ? permissionPresets : key === 'agentTeams' ? teamService : undefined),
         tools: {
           getAll: () => offeredTools.map((name) => ({ name })),
           restrict: ({ allow }) => { allowedByAgent.set(id, new Set(allow)); return () => {}; },
@@ -741,8 +769,13 @@ test('ROOT admins have unrestricted file read/write and danger-full-access while
   await httpHook({ socket: { remoteAddress: '127.0.0.1' }, headers: reqHeaders('root-1', 'ROOT', '') }, { writeHead() {}, end() {} }, async () => {});
   await httpHook({ socket: { remoteAddress: '127.0.0.1' }, headers: reqHeaders('root-2', 'ROOT', '') }, { writeHead() {}, end() {} }, async () => {});
   await httpHook({ socket: { remoteAddress: '127.0.0.1' }, headers: reqHeaders('alice', 'USER', 'MASTER') }, { writeHead() {}, end() {} }, async () => {});
-  agentCreatedHook({ agent: rootAgent });
-  agentCreatedHook({ agent: aliceAgent });
+  await agentCreatedHook({ agent: rootAgent });
+  await agentCreatedHook({ agent: aliceAgent });
+  assert.equal(selections.get('sess-root'),true);
+  assert.equal(selections.has('sess-alice'),false);
+  selections.set('sess-root',false);
+  await agentCreatedHook({agent:rootAgent});
+  assert.equal(selections.get('sess-root'),false);
 
   // ROOT gets write/edit/apply_patch/str_replace_editor/bash, but cross-user session_search stays blocked.
   assert(allowedByAgent.get('sess-root').has('write'));
