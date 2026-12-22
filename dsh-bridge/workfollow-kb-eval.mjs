@@ -1,8 +1,16 @@
 import { readdir } from 'node:fs/promises'
 import { createReadStream, existsSync } from 'node:fs'
 import { createInterface } from 'node:readline'
-import { basename, join, win32, posix } from 'node:path'
+import { basename, join, resolve, win32, posix } from 'node:path'
 import { reminderPrompt, wfReportDraft } from './workfollow-schedule-history.mjs'
+import {
+  collectInfraHealth,
+  loadKbAnchorCheck,
+  pruneAutomationState,
+  runKbAnchorCheck,
+  summarizeReviewOutcomes,
+  summarizeSemanticDrift,
+} from './workfollow-kb-signals.mjs'
 
 export const kbEvalTools = new Set(['wf_collect_kb_health','wf_publish_kb_health_report'])
 export const kbEvalPrompt = text => wfReportDraft(reminderPrompt(text)).text.trimStart().startsWith('【知识评估】')
@@ -269,6 +277,43 @@ export async function collectKbHealth(dir,range,cfg,_post,args) {
   const order=['negative_feedback','stale_or_misleading','implicit_correction','missed_skill_trigger','repeated_hotspots']
   samples.sort((a,b)=>order.indexOf(a.type)-order.indexOf(b.type))
   const triggered=sessions.filter(s=>s.skills.size).length
+  if (cfg.stateDir) {
+    try {
+      pruneAutomationState(cfg.stateDir, {
+        dshHome: cfg.home || null,
+        sessionRetentionDays: Number(cfg.bridge?.session_retention_days ?? 0),
+      })
+    } catch { /* ignore passive cleanup failure */ }
+  }
+  let anchorCheck = loadKbAnchorCheck(cfg.stateDir)
+  if (!anchorCheck && cfg.bridge && cfg.configDir) {
+    const firstEnv = Object.entries(cfg.bridge.environments ?? {})[0]
+    if (firstEnv?.[1]?.path) {
+      try {
+        const computed = runKbAnchorCheck({
+          stateDir: cfg.stateDir,
+          envCode: firstEnv[0],
+          appsRoot: resolve(cfg.configDir, firstEnv[1].path),
+          bridge: cfg.bridge,
+          configDir: cfg.configDir,
+        })
+        if (computed.status !== 'skipped') anchorCheck = computed
+      } catch { /* Ignore optional anchor check failure */ }
+    }
+  }
+  const reviewFixThrough = summarizeReviewOutcomes(cfg.stateDir, { days: Math.max(range.length, 30) })
+  const semanticDrift = summarizeSemanticDrift(cfg.stateDir, cfg.skillDirs ?? [])
+  const infraHealth = collectInfraHealth(cfg.stateDir)
+  const unusedList = [...docs].sort()
+  const brokenSet = new Set()
+  const unanchoredSet = new Set()
+  for (const s of anchorCheck?.skills ?? []) {
+    for (const issue of s.issues ?? []) if (issue.doc) brokenSet.add(`${s.skill}/${issue.doc}`)
+    for (const d of s.unanchored_business_docs ?? []) if (d) unanchoredSet.add(`${s.skill}/${d}`)
+  }
+  const cleanupCandidates = unusedList
+    .filter((d) => brokenSet.has(d) || unanchoredSet.has(d))
+    .map((doc) => ({ doc, reason: brokenSet.has(doc) ? 'unused_and_broken_anchor' : 'unused_and_unanchored' }))
   const metrics={skill_trigger_rate:sessions.length?triggered/sessions.length:null,users:members.size,sessions:sessions.length,turns,tokens,corrupt_lines:corrupt,truncated,implicit_corrections:corrected,
     positive:[...votes.values()].filter(v=>v.rating==='positive').length,negative:samples.filter(s=>s.type==='negative_feedback').length,
     skills:[...skills].sort().map(name=>{
@@ -276,10 +321,19 @@ export async function collectKbHealth(dir,range,cfg,_post,args) {
       return {name,count,rate:sessions.length?count/sessions.length:null}
     }),
     hit:averages(sessions.filter(s=>s.hit)),miss:averages(sessions.filter(s=>!s.hit)),
-    stale_doc_candidates:[...stale.values()],blind_spot_dirs:dirs,unused_kb_docs:[...docs].sort()}
+    stale_doc_candidates:[...stale.values()],semantic_drift_candidates:semanticDrift,blind_spot_dirs:dirs,unused_kb_docs:unusedList,
+    cleanup_candidates:cleanupCandidates,
+    ...(anchorCheck && anchorCheck.status !== 'skipped' ? { anchor_check: anchorCheck } : {}),
+    review_fix_through: reviewFixThrough,
+    infra_health: infraHealth}
   const page=args.page??1, limit=args.max_chars??120000
   if(!Number.isInteger(page)||page<1||!Number.isInteger(limit)||limit<8192||limit>120000) throw new Error('分页参数无效')
-  const result={ok:true,date:range.at(-1),days:range.length,sessions:sessions.length,page,has_findings:samples.some(s=>s.type!=='repeated_hotspots'),items:[]}
+  const hasSignalFindings = (anchorCheck?.total_issues ?? 0) > 0
+    || semanticDrift.length > 0
+    || (reviewFixThrough.noisy_categories?.length ?? 0) > 0
+    || infraHealth.sync_failures.length > 0
+    || infraHealth.diagnostics_alerts.length > 0
+  const result={ok:true,date:range.at(-1),days:range.length,sessions:sessions.length,page,has_findings:samples.some(s=>s.type!=='repeated_hotspots') || hasSignalFindings,items:[]}
   const overflow=[]
   for(const key of ['unused_kb_docs','stale_doc_candidates','skills','blind_spot_dirs']) {
     if(JSON.stringify(metrics).length>limit-500) {

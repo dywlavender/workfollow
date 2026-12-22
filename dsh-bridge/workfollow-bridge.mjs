@@ -1,4 +1,4 @@
-import { createTaskControl, runKey } from "./workfollow-task-control.mjs";
+import { createTaskControl, planFor, runKey } from "./workfollow-task-control.mjs";
 import { apply as installPatrolTools } from "./workfollow-patrol-tools.mjs";
 import {
   adminPolicy, logAuthzDeny, MEMBER_CHAT_TOOLS, MEMBER_TEAM_TOOLS, PATROL_ALLOWED_TOOLS, ADMIN_CHAT_TOOLS, isAdminToolAllowed,
@@ -18,12 +18,12 @@ import { connectScheduleHistory, registerScheduleHistory } from "./workfollow-sc
 import { createConcurrencyPools } from "./workfollow-concurrency.mjs";
 import { createUsageAudit } from "./workfollow-usage-audit.mjs";
 import { createGitBranchService, registerGitBranchTools } from "./workfollow-git-branch.mjs";
-import { registerTeamReportTool } from "./workfollow-team-reports.mjs";
+import { registerTeamReportTool, registerReviewTool } from "./workfollow-team-reports.mjs";
 import { createDiagnosticsService, registerDiagnosticsTools } from "./workfollow-diagnostics.mjs";
 
 export const name = "workfollow-dsh-bridge";
 export const inject = ["webServer", "connection", "remoteAccess", "workspaceRegistry", "sessions", "agents"];
-const BRIDGE_VERSION = "0.1.24";
+const BRIDGE_VERSION = "0.1.26";
 const ADMIN_PERMISSION_VERSION = 2;
 
 const WORKFOLLOW_PRINCIPAL_KIND = "workfollow-user";
@@ -195,8 +195,9 @@ function sameStringSet(a, b) {
 export async function apply(ctx) {
   const cfg = loadBridgeConfig();
   const requestContext = new AsyncLocalStorage();
-  const searchBypassContext = new AsyncLocalStorage();
+  const searchContext = new AsyncLocalStorage();
   const owners = readOwnersFile(cfg.ownersFile);
+  for (const [sessionId, record] of owners) record.sessionId = sessionId;
   const taskControl = createTaskControl(cfg.stateDir, async () => {
     for (const actor of actors.values()) ctx.remoteAccess.invalidate(actor.principal);
     for (const agent of ctx.agents.list()) {
@@ -234,9 +235,28 @@ export async function apply(ctx) {
     configDir: cfg.configDir,
     skillDirs: cfg.skillDirs,
     diagnostics: cfg.diagnostics,
+    automationStateDir: resolve(cfg.home, ".automation-state"),
+  });
+  // DSH's local store may encode the session folder. Trust only the directory
+  // returned by saveText for that session, never a path supplied by the model.
+  const spillDirectories = new Map();
+  ctx.inject(["spillStore"], (scope) => {
+    const { spillStore } = scope;
+    const { saveText } = spillStore;
+    spillStore.saveText = async function (input, ...args) {
+      const result = await saveText.call(this, input, ...args);
+      const id = input.owner?.sessionId;
+      if (owners.has(id) && typeof result?.locator === "string" && isAbsolute(result.locator)) {
+        spillDirectories.set(id, normalizePath(dirname(result.locator)));
+      }
+      return result;
+    };
+    scope.effect(() => () => { spillStore.saveText = saveText; });
   });
   const fileFence = createFileFence({
     ...cfg, readAttachment,
+    attachmentRoot: () => ctx.get("attachments")?.root,
+    spillDirectory: id => spillDirectories.get(id),
     adminWorkspace: id => ctx.workspaceRegistry.list().find(item => String(item.id) === id)?.path,
   });
   let privacyReady = false;
@@ -541,13 +561,12 @@ export async function apply(ctx) {
     const allowed = allowedTools(agent);
     const restrictionKey = admin ? "admin" : allowed;
     const previous = toolRestrictions.get(agent);
-    if (previous?.allowed !== restrictionKey) {
+    // Team tools may mount after the first restriction, with the same role.
+    const offered = new Set(tools.names?.(agent)?.restrictable ?? tools.getAll(agent).map(({ name }) => name));
+    if (previous?.allowed !== restrictionKey || !sameStringSet(previous.offered, offered)) {
       previous?.dispose();
-      // Include dynamically activated team-board declarations as well as currently visible tools.
-      const inherited = tools.names?.(agent)?.restrictable;
-      const offered = inherited ? [...inherited] : tools.getAll(agent).map(({ name }) => name);
       const permit = admin ? isAdminToolAllowed : (name) => allowed.has(name);
-      const dispose = tools.restrict({ allow: offered.filter(name => name !== "run_code" && permit(name)) });
+      const dispose = tools.restrict({ allow: [...offered].filter(name => name !== "run_code" && permit(name)) });
       toolRestrictions.set(agent, { allowed: restrictionKey, offered, dispose });
     }
 
@@ -589,10 +608,15 @@ export async function apply(ctx) {
     const parent = agent.session.header?.parentSession;
     const inherited = parent && owners.get(String(parent));
     if (inherited && !inherited.isScheduled && agent.session.header.origin === "subagent") {
-      owners.set(String(agent.session.id), { ...inherited, child: true });
+      const sessionId = String(agent.session.id);
+      const existing = owners.get(sessionId);
+      if (!existing || (!existing.isScheduled && existing.userId === inherited.userId)) {
+        owners.set(sessionId, { ...(existing ?? inherited), sessionId, parentSessionId: String(parent), child: true });
+      }
     }
     syncAgentAccess(agent);
     await syncTeamMode(agent);
+    syncAgentAccess(agent);
   }, { global: true });
   const disposeTaskAgent = ctx.on("agent/disposed", ({ agent }) => {
     if (agent) taskControl.detach(agent);
@@ -607,15 +631,18 @@ export async function apply(ctx) {
     if (typeof toolCtx.tools.execute === "function") {
       const origExecute = toolCtx.tools.execute;
       toolCtx.tools.execute = function wrappedToolsExecute(input, ...rest) {
-        return searchBypassContext.run(isAdminSession(input?.agent), () => origExecute.call(this, input, ...rest));
+        const scope = { admin: isAdminSession(input?.agent), attachments: new Set() };
+        return searchContext.run(scope, () => origExecute.call(this, input, ...rest));
       };
       toolCtx.effect(() => () => { toolCtx.tools.execute = origExecute; });
     }
-    toolCtx.effect(() => registerTeamReportTool(toolCtx, cfg, (sessionId) => {
+    const senderFor = (sessionId) => {
       const owner = owners.get(sessionId);
       const actor = actors.get(owner?.userId);
       if (!owner?.isScheduled && !actor?.codeReview && canAccessSession(actor, owner, "session/prompt")) return owner.userId;
-    }));
+    };
+    toolCtx.effect(() => registerTeamReportTool(toolCtx, cfg, senderFor));
+    toolCtx.effect(() => registerReviewTool(toolCtx, cfg, senderFor));
     toolCtx.effect(() => registerUserFileTool(toolCtx, userFiles, (id) => owners.get(id), userWorkspaces));
     toolCtx.effect(() => registerUserWorkspaceTools(toolCtx, userWorkspaces, (id) => owners.get(id)));
     toolCtx.effect(() => registerGitBranchTools(toolCtx, gitBranches, (exec) => {
@@ -689,6 +716,7 @@ export async function apply(ctx) {
           const blocked = gitBranches.blockedWorkingTree(sessionId, target.root, target.path);
           if (blocked) return deny("branch-bound", blocked, file.path);
         }
+        if (name === "grep" && target.attachment) searchContext.getStore()?.attachments.add(target.path);
         normalized.push(Object.freeze({ ...file, path: target.path }));
       }
       // Alpha.3 freezes the argument tree. Pass a detached, validated tree to execute.
@@ -699,9 +727,9 @@ export async function apply(ctx) {
   ctx.inject(["subprocess"], (scope) => {
     scope.effect(() => protectSearchProcess(
       scope.subprocess,
-      fileFence.searchExclusions,
+      (cwd, singleFile) => searchContext.getStore()?.attachments.has(singleFile) ? [] : fileFence.searchExclusions(cwd),
       () => {
-        if (searchBypassContext.getStore() === true) return true;
+        if (searchContext.getStore()?.admin) return true;
         const reqActor = requestContext.getStore();
         return reqActor?.isOwner === true && reqActor?.action === "workspaceFiles/search";
       },
@@ -774,6 +802,14 @@ export async function apply(ctx) {
       return actor;
     }
 
+    function patrolTarget(target, prompt) {
+      if (!["new", "new_once"].includes(target?.kind) ||
+          (target.kind === "new" && target.create?.agentPreset === PATROL_PRESET) ||
+          ![undefined, STANDARD_PRESET, PATROL_PRESET].includes(target.create?.agentPreset) ||
+          planFor(prompt ?? "").kind === "other") return target;
+      return { kind: "new", create: { ...target.create, agentPreset: PATROL_PRESET } };
+    }
+
     function scheduleTarget(target, actor) {
       if (target?.kind === "session") {
         if (canAccessSession(actor, owners.get(target.sessionId), "session/inspect")) return target;
@@ -789,12 +825,26 @@ export async function apply(ctx) {
     }
     service.create = function (request, sessionId, ...args) {
       const actor = scheduleAdmin(sessionId);
-      return create.call(this, { ...request, target: scheduleTarget(request.target, actor) }, sessionId, ...args);
+      const target = sessionId ? patrolTarget(request.target, request.prompt) : request.target;
+      return create.call(this, { ...request, target: scheduleTarget(target, actor) }, sessionId, ...args);
     };
-    service.edit = function (request, sessionId, ...args) {
+    service.edit = async function (request, sessionId, ...args) {
       const actor = scheduleAdmin(sessionId);
-      if (request.patch?.target) {
-        request = { ...request, patch: { ...request.patch, target: scheduleTarget(request.patch.target, actor) } };
+      const patch = request.patch;
+      let target = patch?.target;
+      if (sessionId && target?.kind !== "session" && (target || patch?.prompt !== undefined)) {
+        const current = target && patch.prompt !== undefined ? undefined : await service.view({ id: request.id });
+        const original = target ?? current?.target;
+        const normalized = patrolTarget(original, patch.prompt ?? current?.prompt);
+        if (normalized !== original) {
+          target = normalized;
+          if (current && request.expectedUpdatedAt === undefined) {
+            request = { ...request, expectedUpdatedAt: current.updatedAt ?? null };
+          }
+        }
+      }
+      if (target) {
+        request = { ...request, patch: { ...patch, target: scheduleTarget(target, actor) } };
       }
       return edit.call(this, request, sessionId, ...args);
     };
@@ -845,6 +895,7 @@ export async function apply(ctx) {
     }
     if (!envCode || (!auth.isScheduled && !auth.isOwner && !auth.allowedEnvs.has(envCode))) return;
     owners.set(sid, {
+      sessionId: sid,
       userId: auth.userId,
       role: auth.role,
       envCode,
@@ -900,20 +951,48 @@ export async function apply(ctx) {
     await next();
   }, { global: true });
 
-  function readAttachment(userId, attachmentId) {
-    const allowed = attachmentOwners.get(attachmentId);
-    return Array.isArray(allowed) && allowed.includes(userId);
+  function attachmentIdOf(part) {
+    if (part.type === "file" || part.type === "image") return part.attachment?.attachmentId;
   }
 
-  function recordAttachment(userId, attachmentId) {
-    if (typeof attachmentId !== "string" || readAttachment(userId, attachmentId)) return;
-    const previous = attachmentOwners.get(attachmentId);
-    attachmentOwners.set(attachmentId, [...(Array.isArray(previous) ? previous : []), userId]);
+  function readAttachment(userId, attachmentId, sessionId) {
+    if (!attachmentId || typeof attachmentId !== "string") return false;
+    const allowed = attachmentOwners.get(attachmentId);
+    if (Array.isArray(allowed) && allowed.includes(userId)) return true;
+    const owner = owners.get(sessionId);
+    if (!owner || owner.isScheduled || owner.userId !== userId) return false;
+    for (const id of [sessionId, owner.parentSessionId]) {
+      const source = owners.get(id);
+      if (!source || source.isScheduled || source.userId !== userId || source.envCode !== owner.envCode) continue;
+      const events = ctx.sessions.get(id)?.snapshotEvents() ?? [];
+      if (events.some(event => {
+        if (event.type !== "user/message") return false;
+        const content = event.data?.content ?? event.data?.message?.content;
+        return Array.isArray(content) && content.some(part => attachmentIdOf(part) === attachmentId);
+      })) return true;
+    }
+    return false;
+  }
+
+  function recordAttachments(userId, parts) {
+    const changed = new Map();
+    for (const part of parts) {
+      const id = attachmentIdOf(part);
+      if (!id || typeof id !== "string") continue;
+      const previous = attachmentOwners.get(id);
+      const users = Array.isArray(previous) ? previous : [];
+      if (users.includes(userId)) continue;
+      changed.set(id, previous);
+      attachmentOwners.set(id, [...users, userId]);
+    }
+    if (!changed.size) return;
     try {
       writeOwnersFile(cfg.attachmentsFile, attachmentOwners);
     } catch (error) {
-      if (previous === undefined) attachmentOwners.delete(attachmentId);
-      else attachmentOwners.set(attachmentId, previous);
+      for (const [id, previous] of changed) {
+        if (previous === undefined) attachmentOwners.delete(id);
+        else attachmentOwners.set(id, previous);
+      }
       throw error;
     }
   }
@@ -928,25 +1007,16 @@ export async function apply(ctx) {
       const actor = requestContext.getStore();
       const record = owners.get(String(agent.session.id));
       if (canAccessSession(actor, record, "fileUploads/upload")) {
-        recordAttachment(actor.userId, staged.attachment.attachmentId);
+        recordAttachments(actor.userId, [staged]);
       }
       return receipt;
     };
     attachments.admitPromptContent = async function (input, ...args) {
       const output = await admitPromptContent.call(this, input, ...args);
       const actor = requestContext.getStore();
-      if (actor?.action === "session/prompt") {
-        // Staged receipts are Session-bound by DSH and were registered during
-        // upload. For inline images, register only references minted from bytes.
-        const containsInlineImage = input.some((part) => part.type === "image" && typeof part.data === "string");
-        if (containsInlineImage) {
-          const staged = new Set(input.flatMap((part) => part.attachment ? [part.attachment.attachmentId] : []));
-          for (const part of output) {
-            if (part.type === "image" && !staged.has(part.attachment.attachmentId)) {
-              recordAttachment(actor.userId, part.attachment.attachmentId);
-            }
-          }
-        }
+      // DSH resolves receipts against the prompt's agent before admission.
+      if (actor?.action === "session/prompt" && canAccessSession(actor, owners.get(actor.sessionId), actor.action)) {
+        recordAttachments(actor.userId, output);
       }
       return output;
     };
@@ -1103,6 +1173,17 @@ export async function apply(ctx) {
           Boolean(gitBranches.blockedWorkingTree(id, target.root, target.path));
       },
       acquire: concurrency.acquire,
+      async onSessionCreated(sessionId, actor) {
+        // Reusing a live blank session skips sessions.enter and agent/created.
+        const agent = ctx.agents.get(sessionId);
+        const session = agent?.session ?? ctx.sessions.get(sessionId);
+        if (!session) return;
+        recordOwnedSession(sessionId, session.cwd ?? session.header?.cwd, actor);
+        if (!agent || !canAccessSession(actor, owners.get(sessionId), "session/prompt")) return;
+        syncAgentAccess(agent);
+        await syncTeamMode(agent);
+        syncAgentAccess(agent);
+      },
       beforePrompt: (sessionId) => {
         const agent = ctx.agents.get(sessionId);
         if (agent) syncAgentAccess(agent);

@@ -22,6 +22,7 @@ from app.models.team import Team, TeamMember, TeamMemberRole, TeamMemberStatus, 
 from app.models.team_note import TeamNoteCategory, TeamNoteSourceType
 from app.schemas.note import NoteCreate
 from app.schemas.team import TeamNoteCreate
+from app.services.review_ledger_service import StructuredReview, ingest
 from app.services import notification_dispatcher, team_note_service
 from app.services.external_notification_service import public_route_url
 from app.services.note_service import create_note
@@ -48,7 +49,7 @@ class ChatReport(ReportContent):
     )
 
 
-class CodeReviewReport(ReportContent):
+class CodeReviewReport(ReportContent, StructuredReview):
     env_code: str = Field(min_length=1, max_length=32, pattern=r"^[a-zA-Z0-9_-]+$")
     branch: str = Field(min_length=1, max_length=255)
     base_commit: str = Field(max_length=128)
@@ -233,6 +234,8 @@ def _publish(db: Session, settings: Settings, payload: CodeReviewReport | ChatRe
                 commit=False,
             )
             note_id = note.id
+            if isinstance(payload, CodeReviewReport) and (payload.findings is not None or payload.open_questions is not None):
+                ingest(db, team.id, payload, "PATROL", note_id=note_id)
             db.add(AuditLog(
                 team_id=team.id, actor_user_id=actor_id, action=action,
                 resource_type="TEAM_NOTE", resource_id=note_id,

@@ -228,7 +228,7 @@ copy_app() {
   cp "$ROOT_DIR/deploy/requirements-offline.txt" "$target/deploy/"
   cp "$ROOT_DIR/.env.example" "$target/.env.example"
   cp "$ROOT_DIR/DEPLOYMENT_MANUAL.md" "$target/"
-  cp "$ROOT_DIR/docs/mcp-integration.md" "$target/docs/"
+  cp "$ROOT_DIR/docs/mcp-integration.md" "$ROOT_DIR/docs/review-ledger.md" "$target/docs/"
   if [ -d "$ROOT_DIR/dsh-bridge" ]; then
     copy_dsh_bridge "$target/dsh-bridge"
     chmod +x "$target/dsh-bridge/start-dsh.sh" 2>/dev/null || true
@@ -241,7 +241,7 @@ copy_dsh_bridge() {
     README.md UPGRADE-NOTES.md bridge.example.json start-dsh.sh start-dsh.ps1 start-dsh.bat stop-dsh.ps1 stop-dsh.bat install-dsh-task.ps1 \
     workfollow-bridge.mjs workfollow-authz.mjs workfollow-dsh-privacy.mjs workfollow-user-files.mjs workfollow-schedule-history.mjs \
     workfollow-concurrency.mjs workfollow-task-control.mjs workfollow-git-branch.mjs workfollow-diagnostics.mjs \
-    workfollow-kb-eval.mjs workfollow-usage-audit.mjs workfollow-patrol-tools.mjs workfollow-team-reports.mjs workfollow-dsh.patch.yml \
+    workfollow-kb-eval.mjs workfollow-kb-signals.mjs workfollow-usage-audit.mjs workfollow-patrol-tools.mjs workfollow-team-reports.mjs workfollow-dsh.patch.yml \
     automation/README.md automation/automation.example.json \
     automation/config.mjs automation/git-auth-helper.mjs automation/sync-repos.mjs \
     automation/review-material.mjs automation/dsh-client.mjs automation/nightly-review.mjs \

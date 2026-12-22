@@ -1,3 +1,4 @@
+import { reviewFields } from './workfollow-team-reports.mjs'
 import { kbEvalTools, kbEvalPrompt } from './workfollow-kb-eval.mjs'
 import { auditPrompt, auditTools } from './workfollow-usage-audit.mjs'
 import { runKey } from './workfollow-task-control.mjs'
@@ -170,9 +171,11 @@ export function apply(ctx) {
       force: { ...boolean, description: '重新提取近期提交。' },
     }, ['env_code'])
   register('wf_publish_patrol_report',
-    '将只读质量巡检报告发布至所选环境的团队知识库。通知策略由任务设置决定，正常时也要如实填写 has_issues=false 并发布。外部通知计数为入队数。只写证据、影响与修正建议，摘要和正文不包含凭据、源码大段引用或外部链接。', {
+    '评审请同时提交 findings 与 open_questions，已完整检查且无缺陷时传 findings=[]，未完成检查应省略。将只读质量巡检报告发布至所选环境的团队知识库。通知策略由任务设置决定，正常时也要如实填写 has_issues=false 并发布。外部通知计数为入队数。只写证据、影响与修正建议，摘要和正文不包含凭据、源码大段引用或外部链接。', {
       env_code: string,
       branch: { ...string, description: '与提取增量差异时使用的远端分支一致。' },
+      ...reviewFields,
+      changed_files: { type:'array', items:string, description:'工作区相对路径。有批次时自动从 Git 提取。' },
       run_id: { ...string, description: '增量评审工具返回的当前任务批次 ID。独立巡检可省略。' },
       has_issues: { ...boolean, description: '有已确认的问题才填 true。' },
       summary: { ...string, description: '一句话摘要，最多 120 字。' },

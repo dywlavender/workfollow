@@ -10,7 +10,7 @@ export const PATROL_ALLOWED_TOOLS = new Set([
 export const MEMBER_CHAT_TOOLS = new Set([
   "read", "glob", "grep", "skill", "todo_write", "ask_user_question", "present",
   ...GIT_QUERY_TOOLS, GIT_USE_BRANCH, ...DIAGNOSTIC_TOOLS,
-  "wf_write_file", "wf_edit_file", "wf_save_user_file", TEAM_REPORT_TOOL,
+  "wf_write_file", "wf_edit_file", "wf_save_user_file", TEAM_REPORT_TOOL, "wf_record_review",
 ]);
 export const TEAM_TOOLS = new Set([
   "team_task_create", "team_task_list", "team_task_get", "team_task_update",

@@ -1,6 +1,16 @@
 import { kbEvalTools } from '../workfollow-kb-eval.mjs'
 import { auditTools, auditWorker } from '../workfollow-usage-audit.mjs'
+import {
+  evaluateFollowupFixes,
+  extractReviewFindings,
+  loadKbAnchorCheck,
+  pruneAutomationState,
+  recordReviewFindings,
+  recordSemanticDriftOnSync,
+  runKbAnchorCheck,
+} from '../workfollow-kb-signals.mjs'
 import { randomUUID } from 'node:crypto'
+import { dirname } from 'node:path'
 import { setImmediate as yieldToEvents } from 'node:timers/promises'
 import { isMain, isSameOrInsideReal, loadPatrolConfig, logger, readJson, sameDirectory, validateGitBranch, writeJson } from './config.mjs'
 import { publicationResult } from '../workfollow-team-reports.mjs'
@@ -72,11 +82,52 @@ export async function syncAndDiff(config, args, session, signal) {
     const synced = await syncTargets(config, targets, signal, branch)
     const failed = [...synced].filter(([, item]) => item.status !== 'ok')
       .map(([id, item]) => ({ id, error: item.error }))
+    const changedRepos = [...synced].filter(([, item]) => item.changed).map(([id]) => id)
+    let reviewFollowup = { checked: 0, resolved: 0, expired: 0 }
+    try {
+      pruneAutomationState(config.stateDir, {
+        dshHome: process.env.DSH_HOME || null,
+        sessionRetentionDays: Number(credentials.bridge.session_retention_days ?? 0),
+      })
+      reviewFollowup = evaluateFollowupFixes(config.stateDir, targets)
+    } catch { /* Never block sync on passive maintenance */ }
+    let kbAnchorCheck = null
+    let semanticDrift = { checked_files: 0, affected_docs: 0 }
+    const checkEnv = selected ? env : Object.keys(credentials.bridge.environments ?? {})[0]
+    const checkRoot = selected?.root ?? (checkEnv ? resolveEnvironmentRoot(config, credentials.bridge, checkEnv) : null)
+    if (checkRoot) {
+      if (changedRepos.length > 0) {
+        try {
+          semanticDrift = recordSemanticDriftOnSync({
+            stateDir: config.stateDir,
+            appsRoot: checkRoot,
+            targets,
+            synced,
+            bridge: credentials.bridge,
+            configDir: dirname(config.bridgePath),
+          })
+        } catch { /* Never block sync on optional affected lookup */ }
+      }
+      if (changedRepos.length > 0 || !loadKbAnchorCheck(config.stateDir)) {
+        try {
+          kbAnchorCheck = runKbAnchorCheck({
+            stateDir: config.stateDir,
+            envCode: checkEnv,
+            appsRoot: checkRoot,
+            bridge: credentials.bridge,
+            configDir: dirname(config.bridgePath),
+          })
+        } catch { /* Never block sync on optional kb_check */ }
+      }
+    }
     if (syncOnly) {
       return {
         ok: failed.length === 0, synced_count: synced.size - failed.length,
-        changed_repos: [...synced].filter(([, item]) => item.changed).map(([id]) => id),
+        changed_repos: changedRepos,
         failed_repos: failed,
+        ...(kbAnchorCheck && kbAnchorCheck.status !== 'skipped' ? { kb_anchor_check: { status: kbAnchorCheck.status, total_issues: kbAnchorCheck.total_issues } } : {}),
+        ...(semanticDrift.affected_docs ? { kb_semantic_drift: semanticDrift } : {}),
+        ...(reviewFollowup.resolved || reviewFollowup.expired ? { review_followup: reviewFollowup } : {}),
       }
     }
 
@@ -118,6 +169,14 @@ export async function syncAndDiff(config, args, session, signal) {
       cursors: Object.fromEntries(items.map(({ target, range }) => [reviewCursorKey(target, branch), range.head])),
       previous: Object.fromEntries(items.map(({ target, previous }) => [target.id, previous])),
       changed_services: changedServices,
+      changed_files: [...new Set(collected.flatMap(({relativePath, material}) => {
+        if (material.diff.truncated) return []
+        const prefix = relativePath === '.' ? '' : relativePath + '/'
+        return material.files.text.split('\n').flatMap(line => {
+          const match = /^[A-Z]\t([^"\t]+)$/u.exec(line)
+          return match ? [prefix + match[1]] : []
+        })
+      }))],
     })
     return {
       ok: true, has_changes: true, run_id: runId, env_code: env, branch,
@@ -177,6 +236,10 @@ export async function publishPatrolReport(config, args, session, signal) {
     const teams = resolveTeams(args.team_ids, selected.teams, run)
     const always = session.notifyPolicy === 'always'
     const report = {
+      ...(args.findings !== undefined || args.open_questions !== undefined ? {
+        findings: args.findings, open_questions: args.open_questions,
+        changed_files: run ? run.changed_files ?? [] : args.changed_files ?? [],
+      } : {}),
       ...(run?.metadata ?? standaloneReportMetadata(config, env, day, title, branch, session.id)),
       env_code: env, title, summary, markdown, category_name: category,
       tags: [...new Set(['质量巡检', env, ...(branch ? [branch.slice(0, 120)] : [])])],
@@ -184,7 +247,20 @@ export async function publishPatrolReport(config, args, session, signal) {
     }
     const pending = { report, team_ids: teams, cursors: run?.cursors ?? {}, ...(runId ? { run_id: runId } : {}) }
     queueReport(config, env, day, pending, branch)
-    return tryDelivery(config, env, pending, selected.teams, state, credentials, signal, log, branch)
+    const delivery = await tryDelivery(config, env, pending, selected.teams, state, credentials, signal, log, branch)
+    if (hasIssues) {
+      try {
+        const repoCommits = {}
+        for (const target of selected.reviewTargets) {
+          const cursorKey = reviewCursorKey(target, branch)
+          const head = run?.cursors?.[cursorKey] ?? reviewEntry(state, selected.reviewTargets, target, branch).last_reviewed_commit
+          if (head) repoCommits[target.id] = head
+        }
+        const extracted = extractReviewFindings(markdown, { envCode: env, branch, repoCommits })
+        if (extracted.length) recordReviewFindings(config.stateDir, extracted)
+      } catch { /* Never block report publication on outcome extraction */ }
+    }
+    return delivery
   }, { signal })
 }
 

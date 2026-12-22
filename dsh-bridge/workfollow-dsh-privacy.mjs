@@ -87,7 +87,7 @@ function parseEventResultPayload(payload) {
 // The real admin peer still owns the page and vetted management calls. All
 // other work uses the scoped peer so DSH also filters list and stream results.
 export function protectGateway(gateway, {
-  actorForPeer, scopedPeer, scopedAction, requestContext, owners, membersCanCollaborate, readAttachment, fileFence, branchBlocked, acquire, onWorkspaceChanged, beforePrompt, onFeedback,
+  actorForPeer, scopedPeer, scopedAction, requestContext, owners, membersCanCollaborate, readAttachment, fileFence, branchBlocked, acquire, onWorkspaceChanged, onSessionCreated, beforePrompt, onFeedback,
 }) {
   const { prepareInvocation, dispatchRpc, openWireStream, claimsEndpoint, startRemoteEvent } = gateway;
   if ([prepareInvocation, dispatchRpc, openWireStream, claimsEndpoint].some((method) => typeof method !== 'function')) {
@@ -168,7 +168,7 @@ export function protectGateway(gateway, {
       args = { ...args, request: { ...args.request, activate: false } };
     }
     if (action === 'session/attachment') {
-      if (!readAttachment(actor.userId, args?.request?.attachment?.attachmentId)) {
+      if (!readAttachment(actor.userId, args?.request?.attachment?.attachmentId, targetId)) {
         throw denied(actor, action, 'attachment-owner');
       }
     }
@@ -273,8 +273,15 @@ export function protectGateway(gateway, {
     }
     let result;
     try {
-      result = await requestContext.run({ ...actor, action }, () => dispatchRpc.call(this, action, payload, signal, peer));
+      result = await requestContext.run({ ...actor, action, sessionId }, () => dispatchRpc.call(this, action, payload, signal, peer));
       if (result.ok) {
+        if ((action === 'session/create' || action === 'session/fork') && result.value?.sessionId) {
+          const id = result.value.sessionId;
+          if (owners.has(id) && !canAccessSession(actor, owners.get(id), action)) {
+            return failure(denied(actor, action, 'session-owner'));
+          }
+          await onSessionCreated?.(id, actor);
+        }
         if (result.value?.ok && !actor.isOwner && record?.userId === actor.userId && !record.isScheduled &&
             (action === 'messageFeedback/put' || action === 'messageFeedback/delete')) {
           try { onFeedback?.(actor,payload.args.request,action.endsWith('/delete')) } catch { console.warn('反馈采集失败') }
@@ -330,7 +337,9 @@ export function protectSearchProcess(subprocess, searchExclusions, bypassExclusi
     const index = spec.argv.indexOf('--');
     const flags = index < 0 ? spec.argv : spec.argv.slice(0, index);
     const target = index < 0 ? [] : spec.argv.slice(index);
-    const argv = [...flags, '--no-follow', '--glob-case-insensitive', ...searchExclusions(resolve(spec.cwd)), ...target];
+    const singleFile = target.length === 2 ? target[1] : undefined;
+    const exclusions = searchExclusions(resolve(spec.cwd), singleFile);
+    const argv = [...flags, '--no-follow', '--glob-case-insensitive', ...exclusions, ...target];
     return spawn.call(this, { ...spec, argv });
   };
   return () => { subprocess.spawn = spawn; };

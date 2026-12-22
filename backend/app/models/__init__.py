@@ -1,3 +1,4 @@
+from app.models.review_ledger import ReviewTopic, ReviewRun, ReviewIssue, ReviewIssueOccurrence
 from app.models.auth import AgentToken, AuthSession, SystemRole, User, UserStatus
 from app.models.agent_action import AgentActionLog
 from app.models.dsh_grant import DshTeamEnvironmentGrant
@@ -86,6 +87,7 @@ __all__ = [
     "ExternalDeliveryStatus",
     "ExternalNotificationDelivery",
     "PendingTaskUpdateNotification",
+    "ReviewTopic", "ReviewRun", "ReviewIssue", "ReviewIssueOccurrence",
     "AuditLog",
     "RelationType",
     "ResourceRelation",

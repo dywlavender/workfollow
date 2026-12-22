@@ -178,7 +178,7 @@ export function createTaskControl(dir, onTeamsChanged) {
         const extra = []
         if (item.branch) extra.push('本轮只处理 env_code='+JSON.stringify(env)+'、branch='+JSON.stringify(item.branch)+'，其他分支由系统独立调度。')
         if (plan.kind === 'review') extra.push(item[batchKey] ? '继续本次评审，使用 run_id='+item[batchKey]+'，勿重复同步。' :
-          '先调用 wf_sync_and_diff 提取差异。有变更必须使用返回的 run_id 调用 wf_publish_patrol_report。')
+          '先调用 wf_sync_and_diff 提取差异。有变更必须使用返回的 run_id 调用 wf_publish_patrol_report。完整评审后提交 findings 和 open_questions 数组，无缺陷传空数组，location 使用工作区相对路径#符号:L行号；未完成评审不得用空数组代替。')
         if (retry) extra.push('上次未完成。只使用已提供的结构化工具，禁止拼接工具名或输出工具标记。审计或评估从第一页重新采集。')
         const text = [raw,...extra].join('\n')
         try {

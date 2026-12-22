@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
-import { closeSync, existsSync, statSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, linkSync, statSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { ADMIN_CHAT_TOOLS, TEAM_TOOLS } from '../workfollow-authz.mjs';
 import test from 'node:test';
 import { Readable } from 'node:stream';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { canAccessSession, protectGateway } from '../workfollow-dsh-privacy.mjs';
+import { canAccessSession, protectGateway, protectSearchProcess } from '../workfollow-dsh-privacy.mjs';
 import { createFileFence, createUserFiles, createUserWorkspaces, managePersonalFile, openPreview, registerUserFileTool } from '../workfollow-user-files.mjs';
 
 test('personal sessions always require their owner and schedule history is read-only for admins', () => {
@@ -639,9 +641,8 @@ test('denial audit includes the decision but no raw path, query or full account 
   assert.deepEqual(output, ['[workfollow-dsh-bridge] [authz-deny] layer=file user=abc12345 role=NORMAL action=read target=attachments/... reason=attachment-not-owned']);
 });
 
-test('ROOT admins have unrestricted file read/write and danger-full-access while preserving session isolation and member fence', async (t) => {
+async function bridgeFixture(t) {
   const { apply } = await import('../workfollow-bridge.mjs');
-  const { protectSearchProcess } = await import('../workfollow-dsh-privacy.mjs');
   const dir = mkdtempSync(join(tmpdir(), 'workfollow-admin-full-access-'));
   const prevCfg = process.env.WF_DSH_BRIDGE_CONFIG;
   const prevHome = process.env.DSH_HOME;
@@ -685,6 +686,15 @@ test('ROOT admins have unrestricted file read/write and danger-full-access while
     set: (session, mode) => { presets.set(session.id, mode); },
   };
   let guardFn;
+  let authenticate;
+  const schedule = {
+    create: async request => request,
+    edit: async request => request,
+    view: async () => schedule.current,
+  };
+  const attachments = { admitPromptContent: async parts => parts };
+  const fileUploads = { stage: () => 'receipt' };
+  const spillStore = { saveText: input => spillStore.save(input) };
   const offeredTools = ['read', 'write', 'edit', 'apply_patch', 'str_replace_editor', 'glob', 'grep', 'present', 'bash', 'session_search'];
   const allowedByAgent = new Map();
   const selections = new Map();
@@ -694,10 +704,11 @@ test('ROOT admins have unrestricted file read/write and danger-full-access while
   };
   const makeAgent = (id) => {
     const agent = {
-      session: { id, header: { cwd: ws, agentPreset: 'standard' } },
+      session: { id, snapshotEvents: () => [], header: { cwd: ws, agentPreset: 'standard' } },
       ctx: {
         get: (key) => (key === 'permissionPresets' ? permissionPresets : key === 'agentTeams' ? teamService : undefined),
         tools: {
+          names: () => ({ restrictable: new Set(offeredTools) }),
           getAll: () => offeredTools.map((name) => ({ name })),
           restrict: ({ allow }) => { allowedByAgent.set(id, new Set(allow)); return () => {}; },
         },
@@ -718,13 +729,23 @@ test('ROOT admins have unrestricted file read/write and danger-full-access while
     register: () => () => {},
     guard: (fn) => { guardFn = fn; return () => {}; },
     async execute(input) {
+      if (input.name === 'grep') {
+        const denied = guardFn(input);
+        assert.equal(denied, undefined);
+        return subprocess.spawn({ argv: ['rg', '--no-config', '--json', '--regexp=hello', '--', input.arguments.path], cwd: ws });
+      }
       subprocess.spawn({ argv: ['rg', '--no-config', 'TOKEN', '--', '.'], cwd: ws });
       return input;
     },
   };
   const gateway = {
     prepareInvocation: async (req) => ({ ...req, args: [req.args], method: async () => ({ matches: [{ path: envFile }], entries: [{ name: '.env' }] }) }),
-    dispatchRpc: async () => ({ ok: true, value: {} }),
+    async dispatchRpc(action, { args: { request } }) {
+      if (action === 'session/prompt') await attachments.admitPromptContent(request.content);
+      if (action === 'fileUploads/upload') fileUploads.stage(agentsMap.get(request.sessionId), request.part);
+      if (action === 'schedule/create') return { ok: true, value: await schedule.create(request) };
+      return { ok: true, value: { sessionId: request.resultId } };
+    },
     openWireStream: async () => ({}),
     claimsEndpoint: () => true,
   };
@@ -734,8 +755,8 @@ test('ROOT admins have unrestricted file read/write and danger-full-access while
   await apply({
     workspaceRegistry: { list: () => wsList, create: async () => wsList[0] },
     remoteAccess: { registerPolicy: () => () => {}, invalidate() {}, snapshotFor: () => ({}) },
-    connection: { createPeer: ({ principal }) => ({ principal }) },
-    sessions: { enter() {}, list: () => [] },
+    connection: { createPeer: ({ principal }) => ({ principal, dispose() {} }) },
+    sessions: { enter() {}, list: () => [], get: id => agentsMap.get(id)?.session },
     agents: { get: (id) => agentsMap.get(id), list: () => [...agentsMap.values()] },
     webServer: { collectIndexInjections: () => [], register: () => () => {} },
     on: (name, fn) => {
@@ -746,19 +767,20 @@ test('ROOT admins have unrestricted file read/write and danger-full-access while
     },
     inject(keys, init) {
       const key = keys[0];
+      const effect = fn => disposers.push(fn());
+      if (key === 'connection.authentication') init({ effect, [key]: { register(auth) { authenticate = auth.authenticate; } } });
+      if (key === 'schedule') init({ schedule, effect });
+      if (key === 'fileUploads') init({ fileUploads, attachments, webServer: this.webServer, effect });
+      if (key === 'spillStore') init({ spillStore, effect });
       if (key === 'tools') init({ tools: toolsService, effect: (fn) => disposers.push(fn()) });
       if (key === 'subprocess') init({ subprocess, effect: (fn) => disposers.push(fn()) });
       if (key === 'permissionPresets') init({ permissionPresets });
       if (key === 'typertGateway') init({ typertGateway: gateway, effect: (fn) => disposers.push(fn()) });
     },
-    get: (key) => (key === 'permissionPresets' ? permissionPresets : undefined),
+    get: key => ({ permissionPresets, attachments })[key],
     effect: (fn) => { disposers.push(fn()); },
   });
   t.after(() => { for (const fn of disposers) fn?.(); });
-
-  // Even before HTTP auth (restart recovery), legacy ROOT session upgrades to danger-full-access without downgrading.
-  assert.equal(presets.get('sess-root'), 'danger-full-access');
-  assert.equal(presets.get('sess-alice'), 'read-only');
 
   const reqHeaders = (id, role, envs) => ({
     'x-wf-internal-token': '12345678901234567890',
@@ -766,6 +788,26 @@ test('ROOT admins have unrestricted file read/write and danger-full-access while
     'x-wf-user-role': role,
     'x-wf-allowed-envs': envs,
   });
+  const rpc = (id, role) => {
+    const peer = authenticate({ headers: reqHeaders(id, role, 'MASTER') });
+    return (action, request) => gateway.dispatchRpc(action, { args: { request } }, new AbortController().signal, peer);
+  };
+  return {
+    home, ws, envFile, repoFile, outsideFile, makeAgent, agentsMap, aliceAgent, rootAgent, rpc, reqHeaders,
+    agentCreatedHook, httpHook, connHook, guardFn, allowedByAgent, selections, teamService, presets, offeredTools,
+    toolsService, schedule, attachments, spillStore, argv: () => spawnedArgv,
+  };
+}
+
+test('ROOT admins have unrestricted file read/write and danger-full-access while preserving session isolation and member fence', async (t) => {
+  const {
+    ws, envFile, repoFile, outsideFile, aliceAgent, rootAgent, reqHeaders, agentCreatedHook, httpHook,
+    connHook, guardFn, allowedByAgent, selections, presets, toolsService, argv,
+  } = await bridgeFixture(t);
+  // Even before HTTP auth (restart recovery), legacy ROOT session upgrades to danger-full-access without downgrading.
+  assert.equal(presets.get('sess-root'), 'danger-full-access');
+  assert.equal(presets.get('sess-alice'), 'read-only');
+
   await httpHook({ socket: { remoteAddress: '127.0.0.1' }, headers: reqHeaders('root-1', 'ROOT', '') }, { writeHead() {}, end() {} }, async () => {});
   await httpHook({ socket: { remoteAddress: '127.0.0.1' }, headers: reqHeaders('root-2', 'ROOT', '') }, { writeHead() {}, end() {} }, async () => {});
   await httpHook({ socket: { remoteAddress: '127.0.0.1' }, headers: reqHeaders('alice', 'USER', 'MASTER') }, { writeHead() {}, end() {} }, async () => {});
@@ -799,10 +841,10 @@ test('ROOT admins have unrestricted file read/write and danger-full-access while
 
   // ripgrep search skips private exclusions for ROOT tool runs, but enforces them for Alice.
   await toolsService.execute({ agent: rootAgent });
-  assert(!spawnedArgv.includes('--no-follow'));
+  assert(!argv().includes('--no-follow'));
   await toolsService.execute({ agent: aliceAgent });
-  assert(spawnedArgv.includes('--no-follow'));
-  assert(spawnedArgv.some((arg) => arg.includes('**/.env')));
+  assert(argv().includes('--no-follow'));
+  assert(argv().some((arg) => arg.includes('**/.env')));
 
   // /api/file allows ROOT to preview files outside workspace, while blocking Alice and cross-admin sessionId.
   const callApiFile = async (userId, role, envs, query) => {
@@ -825,4 +867,121 @@ test('ROOT admins have unrestricted file read/write and danger-full-access while
   plainSub.spawn({ argv: ['rg', '--no-config', 'x', '--', '.'], cwd: ws });
   restore();
   assert(fallbackArgv.includes('--no-follow'));
+});
+
+test('create, reuse and fork synchronize ROOT access before returning, including late team tools', async t => {
+  const f = await bridgeFixture(t);
+  const admin = f.rpc('root-1', 'ROOT');
+  const other = f.rpc('root-2', 'ROOT');
+  const member = f.rpc('alice', 'USER');
+  const blank = f.makeAgent('blank');
+  f.agentsMap.set('blank', blank);
+  await f.agentCreatedHook({ agent: blank });
+  assert.equal(f.allowedByAgent.get('blank').size, 0);
+  const tools = [...ADMIN_CHAT_TOOLS, ...TEAM_TOOLS].slice(0, 46);
+  f.offeredTools.splice(0, Infinity, ...tools.slice(0, 23), 'session_search');
+  f.teamService.setEnabled = async (agent, enabled) => {
+    f.selections.set(agent.session.id, enabled);
+    await Promise.resolve();
+    f.offeredTools.push(...tools.slice(23));
+  };
+  assert((await admin('session/create', { resultId: 'blank' })).ok);
+  assert.equal(f.presets.get('blank'), 'danger-full-access');
+  assert.deepEqual(f.allowedByAgent.get('blank'), new Set(tools));
+  f.offeredTools.push('list_subagent_models');
+  await f.agentCreatedHook({ agent: blank });
+  assert(f.allowedByAgent.get('blank').has('list_subagent_models'));
+  f.offeredTools.pop();
+  assert.equal((await other('session/create', { resultId: 'blank' })).ok, false);
+  const fork = f.makeAgent('fork');
+  f.agentsMap.set('fork', fork);
+  assert((await admin('session/fork', { sessionId: 'blank', resultId: 'fork' })).ok);
+  assert.equal(f.presets.get('fork'), 'danger-full-access');
+  assert.deepEqual(f.allowedByAgent.get('fork'), new Set(tools));
+  assert((await member('session/create', { resultId: 'sess-alice' })).ok);
+  assert.equal(f.presets.get('sess-alice'), 'read-only');
+  assert(!f.allowedByAgent.get('sess-alice').has('write'));
+});
+
+test('chat patrols use fresh review sessions on create and partial edits, with admin and workspace checks', async t => {
+  const { rpc, schedule, ws } = await bridgeFixture(t);
+  const admin = rpc('root-1', 'ROOT');
+  rpc('alice', 'USER');
+  const target = { kind: 'new_once', create: { cwd: ws, agentPreset: 'standard' } };
+  const prompt = '对 SITA、SITB 两个分支进行代码评审';
+  const expected = { kind: 'new', create: { cwd: ws, agentPreset: 'workfollow-code-review' } };
+  assert.deepEqual((await schedule.create({ prompt, target }, 'sess-root')).target, expected);
+  assert.deepEqual((await schedule.create({ prompt: '例会提醒', target }, 'sess-root')).target, target);
+  assert.deepEqual((await admin('schedule/create', { prompt, target })).value.target, target);
+  assert.throws(() => schedule.create({ prompt, target }, 'sess-alice'), /管理员/);
+  assert.throws(() => schedule.create({ prompt, target: { ...target, create: { cwd: dirname(ws) } } }, 'sess-root'), /工作区/);
+  schedule.current = { prompt, target: { ...target, sessionId: 'reserved' }, updatedAt: 'v1' };
+  const edit = patch => schedule.edit({ id: 'task', action: 'update', patch }, 'sess-root');
+  const result = await edit({ prompt: '【知识评估】' });
+  assert.deepEqual(result.patch.target, expected);
+  assert.equal(result.expectedUpdatedAt, 'v1');
+  assert.deepEqual((await edit({ target: { ...target, kind: 'new' } })).patch.target, expected);
+  assert.deepEqual((await edit({ active: false })).patch, { active: false });
+});
+
+test('member uploads, historical messages, child sessions and long grep results use DSH storage with ownership checks', async t => {
+  const f = await bridgeFixture(t);
+  const member = f.rpc('alice', 'USER');
+  const other = f.rpc('root-2', 'ROOT');
+  const dsh = resolve(process.env.DSH_PACKAGE_ROOT || resolve(import.meta.dirname,
+    '../../.runtime-cache/workfollow-dsh-local/runtime/node_modules/@deepseek-ai/dsh'));
+  const host = name => import(pathToFileURL(resolve(dsh, '..', name, 'lib/index.js')).href);
+  const { LocalAttachmentStore } = await host('dsh-attachment-local');
+  const { LocalSpillStore } = await host('dsh-spill-local');
+  const root = f.attachments.root = join(f.ws, 'private-store');
+  const store = Object.create(LocalAttachmentStore.prototype);
+  store.root = root;
+  const file = await store.saveFile({ name: '讨论记录.txt', data: Buffer.from('hello\n'.repeat(4000)) });
+  const path = store.fileHostPath(file);
+  const alias = ['.dsh-home', 'attachments', 'v1', ...relative(root, path).split(/[\\/]/u)].join('\\');
+  const read = (path, agent = f.aliceAgent) => f.guardFn({ name: 'read', agent, arguments: { file_path: path } });
+  const part = { type: 'file', attachment: file };
+  const event = { type: 'user/message', data: { content: [part] } };
+  f.rootAgent.session.snapshotEvents = () => [event];
+  assert.equal(typeof read(path), 'string');
+  f.aliceAgent.session.snapshotEvents = () => [event];
+  assert.equal(read(alias), undefined);
+  const child = f.makeAgent('child');
+  Object.assign(child.session.header, { origin: 'subagent', parentSession: 'sess-alice' });
+  f.agentsMap.set('child', child);
+  await f.agentCreatedHook({ agent: child });
+  assert.equal(read(path, child), undefined);
+  assert.equal(typeof f.guardFn({ name: 'glob', agent: child, arguments: { path: root } }), 'string');
+  const { argv } = await f.toolsService.execute({ name: 'grep', agent: f.aliceAgent, arguments: { path: alias } });
+  assert.equal(argv.at(-1), realpathSync.native(path));
+  assert(argv.includes('--no-follow'));
+  assert(!argv.some(arg => arg.includes('.dsh-home')));
+  const image = { type: 'image', attachment: { attachmentId: 'image-upload' } };
+  const request = { sessionId: 'sess-alice', content: [part, image] };
+  assert.equal((await other('session/prompt', request)).ok, false);
+  assert((await member('session/prompt', request)).ok);
+  const stage = part => member('fileUploads/upload', { sessionId: 'sess-alice', part });
+  await stage({ type: 'file', attachment: { attachmentId: 'staged-file' } });
+  await stage({ type: 'image', attachment: { attachmentId: 'staged-image' } });
+  const owners = JSON.parse(readFileSync(join(f.home, 'workfollow-attachment-owners.json'), 'utf8'));
+  for (const id of [file.attachmentId, 'image-upload', 'staged-file', 'staged-image']) assert.deepEqual(owners[id], ['alice']);
+  f.aliceAgent.session.snapshotEvents = () => [];
+  assert.equal(read(path), undefined);
+
+  const spill = mkdtempSync(join(tmpdir(), 'dsh-spill-'));
+  t.after(() => rmSync(spill, { recursive: true, force: true }));
+  f.spillStore.save = input => LocalSpillStore.prototype.saveText.call({ root: spill }, input);
+  const { locator } = await f.spillStore.saveText({
+    owner: { sessionId: 'sess-alice' }, suggestedName: 'grep.txt', content: 'hello\n'.repeat(4000),
+  });
+  assert.equal(read(locator), undefined);
+  assert.equal(typeof read(locator, child), 'string');
+  const plain = join(spill, 'sess-alice', 'grep.txt');
+  mkdirSync(dirname(plain));
+  writeFileSync(plain, 'hello');
+  assert.equal(read(plain), undefined);
+  symlinkSync(plain, plain + '.link');
+  assert.equal(typeof read(plain + '.link'), 'string');
+  linkSync(plain, plain + '.hard');
+  assert.equal(typeof read(plain), 'string');
 });

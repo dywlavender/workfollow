@@ -357,6 +357,8 @@ test('native patrol groups mirrors, publishes selectively, and retries a quiet r
     /已配置|配置/,
   )
   const issues = await publishPatrolReport(config, publish, session)
+  assert.equal('findings' in service.publications[0], false)
+  assert.equal('changed_files' in service.publications[0], false)
   assert.equal(issues.notified, true)
   assert.equal(issues.external_count, 2)
   assert.equal(service.publications[0].notify_members, true)
@@ -368,12 +370,14 @@ test('native patrol groups mirrors, publishes selectively, and retries a quiet r
   const quiet = await syncAndDiff(config, query, session)
   service.status = 503
   const failed = await publishPatrolReport(config, {
-    ...publish, run_id: quiet.run_id, has_issues: false, summary: '模拟正常',
+    ...publish, run_id: quiet.run_id, has_issues: false, summary: '模拟正常', findings: [], changed_files: ['fake.txt'],
   }, session)
   assert.equal(failed.pending, true)
   assert.equal(state()['SITA-order'].last_reviewed_commit, orderChanged)
   const queued = readJson(join(config.stateDir, 'pending', 'SITA.json'))
   assert.equal(queued.report.notify_members, false)
+  assert.deepEqual(queued.report.changed_files, ['order/project.txt'])
+  assert.deepEqual(queued.report.findings, [])
   assert.equal(queued.cursors['SITA-order'], quietChanged)
 
   service.status = 200

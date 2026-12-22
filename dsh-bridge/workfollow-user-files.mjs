@@ -3,6 +3,7 @@ import {
   closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync,
   realpathSync, renameSync, rmdirSync, unlinkSync, writeFileSync,
 } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, relative, resolve, sep } from 'node:path';
 
 const MiB = 1024 * 1024;
@@ -66,18 +67,29 @@ export function isPrivateRelativePath(path) {
 
 export function createFileFence({
   environments, skillDirs = [], home, stateDir = home, configPath, configDir,
-  userDataDir = resolve(home, 'user-workspaces'), readAttachment, adminWorkspace,
+  userDataDir = resolve(home, 'user-workspaces'), readAttachment, attachmentRoot, spillDirectory, adminWorkspace,
 }) {
-  const privateDirs = [home, stateDir, userDataDir, configPath, configDir ?? dirname(configPath)];
-  const protectedRoots = (record) => [...privateDirs, ...Object.values(environments)
+  const defaultAttachments = resolve(home, 'attachments', 'v1');
+  const attachmentRoots = () => {
+    const configured = attachmentRoot?.();
+    return configured && !samePath(configured, defaultAttachments) ? [defaultAttachments, resolve(configured)] : [defaultAttachments];
+  };
+  const privateDirs = () => [home, stateDir, userDataDir, configPath, configDir ?? dirname(configPath), ...attachmentRoots()];
+  const protectedRoots = (record) => [...privateDirs(), ...Object.values(environments)
     .filter(({ code }) => code !== record.envCode).map(({ path }) => path)];
 
   function ownedAttachmentTarget(record, requested, canonical) {
     if (typeof readAttachment !== 'function' || !canonical) return undefined;
-    const attachRoot = resolve(home, 'attachments', 'v1');
-    const canonicalAttachRoot = real(attachRoot);
-    if (!canonicalAttachRoot || !under(canonicalAttachRoot, canonical)) return undefined;
-    if (!under(attachRoot, requested) && !under(canonicalAttachRoot, requested)) return undefined;
+    let canonicalAttachRoot;
+    for (const root of attachmentRoots()) {
+      const resolved = real(root);
+      if (!resolved || !under(resolved, canonical)) continue;
+      const base = under(root, requested) ? root : resolved;
+      if (!under(base, requested) || !samePath(resolve(resolved, relative(base, requested)), canonical)) continue;
+      canonicalAttachRoot = resolved;
+      break;
+    }
+    if (!canonicalAttachRoot) return undefined;
     if (stat(requested)?.isFile() !== true || stat(canonical)?.isFile() !== true) return undefined;
     const parts = relative(canonicalAttachRoot, canonical).split(/[\\/]/u);
     let sha256;
@@ -92,8 +104,21 @@ export function createFileFence({
     } else {
       return undefined;
     }
-    if (!readAttachment(record.userId, `sha256:${sha256}`)) return undefined;
-    return { path: canonical, root: dirname(canonical) };
+    if (!readAttachment(record.userId, `sha256:${sha256}`, record.sessionId)) return undefined;
+    return { path: canonical, root: dirname(canonical), attachment: true };
+  }
+
+  const temp = resolve(tmpdir());
+  const realTemp = real(temp);
+  function spillTarget(record, requested, canonical) {
+    if (!realTemp || !isSafeId(record.sessionId) || !under(realTemp, canonical)) return undefined;
+    const [root, session, file, extra] = relative(realTemp, canonical).split(sep);
+    if (!root.startsWith('dsh-spill-') || !file || extra !== undefined) return undefined;
+    if (session !== record.sessionId && !samePath(dirname(canonical), spillDirectory?.(record.sessionId))) return undefined;
+    const base = under(temp, requested) ? temp : realTemp;
+    if (!samePath(resolve(base, root, session, file), requested)) return undefined;
+    const info = stat(requested);
+    if (info?.isFile() && info.nlink === 1) return { path: canonical, root: dirname(canonical) };
   }
 
   function workspace(record) {
@@ -105,6 +130,17 @@ export function createFileFence({
     if (process.platform === 'win32' && (/^[\\/]{2}[?.][\\/]/u.test(path) || path.replace(/^[a-z]:[\\/]/iu, '').includes(':'))) {
       return undefined;
     }
+    const alias = /^\.dsh-home[\\/]attachments[\\/]v1[\\/](.*)$/iu.exec(path);
+    if (alias) {
+      const parts = alias[1].split(/[\\/]/u);
+      if (record.isScheduled || !isSafeId(record.userId) || parts.some(part => !part || part === '.' || part === '..')) return undefined;
+      for (const root of attachmentRoots()) {
+        const requested = resolve(root, ...parts);
+        const target = ownedAttachmentTarget(record, requested, real(requested));
+        if (target) return target;
+      }
+      return undefined;
+    }
     const requested = base ? resolve(base, path) : (isAbsolute(path) ? resolve(path) : undefined);
     const canonical = requested ? real(requested) : undefined;
     if (!record.isScheduled && isSafeId(record.userId)) {
@@ -113,6 +149,8 @@ export function createFileFence({
       if (canonical) {
         const attachmentTarget = ownedAttachmentTarget(record, requested, canonical);
         if (attachmentTarget) return attachmentTarget;
+        const spill = spillTarget(record, requested, canonical);
+        if (spill) return spill;
       }
       // DSH also sends cwd-prefixed names for relative links in chat.
       const rel = !isAbsolute(path) ? path : base && under(base, requested) ? relative(base, requested) : '';
@@ -168,7 +206,7 @@ export function createFileFence({
 
   function searchExclusions(cwd) {
     const blocked = Object.values(environments).map(({ path }) => real(path) ?? path)
-      .concat(privateDirs.flatMap(dir => [dir, real(dir) ?? dir]));
+      .concat(privateDirs().flatMap(dir => [dir, real(dir) ?? dir]));
     const paths = [...new Set(blocked)].filter((path) => path !== cwd && under(cwd, path)).map((path) => {
       return '/' + relative(cwd, path).split(sep).map((part) => part.replace(/[\\*?\[\]{}!]/gu, '\\$&')).join('/');
     });

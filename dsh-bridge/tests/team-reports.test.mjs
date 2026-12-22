@@ -56,3 +56,25 @@ test('report links ignore invalid URLs and local bridge defaults', async () => {
     assert.deepEqual(reportHeaders('fixture', url), { 'x-wf-internal-token': 'fixture' })
   }
 })
+
+test('review tool binds sender, verifies fields and retries with the same key',async t=>{
+  const {registerReviewTool}=await import('../workfollow-team-reports.mjs')
+  const {MEMBER_CHAT_TOOLS,ADMIN_CHAT_TOOLS,PATROL_ALLOWED_TOOLS}=await import('../workfollow-authz.mjs')
+  const events=[{type:'turn/start'},{type:'user/message',data:{id:'msg',source:{kind:'user',principal:{id:'alice'}}}}]
+  const ctx={tools:{register:t=>t},get:()=>({observeSession:async()=>({events,[Symbol.dispose](){}})})}
+  const tool=registerReviewTool(ctx,{workfollowUrl:'http://localhost:8123',internalToken:'test'},()=> 'alice')
+  assert(MEMBER_CHAT_TOOLS.has(tool.name)&&ADMIN_CHAT_TOOLS.has(tool.name)&&!PATROL_ALLOWED_TOOLS.has(tool.name))
+  const exec={agent:{session:{id:'s'}},signal:new AbortController().signal}
+  const args={title:'评审',team_name:'A',summary:'ok',review_type:'DESIGN',findings:[]}
+  await assert.rejects(tool.execute(args,exec),/参数/)
+  args.doc_slug='abc'
+  t.mock.method(globalThis,'fetch',async(url,opts)=>{
+    assert(url.endsWith('/api/dsh/reviews/ingest'))
+    const body=JSON.parse(opts.body)
+    assert.equal(body.sender_id,'alice')
+    return Response.json({ok:true,idempotency_key:body.idempotency_key,url:'/reviews?run=r'})
+  })
+  assert.deepEqual(await tool.execute(args,exec),await tool.execute(args,exec))
+  events[1].data.source.principal.id='other'
+  await assert.rejects(tool.execute(args,exec),/当前对话/)
+})

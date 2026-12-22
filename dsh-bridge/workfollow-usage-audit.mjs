@@ -1,6 +1,7 @@
 import { knowledgeRoots, createTrace, cleanText, kbEvalPrompt, kbEvalTools, collectKbHealth } from './workfollow-kb-eval.mjs'
 import { appendFile, mkdir, readdir, unlink } from 'node:fs/promises'
 import { join, dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { createReadStream } from 'node:fs'
 import { createInterface } from 'node:readline'
 import { httpUrl, readJson, writePrivate } from './automation/config.mjs'
@@ -243,7 +244,17 @@ export async function auditWorker(name,args,signal) {
       !['never','always','findings_only'].includes(cfg.notify_policy)) throw new Error('审计投递配置错误')
   const home = resolve(process.env.DSH_HOME || dirname(path))
   const automation = process.env.WF_DSH_AUTOMATION_CONFIG || new URL('./automation/automation.json', import.meta.url)
-  const base = httpUrl(bridge.workfollow_api_url || readJson(automation, {}).workfollow_api_url ||
+  const autoCfg = readJson(automation, {})
+  const autoDir = automation instanceof URL ? dirname(fileURLToPath(automation)) : dirname(resolve(automation))
+  if (kb) {
+    cfg.stateDir = typeof autoCfg.state_dir === 'string' && autoCfg.state_dir.trim()
+      ? resolve(autoDir, autoCfg.state_dir.trim())
+      : join(home, '.automation-state')
+    cfg.home = home
+    cfg.bridge = bridge
+    cfg.configDir = dirname(path)
+  }
+  const base = httpUrl(bridge.workfollow_api_url || autoCfg.workfollow_api_url ||
     'http://127.0.0.1:8123', 'workfollow_api_url')
   async function post(endpoint,body) {
     const response = await fetch(base+'/api/dsh/reports/'+endpoint,{

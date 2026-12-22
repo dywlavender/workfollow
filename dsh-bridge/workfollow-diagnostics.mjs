@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import { clearInfraAlert, isInfraAlertMessage, recordInfraAlert } from './workfollow-kb-signals.mjs';
 
 export const DIAGNOSTIC_TOOLS = Object.freeze([
   'wf_diag_list_log_sources',
@@ -331,7 +332,13 @@ function runSubprocess({ command, args, cwd, env, stdinText, timeoutMs, signal }
   });
 }
 
-export function createDiagnosticsService({ configPath, configDir = dirname(resolve(configPath)), skillDirs = [], diagnostics = {} }) {
+export function createDiagnosticsService({
+  configPath,
+  configDir = dirname(resolve(configPath)),
+  skillDirs = [],
+  diagnostics = {},
+  automationStateDir = null,
+}) {
   const raw = isPlainRecord(diagnostics) ? diagnostics : {};
   const enabled = raw.enabled !== false;
   const pythonBin = typeof raw.python_bin === 'string' && raw.python_bin.trim()
@@ -442,6 +449,8 @@ export function createDiagnosticsService({ configPath, configDir = dirname(resol
     const fullArgs = [...pythonArgs, '-B', scriptPath, '--env', envFile, subcommand, ...cliArgs];
     const stdinText = stdinJson === undefined ? undefined : JSON.stringify(stdinJson);
 
+    const alertKey = `diag:${subcommand}:${scope?.envCode || 'default'}`;
+
     const runLocked = async (runSignal) => {
       const release = await semaphore.acquire(runSignal);
       try {
@@ -462,9 +471,30 @@ export function createDiagnosticsService({ configPath, configDir = dirname(resol
           } catch {
             throw new Error('只读诊断工具返回了非法的 JSON 数据');
           }
+          if (automationStateDir) {
+            try {
+              const sourceList = Array.isArray(parsed?.sources)
+                ? parsed.sources
+                : isPlainRecord(parsed?.sources)
+                  ? Object.values(parsed.sources)
+                  : [];
+              const sourceReasons = sourceList.map((s) => s?.reason).filter(Boolean).join('; ');
+              if (code === 1 && isInfraAlertMessage(sourceReasons)) {
+                recordInfraAlert(automationStateDir, { key: alertKey, category: 'diagnostics', target: `${subcommand} (${scope?.envCode || 'default'})`, reason: sourceReasons });
+              } else if (code === 0) {
+                clearInfraAlert(automationStateDir, alertKey);
+              }
+            } catch { /* ignore passive alert write */ }
+          }
           return code === 1 && isPlainRecord(parsed) ? { ...parsed, partial_failure: true } : parsed;
         }
-        throw new Error(sanitizeErrorMessage(stderr, code));
+        const errMessage = sanitizeErrorMessage(stderr, code);
+        if (automationStateDir && isInfraAlertMessage(`${stderr}\n${errMessage}`)) {
+          try {
+            recordInfraAlert(automationStateDir, { key: alertKey, category: 'diagnostics', target: `${subcommand} (${scope?.envCode || 'default'})`, reason: errMessage });
+          } catch { /* ignore passive alert write */ }
+        }
+        throw new Error(errMessage);
       } finally {
         release();
       }

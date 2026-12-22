@@ -4,6 +4,7 @@ import {
   IconBell,
   IconCalendar,
   IconChecklist,
+  IconClipboardCheck,
   IconFileText,
   IconHome,
   IconLink,
@@ -15,12 +16,14 @@ import { useRoute } from 'vue-router'
 
 import { preloadRoute } from '@/router'
 import { prefetchCalendarTodos, prefetchNotesList } from '@/services/prefetch'
+import { useWorkspaceStore } from '@/stores/workspace'
 import { useAuthStore } from '@/stores/auth'
 import { useDshAssistantStore } from '@/stores/dshAssistant'
 import { useRealtimeStore } from '@/stores/realtime'
 
 const route = useRoute()
 const auth = useAuthStore()
+const workspace = useWorkspaceStore()
 const dsh = useDshAssistantStore()
 const realtime = useRealtimeStore()
 const unreadCount = computed(() => realtime.unreadCount)
@@ -69,6 +72,9 @@ const railNavigation = computed((): RailItem[] => {
     { label: '常用', shortLabel: '常用', icon: IconLink, to: '/common' },
     { label: '通知', shortLabel: '通知', icon: IconBell, to: '/notifications', badge: 'unread' },
   ]
+  if (auth.user?.systemRole === 'ROOT' || workspace.teams.some(t => t.status === 'ACTIVE')) {
+    items.push({ label: '评审', shortLabel: '评审', icon: IconClipboardCheck, to: '/reviews' })
+  }
   if (dsh.status?.enabled) {
     items.push({ label: '代码助手', shortLabel: '助手', icon: IconMessageChatbot, to: '/assistant', badge: 'ai' })
   }
@@ -81,7 +87,7 @@ function isActive(target: string | { path: string; query?: Record<string, string
     if (route.path !== path) return false
     // A task view is represented by the query string; the rail entry should
     // stay active for today/week/inbox/month/completed alike.
-    if (path === '/todos') return true
+    if (path === '/todos' || path === '/reviews') return true
     if (hash) return route.hash === `#${hash}`
     return Object.keys(route.query).length === 0 && !route.hash
   }
@@ -98,6 +104,7 @@ function preloadTarget(target: string | { path: string; query?: Record<string, s
     : path === '/todos' ? 'todos'
     : path === '/calendar' ? 'calendar'
     : path === '/notes' ? 'notes'
+    : path === '/reviews' ? 'reviews'
     : path === '/common' ? 'common'
     : path === '/notifications' ? 'notifications'
     : null

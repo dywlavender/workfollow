@@ -341,3 +341,74 @@ def test_report_public_base_override_and_invalid_origin(unauthed_client, db, dsh
     headers = {**HEADERS, "X-WF-Report-Origin": "http://bridge.test"}
     results = unauthed_client.post(REPORT, json=PAYLOAD, headers=headers).json()["published"]
     assert all(item["knowledge_url"].startswith("https://portal.test/workfollow/notes?") for item in results)
+
+
+def test_review_ledger(client, db, review_teams, dsh_settings, user_id):
+    finding = dict(title="重试重复扣款", trigger="超时后重试", mechanism="未校验订单号", impact="重复扣款",
+                   location="src/A.java#pay:L10", severity="P0")
+    def publish(n, findings, **kw):
+        body = dict(PAYLOAD, idempotency_key=f"ledger-{n}", findings=findings, notify_members=False, **kw)
+        res = client.post(REPORT, headers=HEADERS, json=body)
+        assert res.status_code == 200, res.text
+    for n in [1, 2, 3, 3]:
+        publish(n, [dict(finding, location=f"src/A.java#pay:L{n}")], open_questions=[dict(title="范围", location="R1")])
+    path = "/api/reviews"
+    runs = client.get(path+"/runs?team_id=a").json()
+    assert runs["total"] == 3 and runs["items"][0]["persisted_issue_count"] == 1
+    key = runs["items"][0]["id"]
+    detail = client.get(path+"/runs/"+key).json()
+    assert detail["team_note_id"] and len(detail["history"]) == 3
+    assert client.post(path+"/runs/"+key+"/missed", json=finding).is_success
+    def defects(team):
+        return client.get(path+"/issues?item_kind=FINDING&team_id="+team).json()["items"]
+    a, b = defects("a")[0], defects("b")[0]
+    assert a["seen_rounds"] == 3
+    decision = path+"/issues/"+b["id"]+"/decision"
+    for state in ("REJECTED", "FALSE_POSITIVE"):
+        assert client.patch(decision, json=dict(status=state)).is_success
+        publish(state, [], changed_files=["src/A.java"])
+        assert defects("b")[0]["status"] == state
+    assert defects("a")[0]["status"] == "AUTO_FIXED"
+    stats = client.get(path+"/stats?days=30").json()
+    assert stats["all_total"] == 2 and stats["missed"] == 1 and stats["questions"] == 6
+    assert stats["effective_rate"] == stats["false_rate"] == .5
+    assert client.patch(path+"/issues/"+a["id"]+"/decision", json={"status":"ADOPTED"}).is_success
+    db.scalar(select(TeamMember).filter_by(team_id="b", user_id=user_id)).status = TeamMemberStatus.REMOVED
+    db.commit()
+    assert client.patch(decision, json=dict(status="ADOPTED")).status_code == 403
+    assert client.get(path+"/runs/"+b["first_run_id"]).status_code == 403
+    assert client.get(path+"/stats").json()["all_total"] == 1
+    db.get(User,user_id).system_role = SystemRole.ROOT
+    db.commit()
+    assert client.get(path+"/runs/"+b["first_run_id"]).is_success
+
+
+def test_design_review_chat(client, review_teams, dsh_settings, user_id):
+    data = dict(sender_id=user_id, team_name="团队 A", review_type="DESIGN", doc_slug="loan",
+                title="试算设计", summary="补充约束", findings=[], idempotency_key="review-1")
+    path = "/api/dsh/reviews/ingest"
+    assert client.post(path,json=data).status_code == 401
+    res = client.post(path,json=data,headers=HEADERS)
+    assert res.is_success and "/reviews?run=" in res.json()["url"]
+    assert client.post(path,json=data,headers=HEADERS).json() == res.json()
+    assert client.post(path,json=dict(data, team_name="团队 C"),headers=HEADERS).status_code == 403
+
+
+def test_ledger_legacy_and_polarity(client, review_teams, dsh_settings):
+    data = dict(PAYLOAD, team_ids=["a"], notify_members=False, changed_files=["A.py"])
+    def publish(**kwargs):
+        resp = client.post(REPORT, headers=HEADERS, json={**data, **kwargs})
+        assert resp.is_success, resp.text
+    publish()
+    assert client.get("/api/reviews/stats").json()["runs"] == 0
+    first = dict(title="支付错误", location="A.py#save:L1", trigger="status == 1",
+                 mechanism="订单未检查重复", impact="重复扣款")
+    publish(idempotency_key="round1", findings=[first, first, dict(first, trigger="status == 2"),
+            dict(first, impact="丢失扣款"), dict(first, mechanism="订单检查重复")])
+    publish(idempotency_key="round2", open_questions=[dict(title="确认范围", location="R1")])
+    stats = client.get("/api/reviews/stats").json()
+    assert stats["pending"] == 4 and stats["effective_rate"] is None
+    publish(idempotency_key="round3", findings=[])
+    publish(idempotency_key="round4", findings=[first])
+    stats = client.get("/api/reviews/stats").json()
+    assert stats["all_total"] == 4 and stats["pending"] == 1
