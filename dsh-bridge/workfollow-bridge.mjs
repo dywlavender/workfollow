@@ -23,7 +23,7 @@ import { createDiagnosticsService, registerDiagnosticsTools } from "./workfollow
 
 export const name = "workfollow-dsh-bridge";
 export const inject = ["webServer", "connection", "remoteAccess", "workspaceRegistry", "sessions", "agents"];
-const BRIDGE_VERSION = "0.1.26";
+const BRIDGE_VERSION = "0.1.27";
 const ADMIN_PERMISSION_VERSION = 2;
 
 const WORKFOLLOW_PRINCIPAL_KIND = "workfollow-user";
