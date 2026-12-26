@@ -1,4 +1,5 @@
 import { kbEvalTools } from '../workfollow-kb-eval.mjs'
+import { kbSyncTools, kbSyncWorker } from '../workfollow-notes-tools.mjs'
 import { auditTools, auditWorker } from '../workfollow-usage-audit.mjs'
 import {
   evaluateFollowupFixes,
@@ -469,6 +470,8 @@ if (isMain(import.meta.url) && process.send) {
     try {
       if (auditTools.has(name) || kbEvalTools.has(name)) {
         result = await auditWorker(name, args, controller.signal)
+      } else if (kbSyncTools.has(name)) {
+        result = await kbSyncWorker(name, args, controller.signal)
       } else {
         const config = loadPatrolConfig(name === 'wf_publish_patrol_report' && !args.run_id)
         const operation = name === 'wf_sync_and_diff' ? syncAndDiff : publishPatrolReport

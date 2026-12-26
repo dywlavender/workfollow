@@ -4,6 +4,7 @@ import { readJson, writeJson, validateGitBranch } from './automation/config.mjs'
 import { wfReportDraft, reminderPrompt } from './workfollow-schedule-history.mjs'
 import { auditPrompt, auditTools } from './workfollow-usage-audit.mjs'
 import { kbEvalPrompt, kbEvalTools } from './workfollow-kb-eval.mjs'
+import { kbSyncPrompt, kbSyncTools } from './workfollow-notes-tools.mjs'
 
 // Preset plugins and the bridge can be loaded from distinct module instances.
 export const runKey = Symbol.for('workfollow.scheduled-run')
@@ -23,6 +24,7 @@ export function planFor(prompt, config = {}) {
   const text = wfReportDraft(reminderPrompt(prompt)).text
   if (auditPrompt(prompt)) return { kind: 'audit', tools: auditTools }
   if (kbEvalPrompt(prompt)) return { kind: 'kb', tools: kbEvalTools }
+  if (kbSyncPrompt(prompt)) return { kind: 'kb_sync', tools: kbSyncTools }
   const review = /wf_sync_and_diff|代码评审|分支评审|增量评审|代码审查/u.test(text)
   if (review && /sync_only["']?\s*[:=]\s*true|仅同步|只同步/u.test(text) && !text.includes(publish)) return { kind: 'sync' }
   if (review || config.branches?.length) {
@@ -69,7 +71,7 @@ function attempt(plan, item, env, retry, cancel) {
         throw new Error('本轮已结束')
       }
       if (busy || stopped) throw new Error('当前步骤正在执行或已结束')
-      if (plan.tools ? !plan.tools.has(name) : auditTools.has(name) || kbEvalTools.has(name)) throw new Error('任务类型不匹配')
+      if (plan.tools ? !plan.tools.has(name) : auditTools.has(name) || kbEvalTools.has(name) || kbSyncTools.has(name)) throw new Error('任务类型不匹配')
       if (branch && (args.branch !== branch || args.env_code !== env)) throw new Error('仅处理本轮指定工作区和分支')
       if (plan.kind === 'sync' && (name !== sync || !args.sync_only)) throw new Error('此任务仅允许同步')
       if (name === sync && args.sync_only && ['review','report'].includes(plan.kind)) throw new Error('报告任务需要提取差异')

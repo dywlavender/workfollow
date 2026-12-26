@@ -3,13 +3,14 @@ import { auditTools } from "./workfollow-usage-audit.mjs";
 import { GIT_QUERY_TOOLS, GIT_USE_BRANCH } from "./workfollow-git-branch.mjs";
 import { TEAM_REPORT_TOOL } from "./workfollow-team-reports.mjs";
 import { DIAGNOSTIC_TOOLS } from "./workfollow-diagnostics.mjs";
+import { NOTE_QUERY_TOOLS, kbSyncTools } from "./workfollow-notes-tools.mjs";
 
 export const PATROL_ALLOWED_TOOLS = new Set([
-  "read", "skill", "todo_write", "wf_sync_and_diff", "wf_publish_patrol_report", ...auditTools, ...kbEvalTools, ...GIT_QUERY_TOOLS,
+  "read", "skill", "todo_write", "wf_sync_and_diff", "wf_publish_patrol_report", ...auditTools, ...kbEvalTools, ...kbSyncTools, ...GIT_QUERY_TOOLS,
 ]);
 export const MEMBER_CHAT_TOOLS = new Set([
   "read", "glob", "grep", "skill", "todo_write", "ask_user_question", "present",
-  ...GIT_QUERY_TOOLS, GIT_USE_BRANCH, ...DIAGNOSTIC_TOOLS,
+  ...GIT_QUERY_TOOLS, GIT_USE_BRANCH, ...DIAGNOSTIC_TOOLS, ...NOTE_QUERY_TOOLS,
   "wf_write_file", "wf_edit_file", "wf_save_user_file", TEAM_REPORT_TOOL, "wf_record_review",
 ]);
 export const TEAM_TOOLS = new Set([
@@ -30,7 +31,7 @@ export const ADMIN_BLOCKED_SESSION_TOOLS = new Set([
   "session_event_trace", "session_send_message",
 ]);
 export function isAdminToolAllowed(name) {
-  return typeof name === "string" && !auditTools.has(name) && !kbEvalTools.has(name) && !ADMIN_BLOCKED_SESSION_TOOLS.has(name);
+  return typeof name === "string" && !auditTools.has(name) && !kbEvalTools.has(name) && !kbSyncTools.has(name) && !ADMIN_BLOCKED_SESSION_TOOLS.has(name);
 }
 
 export const GLOBAL_USER_ACTIONS = Object.freeze([

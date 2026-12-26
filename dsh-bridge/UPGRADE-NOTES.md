@@ -4,6 +4,13 @@
 
 ---
 
+## 0.1.39 个人/团队笔记实时检索与团队知识库定时吸收提案
+
+同时更新 WorkFollow 与 DSH 桥接（无数据库迁移；建议同步更新知识底座 `knowledge-build` Skill）。
+
+- **日常对话按权限实时查笔记**：后端新增 `/api/dsh/notes/{search,list,read}`（[dsh_notes.py](../backend/app/api/routes/dsh_notes.py)），支持 TipTap JSON 转轻量 Markdown、补齐个人笔记 `tags` 进 FTS5 索引，并默认排除历史 AI 评审报告；DSH 桥接为成员日常对话注册 `wf_search_notes`、`wf_list_notes`、`wf_read_note`（[workfollow-notes-tools.mjs](workfollow-notes-tools.mjs)），严格按当前登录人权限隔离且明确「目标分支源码 > Git 知识底座 > 团队知识库 > 个人笔记」优先级。自动代码评审不挂载笔记工具，防止草稿污染。
+- **团队知识库 → Git 知识底座定时吸收提案（方案 A）**：后端新增 `/api/dsh/notes/team-updates`，桥接新增管理员专用定时任务工具 `wf_collect_team_kb_updates` / `wf_publish_kb_sync_proposal`（提示词以 `【知识吸收】` 开头，自动按内容哈希增量去重，同时汇总团队知识库更新与近期不采纳背景约定，核验源码后将更新建议投递至 ROOT 个人笔记「知识底座更新建议」目录，详配见 [README.md](README.md)）。
+
 ## 0.1.38 修复多应用工作区查看代码片段找不到仓库的问题
 
 更新 DSH 桥接（可选同步更新 WorkFollow 以支持前序遗留问题双轮提交回溯，无数据库迁移）。

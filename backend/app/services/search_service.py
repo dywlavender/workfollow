@@ -104,6 +104,7 @@ def _search_sql(source: SearchSource, use_fts: bool) -> str:
             (
                 sd.title LIKE :pattern
                 OR sd.body LIKE :pattern
+                OR sd.tags_text LIKE :pattern
             )
         """
         select_rank = (
@@ -211,7 +212,7 @@ def _query_source(
         "pattern": f"%{query}%",
         "prefix_pattern": f"{query}%",
         "match_query": _literal_match_query(query),
-        "personal_match_query": f"{{title body}} : {_literal_match_query(query)}",
+        "personal_match_query": f"{{title body tags_text}} : {_literal_match_query(query)}",
         "mark_open": _MARK_OPEN,
         "mark_close": _MARK_CLOSE,
     }

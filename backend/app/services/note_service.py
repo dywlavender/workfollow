@@ -58,6 +58,135 @@ def content_to_plain_text(content_json: Mapping[str, object] | None) -> str:
     return "\n".join(line for line in lines if line).strip()
 
 
+def content_to_markdown(content_json: Mapping[str, object] | None) -> str:
+    """Render a TipTap ProseMirror JSON document into clean, LLM-friendly Markdown."""
+
+    if not content_json:
+        return ""
+
+    def render_inline(nodes: object) -> str:
+        if not isinstance(nodes, list):
+            return ""
+        parts: list[str] = []
+        for node in nodes:
+            if not isinstance(node, Mapping):
+                continue
+            ntype = node.get("type")
+            if ntype == "text":
+                text_val = str(node.get("text") or "")
+                marks = node.get("marks")
+                if isinstance(marks, list):
+                    for mark in marks:
+                        if not isinstance(mark, Mapping):
+                            continue
+                        mtype = mark.get("type")
+                        if mtype == "code":
+                            text_val = f"`{text_val}`"
+                        elif mtype == "bold":
+                            text_val = f"**{text_val}**"
+                        elif mtype == "italic":
+                            text_val = f"*{text_val}*"
+                        elif mtype == "link":
+                            href = (mark.get("attrs") or {}).get("href") if isinstance(mark.get("attrs"), Mapping) else ""
+                            if href:
+                                text_val = f"[{text_val}]({href})"
+                parts.append(text_val)
+            elif ntype == "hardBreak":
+                parts.append("\n")
+            elif ntype in {"image", "attachment", "fileAttachment"}:
+                attrs = node.get("attrs") if isinstance(node.get("attrs"), Mapping) else {}
+                label = attrs.get("alt") or attrs.get("title") or attrs.get("fileName") or attrs.get("name") or ntype
+                parts.append(f"[附件: {label}]")
+            else:
+                parts.append(render_inline(node.get("content")))
+        return "".join(parts)
+
+    def render_cell(cell: Mapping[str, object]) -> str:
+        children = cell.get("content")
+        if not isinstance(children, list):
+            return ""
+        pieces = [render_inline(child.get("content")).strip() for child in children if isinstance(child, Mapping)]
+        return " ".join(p for p in pieces if p).replace("|", "\\|").replace("\n", " ")
+
+    def render_blocks(nodes: object, indent: str = "") -> list[str]:
+        if not isinstance(nodes, list):
+            return []
+        blocks: list[str] = []
+        for node in nodes:
+            if not isinstance(node, Mapping):
+                continue
+            ntype = node.get("type")
+            attrs = node.get("attrs") if isinstance(node.get("attrs"), Mapping) else {}
+            children = node.get("content")
+            if ntype == "heading":
+                level = max(1, min(6, int(attrs.get("level") or 2)))
+                text_val = render_inline(children).strip()
+                if text_val:
+                    blocks.append(f"{indent}{'#' * level} {text_val}")
+            elif ntype == "paragraph":
+                text_val = render_inline(children).strip()
+                if text_val:
+                    blocks.append(f"{indent}{text_val}")
+            elif ntype == "codeBlock":
+                lang = str(attrs.get("language") or "").strip()
+                raw_code = render_inline(children)
+                blocks.append(f"{indent}```{lang}\n{raw_code}\n{indent}```")
+            elif ntype == "blockquote":
+                inner = render_blocks(children, "")
+                if inner:
+                    quoted = "\n".join(f"{indent}> {line}" for block in inner for line in block.splitlines())
+                    blocks.append(quoted)
+            elif ntype == "horizontalRule":
+                blocks.append(f"{indent}---")
+            elif ntype in {"bulletList", "orderedList", "taskList"}:
+                lines: list[str] = []
+                if isinstance(children, list):
+                    for idx, item in enumerate(children, start=1):
+                        if not isinstance(item, Mapping):
+                            continue
+                        item_attrs = item.get("attrs") if isinstance(item.get("attrs"), Mapping) else {}
+                        if ntype == "orderedList":
+                            prefix = f"{idx}. "
+                        elif ntype == "taskList":
+                            prefix = "- [x] " if item_attrs.get("checked") else "- [ ] "
+                        else:
+                            prefix = "- "
+                        item_blocks = render_blocks(item.get("content"), "")
+                        if item_blocks:
+                            first_lines = item_blocks[0].splitlines()
+                            lines.append(f"{indent}{prefix}{first_lines[0]}")
+                            for extra in first_lines[1:]:
+                                lines.append(f"{indent}  {extra}")
+                            for sub in item_blocks[1:]:
+                                for sub_line in sub.splitlines():
+                                    lines.append(f"{indent}  {sub_line}")
+                if lines:
+                    blocks.append("\n".join(lines))
+            elif ntype == "table":
+                rows_md: list[str] = []
+                if isinstance(children, list):
+                    for r_idx, row in enumerate(children):
+                        if not isinstance(row, Mapping):
+                            continue
+                        cells = row.get("content")
+                        if not isinstance(cells, list) or not cells:
+                            continue
+                        rendered = [render_cell(c) for c in cells if isinstance(c, Mapping)]
+                        rows_md.append("| " + " | ".join(rendered) + " |")
+                        if r_idx == 0:
+                            rows_md.append("| " + " | ".join("---" for _ in rendered) + " |")
+                if rows_md:
+                    blocks.append("\n".join(f"{indent}{line}" for line in rows_md))
+            elif ntype in {"image", "attachment", "fileAttachment"}:
+                label = attrs.get("alt") or attrs.get("title") or attrs.get("fileName") or attrs.get("name") or ntype
+                blocks.append(f"{indent}[附件: {label}]")
+            elif isinstance(children, list):
+                blocks.extend(render_blocks(children, indent))
+        return blocks
+
+    return "\n\n".join(render_blocks(content_json.get("content"))).strip()
+
+
 def get_folder_or_404(db: Session, folder_id: str, owner_id: str | None = None) -> Folder:
     statement = select(Folder).where(Folder.id == folder_id)
     if owner_id is not None:

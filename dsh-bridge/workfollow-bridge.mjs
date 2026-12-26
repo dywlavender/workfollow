@@ -21,11 +21,12 @@ import { createConcurrencyPools } from "./workfollow-concurrency.mjs";
 import { createUsageAudit } from "./workfollow-usage-audit.mjs";
 import { createGitBranchService, registerGitBranchTools } from "./workfollow-git-branch.mjs";
 import { registerTeamReportTool, registerReviewTool } from "./workfollow-team-reports.mjs";
+import { registerNoteTools } from "./workfollow-notes-tools.mjs";
 import { createDiagnosticsService, registerDiagnosticsTools } from "./workfollow-diagnostics.mjs";
 
 export const name = "workfollow-dsh-bridge";
 export const inject = ["webServer", "connection", "remoteAccess", "workspaceRegistry", "sessions", "agents"];
-const BRIDGE_VERSION = "0.1.38";
+const BRIDGE_VERSION = "0.1.39";
 const ADMIN_PERMISSION_VERSION = 2;
 
 const WORKFOLLOW_PRINCIPAL_KIND = "workfollow-user";
@@ -645,6 +646,7 @@ export async function apply(ctx) {
     };
     toolCtx.effect(() => registerTeamReportTool(toolCtx, cfg, senderFor));
     toolCtx.effect(() => registerReviewTool(toolCtx, cfg, senderFor));
+    toolCtx.effect(() => registerNoteTools(toolCtx, cfg, senderFor));
     toolCtx.effect(() => registerUserFileTool(toolCtx, userFiles, (id) => owners.get(id), userWorkspaces));
     toolCtx.effect(() => registerUserWorkspaceTools(toolCtx, userWorkspaces, (id) => owners.get(id)));
     toolCtx.effect(() => registerGitBranchTools(toolCtx, gitBranches, (exec) => {
