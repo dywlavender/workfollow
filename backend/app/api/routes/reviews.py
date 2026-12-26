@@ -7,6 +7,7 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import func, or_, select, text
+from sqlalchemy.orm import aliased
 
 from app.api.routes.dsh_proxy import _build_bridge_headers, _upstream_http_url, resolve_access
 from app.api.routes.dsh_reports import (
@@ -34,6 +35,7 @@ REASON_LABELS: dict[str, str] = {
     "OTHER": "其他原因",
 }
 CONVENTION_REASONS = ("FRAMEWORK_GUARD", "INTERNAL_STANDARD", "PROJECT_CONTEXT")
+DEFAULT_REVIEW_DAYS = 30
 
 router = APIRouter(tags=["reviews"])
 
@@ -132,23 +134,25 @@ def issues_in(run_ids):
     return select(Issue).where(Issue.id.in_(select(Occurrence.issue_id).where(Occurrence.run_id.in_(run_ids))))
 
 
+def pending_findings_in(run_ids):
+    return (
+        select(Issue).select_from(Issue).join(Occurrence, Occurrence.issue_id == Issue.id)
+        .where(Occurrence.run_id.in_(run_ids), Issue.item_kind == "FINDING", Issue.status == "PENDING")
+    )
+
+
+def pending_review_topic_ids(run_ids):
+    return pending_findings_in(run_ids).with_only_columns(Issue.topic_id).distinct()
+
+
+def count_pending_topics(db, run_ids):
+    return db.scalar(select(func.count()).select_from(pending_review_topic_ids(run_ids).subquery()))
+
+
 @router.get("/reviews/pending-runs/count")
-def pending_runs_count(user: CurrentUser, db: DbSession):
-    available = [t.id for t in db.scalars(teams(user))]
-    if not available:
-        return {"count": 0}
-    count = db.scalar(
-        select(func.count(func.distinct(Occurrence.run_id)))
-        .select_from(Occurrence)
-        .join(Issue, Issue.id == Occurrence.issue_id)
-        .join(Run, Run.id == Occurrence.run_id)
-        .where(
-            Run.team_id.in_(available),
-            Issue.item_kind == "FINDING",
-            Issue.status == "PENDING",
-        )
-    ) or 0
-    return {"count": int(count)}
+def pending_topics_count(user: CurrentUser, db: DbSession):
+    _, run_ids, _, _ = filters(user, db, days=DEFAULT_REVIEW_DAYS)
+    return {"count": count_pending_topics(db, run_ids)}
 
 
 @router.get("/reviews/stats")
@@ -167,7 +171,7 @@ def stats(db: DbSession, scope: Scope):
         if row.id:
             bucket[row.id] = unique[row.id] = row
     rows = list(unique.values())
-    return dict(teams=available, runs=count, topics=topics, **metrics(rows),
+    return dict(teams=available, runs=count, topics=topics, pending_topics=count_pending_topics(db, ids), **metrics(rows),
                 weekly=[dict(label=k, **metrics(list(v.values()))) for k, v in sorted(weekly.items())],
                 categories=breakdown([i for i in rows if i.item_kind == "FINDING"], lambda i: i.category))
 
@@ -183,9 +187,12 @@ def paginate(db, query, page, size):
 
 
 @router.get("/reviews/runs")
-def runs(db: DbSession, scope: Scope, page: Page = 1, size: Size = 20):
-    query = (select(Run, Topic).join(Topic).where(Run.id.in_(scope[1]))
-             .order_by(Run.created_at.desc(), Run.round_no.desc()))
+def runs(db: DbSession, scope: Scope, page: Page = 1, size: Size = 20, pending_only: bool = False):
+    run_ids = scope[1]
+    if pending_only:
+        run_ids = pending_findings_in(run_ids).with_only_columns(Occurrence.run_id).distinct()
+    query = (select(Run, Topic).join(Topic).where(Run.id.in_(run_ids))
+             .order_by(Run.created_at.desc(), Run.round_no.desc(), Run.id))
     total, rows = paginate(db, query, page, size)
     groups = defaultdict(list)
     for key, issue in db.execute(select(Occurrence.run_id, Issue).join(Issue, Issue.id == Occurrence.issue_id)
@@ -231,12 +238,12 @@ def issues(db: DbSession, scope: Scope, status: str = "", category: str = "", it
 
 
 @router.get("/reviews/topics")
-def topics(db: DbSession, scope: Scope, page: Page = 1, size: Size = 20):
+def topics(db: DbSession, scope: Scope, page: Page = 1, size: Size = 20, pending_only: bool = False):
     _, run_ids, _, _ = scope
-    scoped_runs = db.execute(
-        select(Run, Topic).join(Topic).where(Run.id.in_(run_ids))
-        .order_by(Run.created_at.desc(), Run.round_no.desc())
-    ).all()
+    query = select(Run, Topic).join(Topic).where(Run.id.in_(run_ids))
+    if pending_only:
+        query = query.where(Topic.id.in_(pending_review_topic_ids(run_ids)))
+    scoped_runs = db.execute(query.order_by(Run.created_at.desc(), Run.round_no.desc(), Run.id)).all()
     grouped: dict[str, dict] = {}
     for run, topic in scoped_runs:
         entry = grouped.get(topic.id)
@@ -251,7 +258,7 @@ def topics(db: DbSession, scope: Scope, page: Page = 1, size: Size = 20):
 
     topic_issues: dict[str, list[Issue]] = defaultdict(list)
     if page_topic_ids:
-        for issue in db.scalars(select(Issue).where(Issue.topic_id.in_(page_topic_ids))):
+        for issue in db.scalars(issues_in(run_ids).where(Issue.topic_id.in_(page_topic_ids))):
             topic_issues[issue.topic_id].append(issue)
 
     items = []
@@ -312,9 +319,10 @@ def detail(run_id: str, user: CurrentUser, db: DbSession):
     items = db.execute(select(Issue, Occurrence.status_in_run).join(Occurrence, Occurrence.issue_id == Issue.id)
                        .where(Occurrence.run_id == run.id).order_by(Issue.severity, Issue.id)).all()
     seen_ids = {i.id for i, _ in items}
+    first_run = aliased(Run)
     carried_query = (
-        select(Issue)
-        .where(Issue.topic_id == run.topic_id, Issue.status == "PENDING")
+        select(Issue).join(first_run, first_run.id == Issue.first_run_id)
+        .where(Issue.topic_id == run.topic_id, Issue.status == "PENDING", first_run.round_no < run.round_no)
         .order_by(Issue.severity, Issue.id)
     )
     if seen_ids:
@@ -408,6 +416,7 @@ class Decision(BaseModel):
     status: Literal["ADOPTED", "REJECTED", "FALSE_POSITIVE"]
     decision_reason: DecisionReason | None = None
     decision_note: str | None = Field(None, max_length=300)
+    expected_status: Literal["PENDING"] | None = None
 
 
 def audit(db, user, issue, action, data):
@@ -422,12 +431,14 @@ def audit(db, user, issue, action, data):
 def decide(issue_id: str, payload: Decision, user: CurrentUser, db: DbSession):
     begin_write(db)
     issue = accessible(db, user, Issue, issue_id, True)
+    if payload.expected_status and issue.status != payload.expected_status:
+        raise HTTPException(409, "此问题已处理")
     before = dict(status=issue.status, reason=issue.decision_reason, note=issue.decision_note, actor=issue.decided_by)
     issue.status = payload.status
     issue.decision_note = payload.decision_note
     issue.decision_reason = payload.decision_reason if payload.status in ("REJECTED", "FALSE_POSITIVE") else None
     issue.decided_by, issue.decided_at = user.id, local_now()
-    return audit(db, user, issue, "REVIEW_DECIDED", dict(before=before, **payload.model_dump()))
+    return audit(db, user, issue, "REVIEW_DECIDED", dict(before=before, **payload.model_dump(exclude={"expected_status"})))
 
 
 def _build_conventions_markdown(candidates: list[dict]) -> str:

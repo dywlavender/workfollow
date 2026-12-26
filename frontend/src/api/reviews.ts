@@ -1,5 +1,7 @@
 import { api } from '@/services/api'
 
+export const DEFAULT_REVIEW_DAYS = 30
+
 export interface Metrics {
   all_total: number
   pending: number
@@ -13,6 +15,7 @@ export interface Metrics {
 }
 export interface Stats extends Metrics {
   runs: number
+  pending_topics: number
   topics: number
   teams: Record<string, string>
   weekly: (Metrics & { label: string })[]
@@ -146,7 +149,7 @@ interface List<T> {
 }
 const get = async <T>(path: string, params: object = {}) => (await api.get<T>('/reviews/' + path, { params })).data
 export const ledger = {
-  pendingRunsCount: async () => (await get<{ count: number }>('pending-runs/count')).count,
+  pendingTopicsCount: async () => (await get<{ count: number }>('pending-runs/count')).count,
   stats: (params: object) => get<Stats>('stats', params),
   topics: (params: object) => get<List<TopicSummary>>('topics', params),
   runs: (params: object) => get<List<Run>>('runs', params),
@@ -154,11 +157,18 @@ export const ledger = {
   detail: (id: string) => get<Detail>('runs/' + encodeURIComponent(id)),
   issueCode: (id: string, params: { run_id?: string; context?: number } = {}) =>
     get<CodeSnippet>('issues/' + encodeURIComponent(id) + '/code', params),
-  decide: (id: string, status: string, decision_note: string, decision_reason?: DecisionReason | null) =>
+  decide: (
+    id: string,
+    status: string,
+    decision_note: string,
+    decision_reason?: DecisionReason | null,
+    expectedStatus?: 'PENDING',
+  ) =>
     api.patch('/reviews/issues/' + id + '/decision', {
       status,
       decision_note,
       ...(decision_reason ? { decision_reason } : {}),
+      ...(expectedStatus ? { expected_status: expectedStatus } : {}),
     }),
   missed: (id: string, data: object) => api.post('/reviews/runs/' + id + '/missed', data),
   conventions: (params: object) => get<ConventionsData>('conventions', params),

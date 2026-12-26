@@ -58,7 +58,7 @@ export const useRealtimeStore = defineStore('realtime', {
   state: () => ({
     status: 'idle' as RealtimeStatus,
     unreadCount: 0,
-    pendingReviewRunsCount: 0,
+    pendingReviewTopicsCount: 0,
     reconnectGeneration: 0,
     lastTaskChange: null as TaskChangedEvent | null,
     lastNoteChange: null as NoteChangedEvent | null,
@@ -73,9 +73,9 @@ export const useRealtimeStore = defineStore('realtime', {
         // The last known count is more useful than clearing the badge while offline.
       }
     },
-    async refreshPendingReviewRunsCount() {
+    async refreshPendingReviewTopicsCount() {
       try {
-        this.pendingReviewRunsCount = Math.max(0, await ledger.pendingRunsCount())
+        this.pendingReviewTopicsCount = Math.max(0, await ledger.pendingTopicsCount())
       } catch {
         // Keep last known count on transient errors.
       }
@@ -91,7 +91,7 @@ export const useRealtimeStore = defineStore('realtime', {
         this.status = 'open'
         if (wasOffline) this.reconnectGeneration += 1
         void this.refreshUnreadCount()
-        void this.refreshPendingReviewRunsCount()
+        void this.refreshPendingReviewTopicsCount()
       })
       source.addEventListener('error', () => {
         if (source) this.status = 'reconnecting'

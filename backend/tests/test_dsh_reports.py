@@ -1,3 +1,4 @@
+from datetime import timedelta
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -9,8 +10,10 @@ from app.models.audit import AuditLog
 from app.models.auth import SystemRole, User, UserStatus
 from app.models.dsh_grant import DshTeamEnvironmentGrant
 from app.models.notification import ExternalNotificationDelivery, Notification, NotificationType
+from app.models.review_ledger import ReviewRun
 from app.models.team import Team, TeamMember, TeamMemberRole, TeamMemberStatus, TeamStatus
 from app.models.team_note import TeamNote, TeamNoteCategory, TeamNoteVersion
+from app.models.todo import local_now
 from app.services import external_notification_service, notification_dispatcher
 
 
@@ -649,6 +652,8 @@ def test_review_topics_carried_pending_conventions_and_code_snippet(
     detail = client.get(f"/api/reviews/runs/{topic['latest_run_id']}").json()
     assert len(detail["items"]) == 1 and detail["items"][0]["title"] == "金额未判空"
     assert len(detail["carried_pending"]) == 1 and detail["carried_pending"][0]["title"] == "未重复验签"
+    first_round = client.get(f"/api/reviews/runs/{topic['rounds'][1]['id']}").json()
+    assert first_round["carried_pending"] == []
 
     issue_a_id = detail["carried_pending"][0]["id"]
     issue_b_id = detail["items"][0]["id"]
@@ -716,7 +721,7 @@ def test_review_topics_carried_pending_conventions_and_code_snippet(
     assert pub.json()["ok"] is True and pub.json()["path"].startswith("/notes?view=knowledge")
 
 
-def test_pending_review_runs_count_counts_runs_not_issues(client, review_teams, dsh_settings):
+def test_pending_review_topic_count_updates_when_all_findings_are_decided(client, review_teams, dsh_settings):
     dsh_settings.dsh_environments = ["MASTER"]
     assert client.get("/api/reviews/pending-runs/count").json() == {"count": 0}
 
@@ -737,7 +742,6 @@ def test_pending_review_runs_count_counts_runs_not_issues(client, review_teams, 
         )],
     ))
     assert res.status_code == 200, res.text
-    # 1 run with 2 pending findings must count as 1 pending review record, not 2 issues.
     assert client.get("/api/reviews/pending-runs/count").json() == {"count": 1}
 
     issues = client.get("/api/reviews/issues?team_id=a&status=PENDING").json()["items"]
@@ -746,3 +750,58 @@ def test_pending_review_runs_count_counts_runs_not_issues(client, review_teams, 
     assert client.get("/api/reviews/pending-runs/count").json() == {"count": 1}
     assert client.patch(f"/api/reviews/issues/{issues[1]['id']}/decision", json={"status": "REJECTED", "decision_note": ""}).status_code == 200
     assert client.get("/api/reviews/pending-runs/count").json() == {"count": 0}
+
+
+def test_review_pending_filter_preserves_rounds_and_paginates(client, db, review_teams):
+    finding = dict(
+        title="金额未判空", location="RateSvc.java#calc:L30", severity="P1", category="正确性",
+        trigger="金额为空", mechanism="直接使用金额", impact="计算失败",
+    )
+
+    def submit(branch, suffix, findings=(), open_questions=(), team="a"):
+        response = client.post("/api/reviews/runs", params={"team_id": team}, json=dict(
+            title=branch, summary="评审验收", review_type="CODE", env_code="SITA", branch=branch,
+            idempotency_key=f"{team}-{branch}-{suffix}", findings=list(findings), open_questions=list(open_questions),
+        ))
+        assert response.status_code == 200, response.text
+        return response.json()["run_id"]
+
+    older = submit("feature-weekly", "first", [finding])
+    repeated = submit("feature-weekly", "second", [finding])
+    latest = submit("feature-weekly", "third")
+    another = submit("feature-daily", "first", [finding])
+    submit("feature-question", "first", open_questions=[dict(title="核对金额规则", location="RateSvc.java:L30")])
+    submit("feature-other-team", "first", [finding], team="b")
+    historical = submit("feature-historical", "first", [finding])
+    db.get(ReviewRun, historical).created_at = local_now() - timedelta(days=60)
+    db.commit()
+
+    stats = client.get("/api/reviews/stats", params={"team_id": "a", "days": 30}).json()
+    assert (stats["runs"], stats["pending_topics"], stats["pending"]) == (5, 2, 2)
+    assert client.get("/api/reviews/pending-runs/count").json() == {"count": 3}
+    assert client.get("/api/reviews/stats?days=30").json()["pending_topics"] == 3
+    assert client.get("/api/reviews/topics?days=30&pending_only=true").json()["total"] == 3
+    assert client.get("/api/reviews/stats").json()["pending_topics"] == 4
+
+    params = {"team_id": "a", "days": 30, "pending_only": "true", "size": 1}
+    for endpoint, id_field, expected in [
+        ("runs", "id", {older, repeated, another}),
+        ("topics", "latest_run_id", {latest, another}),
+    ]:
+        pages = [client.get(f"/api/reviews/{endpoint}", params={**params, "page": page}).json()
+                 for page in range(1, len(expected) + 2)]
+        assert all(p["total"] == len(expected) for p in pages)
+        items = [item for p in pages for item in p["items"]]
+        assert {i[id_field] for i in items} == expected
+        assert pages[-1]["items"] == []
+        if endpoint == "topics":
+            grouped = next(i for i in items if i[id_field] == latest)
+            assert [r["id"] for r in grouped["rounds"]] == [latest, repeated, older]
+
+    issue = client.get(f"/api/reviews/runs/{older}").json()["items"][0]
+    decision_url = f"/api/reviews/issues/{issue['id']}/decision"
+    assert client.patch(decision_url, json={"status": "ADOPTED", "expected_status": "PENDING"}).status_code == 200
+    assert client.patch(decision_url, json={"status": "FALSE_POSITIVE", "expected_status": "PENDING"}).status_code == 409
+    assert client.get(f"/api/reviews/runs/{older}").json()["items"][0]["status"] == "ADOPTED"
+    assert client.get("/api/reviews/topics", params=params).json()["total"] == 1
+    assert client.get("/api/reviews/stats", params={"team_id": "a", "days": 30}).json()["pending_topics"] == 1

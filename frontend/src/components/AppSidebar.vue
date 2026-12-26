@@ -27,7 +27,7 @@ const workspace = useWorkspaceStore()
 const dsh = useDshAssistantStore()
 const realtime = useRealtimeStore()
 const unreadCount = computed(() => realtime.unreadCount)
-const pendingReviewRunsCount = computed(() => realtime.pendingReviewRunsCount)
+const pendingReviewTopicsCount = computed(() => realtime.pendingReviewTopicsCount)
 const showReviewsNav = computed(() => (
   auth.user?.systemRole === 'ROOT' || workspace.teams.some(t => t.status === 'ACTIVE')
 ))
@@ -53,8 +53,8 @@ const aiSlots = computed(() => {
 let reviewPollTimer: number | undefined
 
 function refreshReviewBadge() {
-  if (showReviewsNav.value) void realtime.refreshPendingReviewRunsCount()
-  else realtime.pendingReviewRunsCount = 0
+  if (showReviewsNav.value) void realtime.refreshPendingReviewTopicsCount()
+  else realtime.pendingReviewTopicsCount = 0
 }
 
 watch(showReviewsNav, () => {
@@ -135,8 +135,8 @@ function itemAriaLabel(item: RailItem): string {
   if (item.badge === 'unread' && unreadCount.value) {
     return `${item.label}，${unreadCount.value} 条未读`
   }
-  if (item.badge === 'reviews' && pendingReviewRunsCount.value) {
-    return `${item.label}，${pendingReviewRunsCount.value} 条待处理评审记录`
+  if (item.badge === 'reviews' && pendingReviewTopicsCount.value) {
+    return `${item.label}，${pendingReviewTopicsCount.value} 个待处理主题`
   }
   if (item.badge === 'ai' && aiAvailability.value) {
     return `${item.label}，${aiAvailability.value.tooltip}`
@@ -168,7 +168,7 @@ function itemAriaLabel(item: RailItem): string {
         <component :is="item.icon" :size="19" :stroke-width="1.8" aria-hidden="true" />
         <span class="rail-label" aria-hidden="true">{{ item.shortLabel }}</span>
         <span v-if="item.badge === 'unread' && unreadCount" class="rail-badge" aria-hidden="true">{{ unreadCount > 99 ? '99+' : unreadCount }}</span>
-        <span v-else-if="item.badge === 'reviews' && pendingReviewRunsCount" class="rail-badge" aria-hidden="true">{{ pendingReviewRunsCount > 99 ? '99+' : pendingReviewRunsCount }}</span>
+        <span v-else-if="item.badge === 'reviews' && pendingReviewTopicsCount" class="rail-badge" aria-hidden="true">{{ pendingReviewTopicsCount }}</span>
         <span
           v-else-if="item.badge === 'ai' && aiAvailability"
           class="rail-ai-pill"
