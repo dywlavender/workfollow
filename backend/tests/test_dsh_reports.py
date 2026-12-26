@@ -805,3 +805,15 @@ def test_review_pending_filter_preserves_rounds_and_paginates(client, db, review
     assert client.get(f"/api/reviews/runs/{older}").json()["items"][0]["status"] == "ADOPTED"
     assert client.get("/api/reviews/topics", params=params).json()["total"] == 1
     assert client.get("/api/reviews/stats", params={"team_id": "a", "days": 30}).json()["pending_topics"] == 1
+
+    # Resetting a decided item back to PENDING restores pending counts and clears decision attribution.
+    assert client.patch(decision_url, json={"status": "PENDING", "expected_status": "REJECTED"}).status_code == 409
+    reset_res = client.patch(decision_url, json={"status": "PENDING", "expected_status": "ADOPTED", "decision_note": ""})
+    assert reset_res.status_code == 200, reset_res.text
+    reset_issue = reset_res.json()
+    assert reset_issue["status"] == "PENDING"
+    assert reset_issue["decision_reason"] is None
+    assert reset_issue["decided_by"] is None
+    assert reset_issue["decided_at"] is None
+    assert client.get("/api/reviews/topics", params=params).json()["total"] == 2
+    assert client.get("/api/reviews/stats", params={"team_id": "a", "days": 30}).json()["pending_topics"] == 2

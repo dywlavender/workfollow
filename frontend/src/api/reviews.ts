@@ -162,7 +162,7 @@ export const ledger = {
     status: string,
     decision_note: string,
     decision_reason?: DecisionReason | null,
-    expectedStatus?: 'PENDING',
+    expectedStatus?: 'PENDING' | 'ADOPTED' | 'REJECTED' | 'FALSE_POSITIVE',
   ) =>
     api.patch('/reviews/issues/' + id + '/decision', {
       status,

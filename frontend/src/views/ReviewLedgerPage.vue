@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive, ref, shallowRef, watch } from 'vue'
+import { computed, h, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { IconCheck, IconChevronRight, IconHelpCircle, IconRefresh, IconSearch } from '@tabler/icons-vue'
 import { NButton, NInput, NModal, NPagination, NSelect, NSwitch, NTooltip, useMessage } from 'naive-ui'
@@ -20,7 +20,37 @@ const router = useRouter()
 const route = useRoute()
 const message = useMessage()
 const realtime = useRealtimeStore()
-const filters = reactive({ team_id: '', review_type: '', days: DEFAULT_REVIEW_DAYS, q: '' })
+const PREFS_KEY = 'workfollow.reviews.prefs.v1'
+interface ReviewPrefs {
+  team_id?: string
+  days?: number
+  runsView?: 'grouped' | 'flat'
+}
+function readReviewPrefs(): ReviewPrefs {
+  try {
+    const raw = localStorage.getItem(PREFS_KEY)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+function writeReviewPrefs(prefs: ReviewPrefs) {
+  try {
+    localStorage.setItem(PREFS_KEY, JSON.stringify(prefs))
+  } catch {
+    // Ignore storage quota or private mode errors.
+  }
+}
+
+const savedPrefs = readReviewPrefs()
+const initialDays = typeof savedPrefs.days === 'number' && [0, 7, 30, 90].includes(savedPrefs.days)
+  ? savedPrefs.days
+  : DEFAULT_REVIEW_DAYS
+let pendingSavedTeamId: string | null = typeof savedPrefs.team_id === 'string' && savedPrefs.team_id ? savedPrefs.team_id : null
+
+const filters = reactive({ team_id: '', review_type: '', days: initialDays, q: '' })
 const searchInput = ref('')
 let searchTimer: ReturnType<typeof setTimeout> | undefined
 watch(searchInput, (val) => {
@@ -36,7 +66,7 @@ const topicName = ref('')
 const pageSize = ref(20)
 const pageSizeOptions = [10, 20, 50, 100]
 const tab = ref<'runs' | 'issues' | 'analytics'>('runs')
-const runsView = ref<'grouped' | 'flat'>('grouped')
+const runsView = ref<'grouped' | 'flat'>(savedPrefs.runsView === 'flat' ? 'flat' : 'grouped')
 const pendingOnly = ref(true)
 const expandedTopics = ref<Record<string, boolean>>({})
 const stats = ref<Stats>()
@@ -233,6 +263,14 @@ async function refresh(requestedPage = page.value) {
     if (tab.value === 'analytics') {
       const [data, conv] = await Promise.all([ledger.stats({ ...filters }), ledger.conventions({ ...filters })])
       if (n !== version) return
+      if (pendingSavedTeamId !== null) {
+        const savedTeam = pendingSavedTeamId
+        pendingSavedTeamId = null
+        if (savedTeam && savedTeam in data.teams && !filters.team_id) {
+          filters.team_id = savedTeam
+          return
+        }
+      }
       stats.value = data
       conventions.value = conv
       const teamIds = Object.keys(data.teams)
@@ -242,6 +280,14 @@ async function refresh(requestedPage = page.value) {
     } else {
       const [data, list] = await Promise.all([ledger.stats({ ...filters }), fetchReviewPage(requestedPage)])
       if (n !== version) return
+      if (pendingSavedTeamId !== null) {
+        const savedTeam = pendingSavedTeamId
+        pendingSavedTeamId = null
+        if (savedTeam && savedTeam in data.teams && !filters.team_id) {
+          filters.team_id = savedTeam
+          return
+        }
+      }
       const lastPage = Math.max(1, Math.ceil(list.total / pageSize.value))
       const actualPage = Math.min(requestedPage, lastPage)
       const nextList = actualPage === requestedPage ? list : await fetchReviewPage(actualPage)
@@ -283,6 +329,7 @@ function applyRouteQuery() {
 
   syncingRoute = true
   try {
+    if (teamId || topicId) pendingSavedTeamId = null
     filters.team_id = teamId
     filters.review_type = reviewType === 'CODE' || reviewType === 'DESIGN' ? reviewType : ''
     if (daysRaw && [0, 7, 30, 90].includes(Number(daysRaw))) {
@@ -344,6 +391,13 @@ watch(
   { flush: 'sync' },
 )
 watch(
+  [() => filters.team_id, () => filters.days, runsView],
+  ([team_id, days, view]) => {
+    if (syncingRoute || pendingSavedTeamId !== null) return
+    writeReviewPrefs({ team_id, days, runsView: view })
+  },
+)
+watch(
   [filters, tab, runsView, pendingOnly, query, pageSize],
   () => {
     removedReviewOffset.value = undefined
@@ -378,6 +432,9 @@ const showOtherIssues = ref(false)
 const onlyPendingInDrawer = ref(true)
 const showJudged = ref(false)
 const modalBody = ref<HTMLElement>()
+const hasDistinctRoundBranches = computed(() =>
+  Boolean(detail.value?.history.some((r) => showBranchTag(detail.value?.title || '', r.branch))),
+)
 const currentPending = computed(() => detail.value?.items.filter((i) => i.status === 'PENDING').length ?? 0)
 const earlierPending = computed(() => detail.value?.carried_pending?.length ?? 0)
 
@@ -474,6 +531,18 @@ async function stepReview(direction: -1 | 1) {
     navigating.value = false
   }
 }
+
+function handleModalKeydown(event: KeyboardEvent) {
+  if (!runId.value || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return
+  if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
+  const target = event.target as HTMLElement | null
+  if (target && (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) || target.isContentEditable)) return
+  if (document.querySelector('.n-base-select-menu')) return
+  event.preventDefault()
+  void stepReview(event.key === 'ArrowLeft' ? -1 : 1)
+}
+onMounted(() => window.addEventListener('keydown', handleModalKeydown))
+onBeforeUnmount(() => window.removeEventListener('keydown', handleModalKeydown))
 
 const GENERIC_ROOT_DIRS = new Set([
   'src',
@@ -769,19 +838,69 @@ watch([runId, focusedIssueId], () => {
   modalBody.value?.scrollTo({ top: 0 })
 })
 
+async function undoDecision(
+  issueId: string,
+  prevNote: string,
+  expectedStatus?: 'ADOPTED' | 'REJECTED' | 'FALSE_POSITIVE',
+) {
+  if (busy.value) return
+  busy.value = true
+  savingIssueId.value = issueId
+  try {
+    await ledger.decide(issueId, 'PENDING', prevNote, null, expectedStatus)
+    message.success('已恢复为待处理')
+    await Promise.all([runId.value ? loadDetail() : undefined, refresh()])
+  } catch (err: any) {
+    if (err?.response?.status === 409) {
+      await Promise.all([runId.value ? loadDetail() : undefined, refresh()])
+      message.warning('此问题状态已变化')
+    } else {
+      const detailMsg = err?.response?.data?.detail
+      message.error(typeof detailMsg === 'string' && detailMsg ? detailMsg : '恢复待处理失败')
+    }
+  } finally {
+    busy.value = false
+    savingIssueId.value = ''
+  }
+}
+
 async function save(item?: Issue, status = '', reason: DecisionReason | null = null, quick = false) {
   const targetRun = detail.value?.id
   if (busy.value || (!item && !targetRun) || (quick && item?.status !== 'PENDING')) return false
   busy.value = true
   savingIssueId.value = item?.id ?? ''
+  const prevNote = item ? notes.value[item.id] ?? item.decision_note ?? '' : ''
   try {
     if (item) {
-      await ledger.decide(item.id, status, notes.value[item.id] ?? item.decision_note ?? '', reason, quick ? 'PENDING' : undefined)
+      await ledger.decide(item.id, status, prevNote, reason, quick ? 'PENDING' : undefined)
     } else if (targetRun) {
       await ledger.missed(targetRun, { ...draft })
       Object.assign(draft, { title: '', location: '', mechanism_text: '', suggestion_text: '' })
     }
-    message.success(quick ? '已采纳' : item ? '裁决已记录' : '已补充漏检')
+    if (quick && item) {
+      const toast = message.success(
+        () =>
+          h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: 'var(--space-2)' } }, [
+            '已采纳',
+            h(
+              NButton,
+              {
+                text: true,
+                type: 'primary',
+                size: 'small',
+                onClick: () => {
+                  toast.destroy()
+                  void undoDecision(item.id, prevNote, 'ADOPTED')
+                },
+              },
+              () => '撤销',
+            ),
+          ]),
+        { duration: 5000, closable: true },
+      )
+    } else {
+      message.success(item ? '裁决已记录' : '已补充漏检')
+    }
     await Promise.all([runId.value ? loadDetail() : undefined, refresh()])
     return true
   } catch (err: any) {
@@ -797,6 +916,16 @@ async function save(item?: Issue, status = '', reason: DecisionReason | null = n
     busy.value = false
     savingIssueId.value = ''
   }
+}
+
+function drilldownCategory(category: { label: string; pending: number }) {
+  query.category = category.label
+  query.item_kind = 'FINDING'
+  query.topic_id = ''
+  query.branch = ''
+  topicName.value = ''
+  query.status = category.pending ? 'PENDING' : ''
+  tab.value = 'issues'
 }
 
 function showTopic(target: { title: string; topic_id: string }) {
@@ -958,9 +1087,9 @@ function exportStats(s: Stats) {
                 <tr>
                   <th class="time-column">时间</th>
                   <th class="theme-column">主题</th>
-                  <th>开发</th>
-                  <th>轮次</th>
-                  <th>状态</th>
+                  <th class="author-column">开发</th>
+                  <th class="round-column">轮次</th>
+                  <th class="status-column">状态</th>
                   <th class="row-cue"></th>
                 </tr>
               </thead>
@@ -981,8 +1110,8 @@ function exportStats(s: Stats) {
                         </span>
                       </div>
                     </td>
-                    <td :title="t.authors?.join('、') || ''">{{ formatAuthors(t.authors) }}</td>
-                    <td>
+                    <td class="author-column" :title="t.authors?.join('、') || ''">{{ formatAuthors(t.authors) }}</td>
+                    <td class="round-column">
                       <NButton
                         v-if="t.rounds.length > 1"
                         text
@@ -995,7 +1124,7 @@ function exportStats(s: Stats) {
                       </NButton>
                       <span v-else>#{{ t.latest_round_no }}</span>
                     </td>
-                    <td>
+                    <td class="status-column">
                       <div class="review-status">
                         <template v-if="t.pending">
                           <span class="status-pending"><span class="status-dot" aria-hidden="true"></span>{{ t.pending }} 待处理</span>
@@ -1025,7 +1154,7 @@ function exportStats(s: Stats) {
                         <span v-if="r.summary" class="subrow-summary" :title="r.summary">{{ r.summary }}</span>
                       </div>
                     </td>
-                    <td class="muted" :title="runIssueSummary(r)">{{ runIssueSummary(r, true) }}</td>
+                    <td class="round-column muted" :title="runIssueSummary(r)">{{ runIssueSummary(r, true) }}</td>
                     <td colspan="2" class="round-action">
                       <NButton text type="primary" :aria-label="`查看 ${t.title} 第 ${r.round_no} 轮`" @click.stop="open(r.id)">查看该轮 ›</NButton>
                     </td>
@@ -1033,15 +1162,15 @@ function exportStats(s: Stats) {
                 </template>
               </tbody>
             </table>
-            <table v-else class="review-table">
+            <table v-else class="review-table review-table--flat">
               <thead>
                 <tr>
                   <th class="time-column">时间</th>
                   <th class="theme-column">主题</th>
-                  <th>开发</th>
-                  <th>轮次</th>
-                  <th>本轮问题</th>
-                  <th>状态</th>
+                  <th class="author-column">开发</th>
+                  <th class="round-column">轮次</th>
+                  <th class="summary-column">本轮问题</th>
+                  <th class="status-column">状态</th>
                   <th class="row-cue"></th>
                 </tr>
               </thead>
@@ -1061,10 +1190,10 @@ function exportStats(s: Stats) {
                       </span>
                     </div>
                   </td>
-                  <td :title="r.authors?.join('、') || ''">{{ formatAuthors(r.authors) }}</td>
-                  <td>#{{ r.round_no }}</td>
-                  <td class="muted">{{ runIssueSummary(r) }}</td>
-                  <td>
+                  <td class="author-column" :title="r.authors?.join('、') || ''">{{ formatAuthors(r.authors) }}</td>
+                  <td class="round-column">#{{ r.round_no }}</td>
+                  <td class="summary-column muted" :title="runIssueSummary(r)">{{ runIssueSummary(r) }}</td>
+                  <td class="status-column">
                     <div class="review-status">
                       <template v-if="r.pending">
                         <span class="status-pending"><span class="status-dot" aria-hidden="true"></span>{{ r.pending }} 待处理</span>
@@ -1101,7 +1230,7 @@ function exportStats(s: Stats) {
               <thead>
                 <tr>
                   <th>团队 / 主题</th>
-                  <th>责任开发</th>
+                  <th class="author-column">责任开发</th>
                   <th>问题</th>
                   <th>类别</th>
                   <th>出现轮数</th>
@@ -1112,7 +1241,7 @@ function exportStats(s: Stats) {
               <tbody>
                 <tr v-for="i in issues" :key="i.id">
                   <td>{{ stats.teams[i.team_id] }} · {{ i.topic_title }}</td>
-                  <td :title="i.author_email || ''">{{ i.author_name || '—' }}</td>
+                  <td class="author-column" :title="i.author_email || i.author_name || ''">{{ i.author_name || '—' }}</td>
                   <td class="issue-title">
                     <div class="issue-table-title">
                       <span class="sev-badge" :class="`sev-${i.severity.toLowerCase()}`">{{ i.severity }}</span>
@@ -1257,11 +1386,24 @@ function exportStats(s: Stats) {
                       <th>待处理</th>
                       <th>采纳率</th>
                       <th>误报率</th>
+                      <th class="row-cue"></th>
                     </tr>
                   </thead>
                   <tbody>
-                    <tr v-for="c in stats.categories" :key="c.label">
-                      <td>{{ c.label }}</td>
+                    <tr
+                      v-for="c in stats.categories"
+                      :key="c.label"
+                      class="review-row"
+                      @click="drilldownCategory(c)"
+                    >
+                      <td>
+                        <button
+                          type="button"
+                          class="category-link"
+                          :aria-label="`查看 ${c.label} 类别问题`"
+                          @click.stop="drilldownCategory(c)"
+                        >{{ c.label }}</button>
+                      </td>
                       <td>{{ c.all_total }}</td>
                       <td>{{ c.pending }}</td>
                       <td v-for="rate in series" :key="rate">
@@ -1272,6 +1414,7 @@ function exportStats(s: Stats) {
                           <span>{{ pct(c[rate]) }}</span>
                         </span>
                       </td>
+                      <td class="row-cue"><IconChevronRight :size="15" aria-hidden="true" /></td>
                     </tr>
                   </tbody>
                 </table>
@@ -1365,12 +1508,16 @@ function exportStats(s: Stats) {
           <div class="detail-hero-title">
             <h2>{{ detail.title }}</h2>
             <span>{{ stats?.teams[detail.team_id] }}</span>
+            <span v-if="detail.history.length <= 1" class="detail-round-tag">#{{ detail.round_no }}</span>
             <span v-if="showBranchTag(detail.title, detail.branch)" :title="detail.branch || undefined">{{ detail.branch }}</span>
           </div>
           <div class="detail-hero-controls">
             <NSelect
+              v-if="detail.history.length > 1"
               size="small"
               aria-label="评审轮次"
+              class="round-select"
+              :class="{ 'has-branch': hasDistinctRoundBranches }"
               :value="detail.id"
               :options="
                 detail.history.map((r) => ({
@@ -1607,15 +1754,23 @@ function exportStats(s: Stats) {
                         @click="startDecision(i, s)"
                       >{{ actionLabels[s] }}</button>
                     </div>
-                    <button
-                      v-if="!pendingDecision[i.id]"
-                      type="button"
-                      class="text-action note-toggle"
-                      :aria-expanded="isNoteOpen(i)"
-                      @click="toggleNote(i)"
-                    >
-                      {{ isNoteOpen(i) ? '收起备注' : '+ 备注' }}
-                    </button>
+                    <div v-if="!pendingDecision[i.id]" class="issue-decision-meta">
+                      <button
+                        v-if="i.status === 'ADOPTED' || i.status === 'REJECTED' || i.status === 'FALSE_POSITIVE'"
+                        type="button"
+                        class="text-action note-toggle"
+                        :disabled="busy"
+                        @click="undoDecision(i.id, notes[i.id] ?? i.decision_note ?? '', i.status)"
+                      >恢复待处理</button>
+                      <button
+                        type="button"
+                        class="text-action note-toggle"
+                        :aria-expanded="isNoteOpen(i)"
+                        @click="toggleNote(i)"
+                      >
+                        {{ isNoteOpen(i) ? '收起备注' : '+ 备注' }}
+                      </button>
+                    </div>
                   </div>
                   <div v-if="pendingDecision[i.id]" class="reason-picker">
                     <div class="reason-picker-label">归因（选填）</div>
@@ -1672,12 +1827,18 @@ function exportStats(s: Stats) {
             </template>
           </div>
           <div class="row drawer-navigation">
-            <NButton :disabled="busy || navigating || loading || !detail || previousOffset < 0" @click="stepReview(-1)">← 上一条</NButton>
             <NButton
-              type="primary" ghost
+              title="上一条评审（快捷键 ←）"
+              :disabled="busy || navigating || loading || !detail || previousOffset < 0"
+              @click="stepReview(-1)"
+            >← 上一条</NButton>
+            <NButton
+              type="primary"
+              :ghost="currentPending > 0"
+              title="下一条评审（快捷键 →）"
               :disabled="busy || navigating || loading || !detail || nextOffset >= navigationTotal"
               @click="stepReview(1)"
-            >下一条 →</NButton>
+            >{{ currentPending === 0 && stats?.pending ? '下一条待处理 →' : '下一条 →' }}</NButton>
           </div>
         </div>
       </template>
@@ -1853,13 +2014,48 @@ th:last-child,
 td:last-child {
   padding-right: 0;
 }
+.review-table {
+  table-layout: fixed;
+}
 .review-table .theme-column {
-  width: 44%;
-  min-width: 178px;
+  width: auto;
+  min-width: 180px;
 }
 .time-column {
-  width: 110px;
+  width: 104px;
   color: var(--color-text-secondary);
+}
+.author-column {
+  width: 108px;
+  max-width: 124px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.round-column {
+  width: 68px;
+}
+.summary-column {
+  width: 148px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.status-column {
+  width: 176px;
+}
+.category-link {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.category-link:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+.review-row:hover .category-link {
+  color: var(--color-accent);
 }
 .review-row {
   cursor: pointer;
@@ -1885,7 +2081,7 @@ td:last-child {
   justify-items: start;
   gap: 2px;
   min-width: 0;
-  max-width: min(40vw, 500px);
+  max-width: 100%;
 }
 .topic-link,
 .topic-context {
@@ -1958,7 +2154,8 @@ td:last-child {
   display: flex;
   align-items: center;
   gap: var(--space-3);
-  max-width: min(47vw, 572px);
+  min-width: 0;
+  max-width: 100%;
 }
 .subrow-summary {
   overflow: hidden;
@@ -2230,8 +2427,15 @@ td:last-child {
   line-height: var(--line-height-snug);
   overflow-wrap: anywhere;
 }
-.detail-hero-controls .n-select {
-  width: 154px;
+.detail-round-tag {
+  font-family: var(--type-family-code);
+  color: var(--color-text-secondary);
+}
+.detail-hero-controls .round-select {
+  width: 98px;
+}
+.detail-hero-controls .round-select.has-branch {
+  width: 148px;
 }
 .detail-hero-controls .n-button,
 .detail-report-link {
@@ -2379,9 +2583,14 @@ td:last-child {
   white-space: pre-wrap;
 }
 .issue-field-row.is-suggestion {
-  border-left: 2px solid var(--color-border-subtle);
+  margin-left: calc(-1 * var(--space-2) - 2px);
+  border-left: 2px solid var(--color-accent-soft-hover);
   padding-left: var(--space-2);
   margin-top: var(--space-1);
+}
+.issue-field-row.is-suggestion dt {
+  color: var(--color-text-primary);
+  font-weight: var(--font-weight-medium);
 }
 .analysis-toggle {
   font-size: var(--font-size-label);
@@ -2394,11 +2603,15 @@ td:last-child {
   gap: var(--space-2);
 }
 .issue-decision-bar,
-.issue-decision-btns {
+.issue-decision-btns,
+.issue-decision-meta {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: var(--space-2);
+}
+.issue-decision-meta {
+  gap: var(--space-3);
 }
 .issue-decision-bar {
   justify-content: space-between;
@@ -2547,6 +2760,31 @@ td:last-child {
 }
 
 @media (max-width: 950px) {
+  .ledger {
+    padding-inline: var(--space-4);
+  }
+  th,
+  td {
+    padding: var(--space-2);
+  }
+  .time-column {
+    width: 88px;
+  }
+  .author-column {
+    width: 76px;
+  }
+  .round-column {
+    width: 56px;
+  }
+  .summary-column {
+    width: 108px;
+  }
+  .status-column {
+    width: 136px;
+  }
+  .progress-detail {
+    display: none;
+  }
   .charts {
     grid-template-columns: minmax(0, 1fr);
   }

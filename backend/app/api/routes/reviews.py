@@ -413,10 +413,10 @@ async def issue_code(
 
 
 class Decision(BaseModel):
-    status: Literal["ADOPTED", "REJECTED", "FALSE_POSITIVE"]
+    status: Literal["PENDING", "ADOPTED", "REJECTED", "FALSE_POSITIVE"]
     decision_reason: DecisionReason | None = None
     decision_note: str | None = Field(None, max_length=300)
-    expected_status: Literal["PENDING"] | None = None
+    expected_status: Literal["PENDING", "ADOPTED", "REJECTED", "FALSE_POSITIVE"] | None = None
 
 
 def audit(db, user, issue, action, data):
@@ -432,12 +432,19 @@ def decide(issue_id: str, payload: Decision, user: CurrentUser, db: DbSession):
     begin_write(db)
     issue = accessible(db, user, Issue, issue_id, True)
     if payload.expected_status and issue.status != payload.expected_status:
-        raise HTTPException(409, "此问题已处理")
+        raise HTTPException(409, "此问题状态已变化，请刷新后重试")
     before = dict(status=issue.status, reason=issue.decision_reason, note=issue.decision_note, actor=issue.decided_by)
     issue.status = payload.status
-    issue.decision_note = payload.decision_note
-    issue.decision_reason = payload.decision_reason if payload.status in ("REJECTED", "FALSE_POSITIVE") else None
-    issue.decided_by, issue.decided_at = user.id, local_now()
+    if payload.status == "PENDING":
+        if payload.decision_note is not None:
+            issue.decision_note = payload.decision_note
+        issue.decision_reason = None
+        issue.decided_by = None
+        issue.decided_at = None
+    else:
+        issue.decision_note = payload.decision_note
+        issue.decision_reason = payload.decision_reason if payload.status in ("REJECTED", "FALSE_POSITIVE") else None
+        issue.decided_by, issue.decided_at = user.id, local_now()
     return audit(db, user, issue, "REVIEW_DECIDED", dict(before=before, **payload.model_dump(exclude={"expected_status"})))
 
 
