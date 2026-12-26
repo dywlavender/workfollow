@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted } from 'vue'
+import { computed, onMounted, onUnmounted, watch } from 'vue'
 import {
   IconBell,
   IconCalendar,
@@ -27,6 +27,10 @@ const workspace = useWorkspaceStore()
 const dsh = useDshAssistantStore()
 const realtime = useRealtimeStore()
 const unreadCount = computed(() => realtime.unreadCount)
+const pendingReviewRunsCount = computed(() => realtime.pendingReviewRunsCount)
+const showReviewsNav = computed(() => (
+  auth.user?.systemRole === 'ROOT' || workspace.teams.some(t => t.status === 'ACTIVE')
+))
 const aiAvailability = computed(() => dsh.availability)
 const aiPeople = computed(() => {
   const seen = new Set<string>()
@@ -46,12 +50,26 @@ const aiSlots = computed(() => {
   return Array.from({ length: info.maxConcurrent }, (_, idx) => idx < info.running)
 })
 
+let reviewPollTimer: number | undefined
+
+function refreshReviewBadge() {
+  if (showReviewsNav.value) void realtime.refreshPendingReviewRunsCount()
+  else realtime.pendingReviewRunsCount = 0
+}
+
+watch(showReviewsNav, () => {
+  refreshReviewBadge()
+})
+
 onMounted(() => {
   void realtime.refreshUnreadCount()
+  refreshReviewBadge()
+  reviewPollTimer = window.setInterval(refreshReviewBadge, 30_000)
   dsh.startPolling(5000)
 })
 
 onUnmounted(() => {
+  if (reviewPollTimer !== undefined) window.clearInterval(reviewPollTimer)
   dsh.stopPolling()
 })
 
@@ -60,7 +78,7 @@ interface RailItem {
   shortLabel: string
   icon: unknown
   to: string | { path: string; query?: Record<string, string | undefined> }
-  badge?: 'unread' | 'ai'
+  badge?: 'unread' | 'reviews' | 'ai'
 }
 
 const railNavigation = computed((): RailItem[] => {
@@ -72,8 +90,8 @@ const railNavigation = computed((): RailItem[] => {
     { label: '常用', shortLabel: '常用', icon: IconLink, to: '/common' },
     { label: '通知', shortLabel: '通知', icon: IconBell, to: '/notifications', badge: 'unread' },
   ]
-  if (auth.user?.systemRole === 'ROOT' || workspace.teams.some(t => t.status === 'ACTIVE')) {
-    items.push({ label: '评审', shortLabel: '评审', icon: IconClipboardCheck, to: '/reviews' })
+  if (showReviewsNav.value) {
+    items.push({ label: '评审', shortLabel: '评审', icon: IconClipboardCheck, to: '/reviews', badge: 'reviews' })
   }
   if (dsh.status?.enabled) {
     items.push({ label: '代码助手', shortLabel: '助手', icon: IconMessageChatbot, to: '/assistant', badge: 'ai' })
@@ -117,6 +135,9 @@ function itemAriaLabel(item: RailItem): string {
   if (item.badge === 'unread' && unreadCount.value) {
     return `${item.label}，${unreadCount.value} 条未读`
   }
+  if (item.badge === 'reviews' && pendingReviewRunsCount.value) {
+    return `${item.label}，${pendingReviewRunsCount.value} 条待处理评审记录`
+  }
   if (item.badge === 'ai' && aiAvailability.value) {
     return `${item.label}，${aiAvailability.value.tooltip}`
   }
@@ -147,6 +168,7 @@ function itemAriaLabel(item: RailItem): string {
         <component :is="item.icon" :size="19" :stroke-width="1.8" aria-hidden="true" />
         <span class="rail-label" aria-hidden="true">{{ item.shortLabel }}</span>
         <span v-if="item.badge === 'unread' && unreadCount" class="rail-badge" aria-hidden="true">{{ unreadCount > 99 ? '99+' : unreadCount }}</span>
+        <span v-else-if="item.badge === 'reviews' && pendingReviewRunsCount" class="rail-badge" aria-hidden="true">{{ pendingReviewRunsCount > 99 ? '99+' : pendingReviewRunsCount }}</span>
         <span
           v-else-if="item.badge === 'ai' && aiAvailability"
           class="rail-ai-pill"

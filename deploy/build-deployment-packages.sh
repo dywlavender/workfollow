@@ -84,7 +84,7 @@ const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 
 const bridgeDir = process.argv[2];
-for (const batFile of ['start-dsh.bat', 'stop-dsh.bat']) {
+for (const batFile of ['start-dsh.bat', 'stop-dsh.bat', 'automation/run-pr-watch.bat']) {
   const batch = readFileSync(join(bridgeDir, batFile));
   if (!isAscii(batch)) {
     console.error(`${batFile} 必须使用纯 ASCII 编码`);
@@ -245,8 +245,8 @@ copy_dsh_bridge() {
     automation/README.md automation/automation.example.json \
     automation/config.mjs automation/git-auth-helper.mjs automation/sync-repos.mjs \
     automation/review-material.mjs automation/dsh-client.mjs automation/nightly-review.mjs \
-    automation/patrol.mjs automation/report-delivery.mjs \
-    automation/run-sync.bat automation/run-nightly-review.bat automation/install-tasks.ps1 \
+    automation/patrol.mjs automation/pr-watcher.mjs automation/report-delivery.mjs \
+    automation/run-sync.bat automation/run-nightly-review.bat automation/run-pr-watch.bat automation/install-tasks.ps1 \
     | tar -C "$target" -xf -
 }
 

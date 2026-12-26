@@ -82,3 +82,24 @@ CLI 也可在 `auto_discover.review_branches` 设定 `["SITA","UAT"]`，一次�
 每个环境和分支分别记录微服务的评审进度。首次评审从近 24 小时开始，随后只评审尚未发布的提交。`--force` 可重新评审近期窗口，同一分支的同一批提交仍会去重。Git 差异达到配置的字节上限时，会注明截断。
 
 `.automation-state` 保存同步状态、评审批次、待发报告、Markdown 副本和按天日志。发布失败或缺少接收团队时，下一次评审会尝试补发原报告，至少一个团队确认接收后才更新已评审进度。原生任务和 CLI 共用同步锁，遇到占用时最多等待两分钟。
+
+## PR 自动监测与评审（纯 Git，零平台 API）
+
+如果 Git 平台暴露了 `refs/pull/<id>/head` 与 `refs/pull/<id>/MERGE`（Gitee / GitHub / Gitea 风格），可在 `automation.json` 中启用 `pr_review`：
+
+```json
+"pr_review": {
+  "enabled": true,
+  "interval_minutes": 10,
+  "max_units_per_tick": 3,
+  "notify_policy": "issues_only",
+  "category_name": "PR代码评审",
+  "target_branches": [],
+  "envs": []
+}
+```
+
+- **零空转成本**：`dsh-bridge` 启动后每 10 分钟在独立子进程执行 `git ls-remote`，仅在发现新 PR 或 PR 推送了新的 `head` 提交时才唤起 DSH 评审（`MERGE` 重算不会误触发）。
+- **首次建基线**：首次运行会把仓库已有历史 PR 记录为基线跳过，只评审之后新开或更新的 PR。
+- **多仓库按故事分组**：同一 `DEV-<故事编号>` 跨多个微服务的 PR 会自动合并为一次联合评审；不同故事严格拆开逐个评审、独立入账到 WorkFollow 对应 `DEV-xxx` 台账主题，默认仅发现问题时通知团队。
+- **手动预览与排障**：可在 `automation` 目录执行 `.\run-pr-watch.bat --env MASTER --dry-run` 预览待审队列。

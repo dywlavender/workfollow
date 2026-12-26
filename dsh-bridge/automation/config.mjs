@@ -323,6 +323,15 @@ export function loadConfig(path = DEFAULT_CONFIG) {
   if (!Array.isArray(ignoreGlobs) || ignoreGlobs.some((glob) => typeof glob !== 'string' || !glob)) {
     throw new Error('review.ignore_globs 必须是 Git glob 列表')
   }
+  const prRaw = raw.pr_review ?? {}
+  const prNotifyPolicy = prRaw.notify_policy ?? 'issues_only'
+  if (!['always', 'issues_only', 'never'].includes(prNotifyPolicy)) {
+    throw new Error('pr_review.notify_policy 仅支持 always、issues_only、never')
+  }
+  const prTargetBranches = prRaw.target_branches ?? []
+  if (!Array.isArray(prTargetBranches)) throw new Error('pr_review.target_branches 必须是分支名列表')
+  const prEnvs = prRaw.envs ?? []
+  if (!Array.isArray(prEnvs)) throw new Error('pr_review.envs 必须是环境码列表')
   return {
     targets,
     stateDir,
@@ -341,6 +350,15 @@ export function loadConfig(path = DEFAULT_CONFIG) {
       categoryName: requiredText(review.category_name ?? '每日代码评审', 'review.category_name'),
       reviewerId: requiredText(review.reviewer_user_id ?? 'system-code-review', 'review.reviewer_user_id'),
       preferredModel: typeof review.preferred_model === 'string' ? review.preferred_model.trim() : '',
+    },
+    prReview: {
+      enabled: prRaw.enabled === true,
+      intervalMinutes: positiveInteger(prRaw.interval_minutes, 10, 'pr_review.interval_minutes'),
+      maxUnitsPerTick: positiveInteger(prRaw.max_units_per_tick, 3, 'pr_review.max_units_per_tick'),
+      notifyPolicy: prNotifyPolicy,
+      categoryName: requiredText(prRaw.category_name ?? 'PR代码评审', 'pr_review.category_name'),
+      targetBranches: [...new Set(prTargetBranches.map(validateGitBranch))],
+      envs: [...new Set(prEnvs.map((e) => requiredText(e, 'pr_review.envs')))],
     },
   }
 }

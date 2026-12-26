@@ -2436,7 +2436,14 @@ html[data-atmosphere="on"] .collab-native-footer {
   --pane-top: 20px;
   --pane-bottom: 56px;
   --pane-topbar-h: 36px;
-  --pane-hairline: color-mix(in srgb, var(--color-border-subtle) 55%, transparent);
+  --pane-hairline: color-mix(in srgb, var(--color-border) 55%, transparent);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  font-feature-settings: "kern" 1, "liga" 1;
+}
+
+.editor-column .resizable-image-stage img {
+  border-radius: var(--radius-md);
 }
 
 /* ---- Topbar: borderless, whisper-quiet, subtle brighten on hover ---- */
@@ -2473,7 +2480,7 @@ html[data-atmosphere="on"] .collab-native-footer {
 @media (hover: hover) {
   .editor-column .note-native-topbar-right .note-native-icon-btn,
   .editor-column .note-native-history-nav {
-    opacity: .52;
+    opacity: .75;
     transition: opacity var(--motion-duration-fast) var(--motion-ease),
       background-color var(--motion-duration-instant) var(--motion-ease),
       color var(--motion-duration-instant) var(--motion-ease);
@@ -2572,6 +2579,37 @@ html[data-atmosphere="on"] .collab-native-footer {
   opacity: .6;
 }
 
+.editor-toolbar.is-native-toolbar .editor-font-size select {
+  width: 68px;
+  height: 24px;
+  padding: 0 18px 0 6px;
+  border-radius: var(--radius-sm);
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-caption);
+}
+
+.editor-toolbar.is-native-toolbar .editor-font-size select:hover {
+  background-color: var(--color-bg-hover);
+  color: var(--color-text-primary);
+}
+
+.note-native-popover-item.is-h1 { font-size: var(--font-size-title); font-weight: var(--font-weight-bold); }
+.note-native-popover-item.is-h2 { font-size: var(--font-size-title-sm); font-weight: var(--font-weight-bold); }
+.note-native-popover-item.is-h3 { font-size: var(--font-size-body); font-weight: var(--font-weight-semibold); }
+.note-native-popover-item.is-h4 { font-size: var(--font-size-body-sm); font-weight: var(--font-weight-semibold); }
+
+.selection-menu button.active {
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+}
+
+.selection-menu-sep {
+  width: 1px;
+  height: 14px;
+  margin: 0 3px;
+  background: var(--color-border-subtle);
+}
+
 /* ---- Canvas: identical, focused reading rhythm ---- */
 .note-native-canvas,
 .collab-native-canvas {
@@ -2606,8 +2644,8 @@ html[data-atmosphere="on"] .collab-native-footer {
   margin: 0 0 8px;
   font-size: var(--font-size-display-sm);
   font-weight: var(--font-weight-bold);
-  line-height: 1.25;
-  letter-spacing: -0.025em;
+  line-height: 1.3;
+  letter-spacing: var(--tracking-tight);
 }
 
 /* Meta row directly under title — clean whitespace, no extra divider */
@@ -2674,7 +2712,7 @@ html[data-atmosphere="on"] .collab-native-footer {
   margin-top: 28px;
   padding-top: 10px;
   border-top: 1px solid var(--pane-hairline);
-  opacity: .68;
+  opacity: .85;
   transition: opacity var(--motion-duration-fast) var(--motion-ease);
 }
 

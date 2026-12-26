@@ -874,3 +874,133 @@ test('CLI issues-only reads the explicit verdict and keeps it out of the report 
   assert.equal(service.publications[0].notify_members, false)
   assert.match(service.publications[0].markdown, /^## 合成评审报告/)
 })
+
+test('patrol attributes normal merges of DEV-* stories, resolves shared-file lines via blame, and falls back to remote DEV-* refs', async (t) => {
+  const { config, mirror, directory } = fixture(t, { trunk: 'main' })
+  const upstream = join(directory, 'upstream')
+  const service = mockServices(t)
+  const session = { id: 'story-patrol', cwd: mirror }
+  const commitAs = (name, email, msg, files, ageHours = 0) => {
+    for (const [f, content] of Object.entries(files)) writeFileSync(join(upstream, f), content)
+    git(upstream, 'add', '.')
+    const date = new Date(Date.now() - ageHours * 3_600_000).toISOString()
+    execFileSync('git', ['commit', '-m', msg], {
+      cwd: upstream,
+      stdio: 'ignore',
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: name,
+        GIT_AUTHOR_EMAIL: email,
+        GIT_COMMITTER_NAME: name,
+        GIT_COMMITTER_EMAIL: email,
+        GIT_AUTHOR_DATE: date,
+        GIT_COMMITTER_DATE: date,
+      },
+    })
+  }
+  const mergeAsBot = (branch, msg) => {
+    execFileSync('git', ['merge', '--no-ff', branch, '-m', msg], {
+      cwd: upstream,
+      stdio: 'ignore',
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: 'Release Bot',
+        GIT_AUTHOR_EMAIL: 'bot@example.test',
+        GIT_COMMITTER_NAME: 'Release Bot',
+        GIT_COMMITTER_EMAIL: 'bot@example.test',
+      },
+    })
+  }
+
+  // Establish SITA baseline with a shared 3-line file (outside lookback window).
+  commitAs('Init', 'init@example.test', 'init shared', { 'shared.txt': 'line1\nline2\nline3\n' }, 48)
+  git(upstream, 'checkout', '-b', 'SITA')
+  git(upstream, 'push', 'origin', 'SITA')
+  const baseline = await syncAndDiff(config, { env_code: 'SITA', branch: 'SITA' }, session)
+  assert.equal(baseline.has_changes, false)
+
+  // Story DEV-1024 by Alice edits pay.txt and line 1 of shared.txt.
+  git(upstream, 'checkout', '-b', 'DEV-1024', 'SITA')
+  commitAs('Alice', 'alice@example.test', 'TASK-11: add pay logic', {
+    'pay.txt': 'pay()\n',
+    'shared.txt': 'alice_line1\nline2\nline3\n',
+  })
+  git(upstream, 'push', 'origin', 'DEV-1024')
+
+  // Story DEV-1030 by Bob edits rate.txt and line 3 of shared.txt.
+  git(upstream, 'checkout', '-b', 'DEV-1030', 'SITA')
+  commitAs('Bob', 'bob@example.test', 'TASK-22: add rate logic', {
+    'rate.txt': 'rate()\n',
+    'shared.txt': 'line1\nline2\nbob_line3\n',
+  })
+  git(upstream, 'push', 'origin', 'DEV-1030')
+
+  // Story DEV-2048 by Carol merged with a custom merge message lacking branch name (tests remote ref fallback).
+  git(upstream, 'checkout', '-b', 'DEV-2048', 'SITA')
+  commitAs('Carol', 'carol@example.test', 'TASK-33: add notice', { 'notice.txt': 'notice()\n' })
+  git(upstream, 'push', 'origin', 'DEV-2048')
+
+  // Normal merges into SITA by Release Bot.
+  git(upstream, 'checkout', 'SITA')
+  mergeAsBot('DEV-1024', "Merge branch 'DEV-1024' into 'SITA'")
+  mergeAsBot('DEV-1030', "Merge branch 'DEV-1030' into 'SITA'")
+  mergeAsBot('DEV-2048', 'Routine integration merge')
+  git(upstream, 'push', 'origin', 'SITA')
+
+  const diff = await syncAndDiff(config, { env_code: 'SITA', branch: 'SITA' }, session)
+  assert.equal(diff.has_changes, true)
+  assert.deepEqual(
+    diff.stories.map((s) => ({ story_id: s.story_id, authors: s.authors })),
+    [
+      { story_id: 'DEV-1024', authors: ['Alice'] },
+      { story_id: 'DEV-1030', authors: ['Bob'] },
+      { story_id: 'DEV-2048', authors: ['Carol'] },
+    ],
+  )
+  assert.match(diff.material_text, /变更归属（按用户故事/)
+  assert.match(diff.material_text, /DEV-1024.*Alice/)
+  assert.match(diff.material_text, /DEV-1030.*Bob/)
+  assert.match(diff.material_text, /DEV-2048.*Carol/)
+
+  const findingBase = { trigger: 't', mechanism: 'm', impact: 'i', severity: 'P1', category: '可靠性' }
+  const published = await publishPatrolReport(config, {
+    env_code: 'SITA',
+    branch: 'SITA',
+    run_id: diff.run_id,
+    has_issues: true,
+    summary: '发现 3 个问题',
+    markdown: '## 报告\n\n正文。',
+    findings: [
+      { ...findingBase, title: '支付缺陷', location: 'pay.txt#pay:L1', story_id: 'DEV-9999' },
+      { ...findingBase, title: '共享文件第一行缺陷', location: 'shared.txt#fn:L1' },
+      { ...findingBase, title: '共享文件第三行缺陷', location: 'shared.txt#fn:L3' },
+    ],
+    open_questions: [],
+  }, session)
+  assert.equal(published.ok, true)
+
+  const report = service.publications.at(-1)
+  assert.equal(report.story_reviews.length, 3)
+  const byStory = Object.fromEntries(report.story_reviews.map((b) => [b.story_id, b]))
+
+  assert.deepEqual(byStory['DEV-1024'].authors, ['Alice'])
+  assert.equal(byStory['DEV-1024'].findings.length, 2)
+  assert.deepEqual(
+    byStory['DEV-1024'].findings.map((f) => [f.title, f.author_name, f.author_email, f.source_branch, 'story_id' in f]),
+    [
+      ['支付缺陷', 'Alice', 'alice@example.test', 'DEV-1024', false],
+      ['共享文件第一行缺陷', 'Alice', 'alice@example.test', 'DEV-1024', false],
+    ],
+  )
+
+  assert.deepEqual(byStory['DEV-1030'].authors, ['Bob'])
+  assert.equal(byStory['DEV-1030'].findings.length, 1)
+  assert.deepEqual(
+    byStory['DEV-1030'].findings.map((f) => [f.title, f.author_name, f.author_email, f.source_branch]),
+    [['共享文件第三行缺陷', 'Bob', 'bob@example.test', 'DEV-1030']],
+  )
+
+  assert.deepEqual(byStory['DEV-2048'].authors, ['Carol'])
+  assert.equal(byStory['DEV-2048'].findings.length, 0)
+  assert.deepEqual(byStory['DEV-2048'].changed_files, ['notice.txt'])
+})

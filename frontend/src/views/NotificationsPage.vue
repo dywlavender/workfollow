@@ -49,6 +49,11 @@ async function read(notification: Notification) {
       await router.push({ path: '/notes', query: { view: 'all', note: notification.dataJson.noteId } })
       return
     }
+    const reviewPath = typeof notification.dataJson.reviewPath === 'string' ? notification.dataJson.reviewPath : null
+    if (notification.type === 'CODE_REVIEW_REPORT' && reviewPath && reviewPath.startsWith('/reviews')) {
+      await router.push(reviewPath)
+      return
+    }
     const teamNoteId = typeof notification.dataJson.teamNoteId === 'string' ? notification.dataJson.teamNoteId : null
     const teamId = typeof notification.dataJson.teamId === 'string' ? notification.dataJson.teamId : null
     if (isTeamReport(notification) && teamNoteId && teamId) {
@@ -132,11 +137,11 @@ onActivated(() => {
     <template v-else>
       <p v-if="error" class="state-message error notification-refresh-error">{{ error }}</p>
       <section class="notification-list card" :class="{ 'is-refreshing': loading }" :aria-busy="loading">
-        <article v-for="notification in notifications" :key="notification.id" class="notification-row" :class="{ unread: !notification.readAt, actionable: notification.dataJson.taskId || notification.dataJson.teamTaskId || notification.dataJson.submissionId || notification.dataJson.teamNoteId }" tabindex="0" @click="read(notification)" @keydown.enter="read(notification)">
+        <article v-for="notification in notifications" :key="notification.id" class="notification-row" :class="{ unread: !notification.readAt, actionable: notification.dataJson.taskId || notification.dataJson.teamTaskId || notification.dataJson.submissionId || notification.dataJson.teamNoteId || notification.dataJson.reviewPath }" tabindex="0" @click="read(notification)" @keydown.enter="read(notification)">
           <span class="notification-icon"><IconBell :size="16" /></span>
           <div>
             <strong>{{ notification.title }}</strong>
-            <p><template v-if="isTeamReport(notification) && typeof notification.dataJson.teamName === 'string'">{{ notification.dataJson.teamName }} · </template>{{ notification.body }}</p>
+            <p class="notification-body"><template v-if="isTeamReport(notification) && typeof notification.dataJson.teamName === 'string'">{{ notification.dataJson.teamName }} · </template>{{ notification.body }}</p>
             <time>{{ formatTime(notification.createdAt) }}</time>
           </div>
           <span v-if="!notification.readAt" class="notification-unread-dot" aria-label="未读" />
@@ -148,3 +153,9 @@ onActivated(() => {
     <ConfirmDialog :open="clearConfirmOpen" title="清空通知" message="确定清空全部通知吗？清空后无法恢复。" :danger="true" confirm-label="清空" @close="clearConfirmOpen = false" @confirm="confirmClearAll" />
   </div>
 </template>
+
+<style scoped>
+.notification-body {
+  white-space: pre-line;
+}
+</style>

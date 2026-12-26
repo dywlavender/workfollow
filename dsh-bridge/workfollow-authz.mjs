@@ -5,7 +5,7 @@ import { TEAM_REPORT_TOOL } from "./workfollow-team-reports.mjs";
 import { DIAGNOSTIC_TOOLS } from "./workfollow-diagnostics.mjs";
 
 export const PATROL_ALLOWED_TOOLS = new Set([
-  "read", "skill", "wf_sync_and_diff", "wf_publish_patrol_report", ...auditTools, ...kbEvalTools, ...GIT_QUERY_TOOLS,
+  "read", "skill", "todo_write", "wf_sync_and_diff", "wf_publish_patrol_report", ...auditTools, ...kbEvalTools, ...GIT_QUERY_TOOLS,
 ]);
 export const MEMBER_CHAT_TOOLS = new Set([
   "read", "glob", "grep", "skill", "todo_write", "ask_user_question", "present",

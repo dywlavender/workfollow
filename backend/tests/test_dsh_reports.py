@@ -412,3 +412,337 @@ def test_ledger_legacy_and_polarity(client, review_teams, dsh_settings):
     publish(idempotency_key="round4", findings=[first])
     stats = client.get("/api/reviews/stats").json()
     assert stats["all_total"] == 4 and stats["pending"] == 1
+
+
+def test_review_ledger_story_splitting_lifecycle_and_search(client, db, review_teams, dsh_settings, user_id):
+    dsh_settings.dsh_environments = ["MASTER"]
+    # 1. Pre-merge chat review on dev branch DEV-1024 creates topic DEV-1024 (round #1 on DEV-1024).
+    pay_bug = dict(
+        title="支付未幂等", location="src/Pay.java#pay:L12", severity="P0", category="可靠性",
+        trigger="超时重试", mechanism="缺少幂等键校验", impact="重复扣款",
+        author_name="Alice", author_email="alice@example.test", source_branch="DEV-1024",
+    )
+    rate_bug = dict(
+        title="费率精度截断", location="src/Rate.java#calc:L8", severity="P1", category="正确性",
+        trigger="小数位数超过4位", mechanism="直接截断未四舍五入", impact="金额误差",
+        author_name="Bob", author_email="bob@example.test", source_branch="DEV-1030",
+    )
+    chat_res = client.post("/api/dsh/reviews/ingest", headers=HEADERS, json=dict(
+        sender_id=user_id, team_name="团队 A", review_type="CODE",
+        env_code="MASTER", branch="DEV-1024", authors=["Alice"],
+        title="DEV-1024 提测前预审", summary="发现 1 个 P0",
+        changed_files=["src/Pay.java"], findings=[pay_bug], idempotency_key="chat-dev-1024-1",
+    ))
+    assert chat_res.status_code == 200, chat_res.text
+
+    # 2. Single SITA patrol report splits into DEV-1024 (fixed -> AUTO_FIXED!) and DEV-1030 (new topic) while creating 1 TeamNote.
+    sita_payload = dict(
+        PAYLOAD, env_code="MASTER", branch="SITA", team_ids=["a"], notify_members=False,
+        idempotency_key="patrol-sita-1", title="SITA 合并巡检", summary="巡检 2 个故事",
+        findings=[rate_bug], changed_files=["src/Pay.java", "src/Rate.java"],
+        story_reviews=[
+            dict(story_id="DEV-1024", source_branch="DEV-1024", authors=["Alice"],
+                 summary="DEV-1024（Alice）：本轮巡检未发现问题",
+                 changed_files=["src/Pay.java"], findings=[], open_questions=[]),
+            dict(story_id="DEV-1030", source_branch="DEV-1030", authors=["Bob"],
+                 summary="DEV-1030（Bob）：发现 1 个问题",
+                 changed_files=["src/Rate.java"], findings=[rate_bug], open_questions=[]),
+        ],
+    )
+    for _ in range(2):
+        res = client.post(REPORT, headers=HEADERS, json=sita_payload)
+        assert res.status_code == 200, res.text
+    assert len(db.scalars(select(TeamNote)).all()) == 1
+
+    # 3. UAT patrol continues DEV-1030 on branch UAT under the exact same DEV-1030 topic (round #2).
+    uat_payload = dict(
+        PAYLOAD, env_code="MASTER", branch="UAT", team_ids=["a"], notify_members=False,
+        idempotency_key="patrol-uat-1", title="UAT 合并巡检", summary="巡检 DEV-1030",
+        findings=[rate_bug], changed_files=["src/Rate.java"],
+        story_reviews=[
+            dict(story_id="DEV-1030", source_branch="DEV-1030", authors=["Bob"],
+                 summary="DEV-1030（Bob）：发现 1 个问题",
+                 changed_files=["src/Rate.java"], findings=[rate_bug], open_questions=[]),
+        ],
+    )
+    assert client.post(REPORT, headers=HEADERS, json=uat_payload).status_code == 200
+
+    # Verify cross-stage topic stitching & round histories.
+    runs = client.get("/api/reviews/runs?team_id=a").json()
+    assert runs["total"] == 4
+    by_story_round = {(r["story_id"], r["round_no"]): r for r in runs["items"]}
+    assert by_story_round[("DEV-1024", 1)]["branch"] == "DEV-1024"
+    assert by_story_round[("DEV-1024", 2)]["branch"] == "SITA"
+    assert by_story_round[("DEV-1024", 2)]["resolved_issue_count"] == 1
+    assert by_story_round[("DEV-1030", 1)]["branch"] == "SITA"
+    assert by_story_round[("DEV-1030", 2)]["branch"] == "UAT"
+    assert by_story_round[("DEV-1030", 2)]["persisted_issue_count"] == 1
+    assert by_story_round[("DEV-1024", 2)]["team_note_id"] == by_story_round[("DEV-1030", 1)]["team_note_id"]
+
+    detail_1030 = client.get("/api/reviews/runs/" + by_story_round[("DEV-1030", 2)]["id"]).json()
+    assert [(h["round_no"], h["branch"]) for h in detail_1030["history"]] == [(1, "SITA"), (2, "UAT")]
+    assert detail_1030["authors"] == ["Bob"]
+    assert detail_1030["items"][0]["author_name"] == "Bob"
+    assert detail_1030["items"][0]["source_branch"] == "DEV-1030"
+
+    # Verify search by story ID and developer name.
+    bob_issues = client.get("/api/reviews/issues?team_id=a&q=Bob").json()
+    assert bob_issues["total"] == 1 and bob_issues["items"][0]["story_id"] == "DEV-1030"
+    alice_issues = client.get("/api/reviews/issues?team_id=a&q=Alice").json()
+    assert alice_issues["total"] == 1 and alice_issues["items"][0]["status"] == "AUTO_FIXED"
+    story_runs = client.get("/api/reviews/runs?team_id=a&q=DEV-1024").json()
+    assert story_runs["total"] == 2 and all(r["story_id"] == "DEV-1024" for r in story_runs["items"])
+    story_stats = client.get("/api/reviews/stats?team_id=a&q=DEV-1024").json()
+    assert story_stats["topics"] == 1 and story_stats["adopted_total"] == 1 and story_stats["effective_rate"] == 1.0
+
+
+def test_review_notification_includes_sorted_issue_details_and_bounds_external_length(client, db, review_teams, dsh_settings):
+    dsh_settings.dsh_environments = ["MASTER"]
+    p2_item = dict(
+        title="配置未校验下限", location="service-loan/src/main/java/com/demo/cfg.java#init:L10", severity="P2", category="可靠性",
+        trigger="配置为0", mechanism="未校验", impact="立即超时", author_name="李四",
+    )
+    p0_item = dict(
+        title="提前结清缺少幂等键", location="service-loan/src/main/java/com/demo/Repay.java#settle:L88", severity="P0", category="可靠性",
+        trigger="超时重试", mechanism="直接新流水扣款", impact="重复扣款", author_name="张三",
+    )
+    body = dict(
+        PAYLOAD, env_code="MASTER", branch="PR#11→SITA", team_ids=["a"], notify_members=True,
+        idempotency_key="notify-details-1", title="PR 评审", summary="发现 2 个问题",
+        story_reviews=[dict(
+            story_id="DEV-2026018", source_branch="DEV-2026018", authors=["张三", "李四"],
+            changed_files=["Repay.java", "cfg.java"], findings=[p2_item, p0_item], open_questions=[],
+        )],
+    )
+    res = client.post(REPORT, headers=HEADERS, json=body)
+    assert res.status_code == 200, res.text
+
+    in_app = db.scalars(select(Notification).where(Notification.type == NotificationType.CODE_REVIEW_REPORT)).all()
+    assert in_app
+    # P0 appears before P2, keeps app prefix + shortened file:line location, includes story_id, developer, and impact.
+    text = in_app[0].body
+    assert "1. [P0][DEV-2026018·张三] 提前结清缺少幂等键（service-loan/Repay.java:88）：重复扣款" in text
+    assert "2. [P2][DEV-2026018·李四] 配置未校验下限（service-loan/cfg.java:10）：立即超时" in text
+    assert "src/main/java" not in text
+    assert text.index("提前结清缺少幂等键") < text.index("配置未校验下限")
+
+    # Notification link jumps directly to Review Ledger -> 待处理问题 filtered to this team & topic.
+    published = res.json()["published"][0]
+    review_url = published["review_url"]
+    parsed = urlsplit(review_url)
+    assert parsed.path.endswith("/reviews")
+    qs = parse_qs(parsed.query)
+    assert qs["tab"] == ["issues"]
+    assert qs["status"] == ["PENDING"]
+    assert qs["team_id"] == ["a"]
+    assert len(qs["topic_id"]) == 1
+    topic_id = qs["topic_id"][0]
+
+    assert in_app[0].data_json["url"] == review_url
+    assert in_app[0].data_json["reviewUrl"] == review_url
+    assert in_app[0].data_json["reviewPath"].startswith("/reviews?")
+    assert in_app[0].data_json["knowledgeUrl"] == published["knowledge_url"]
+
+    # Idempotent retry returns the exact same review_url.
+    retry = client.post(REPORT, headers=HEADERS, json=body).json()["published"][0]
+    assert retry["deduplicated"] is True and retry["review_url"] == review_url
+
+    # Querying /api/reviews/issues with topic_id returns topic_title and both pending issues.
+    listed = client.get(f"/api/reviews/issues?team_id=a&topic_id={topic_id}&status=PENDING").json()
+    assert listed["total"] == 2 and listed["topic_title"] == "DEV-2026018"
+
+    ext = db.scalars(select(ExternalNotificationDelivery)).all()
+    assert ext
+    msg = ext[0].message
+    assert "1. [P0][DEV-2026018·张三] 提前结清缺少幂等键（service-loan/Repay.java:88）" in msg
+    assert "src/main/java" not in msg
+    assert f"查看详情：{review_url}" in msg
+    assert len(msg) <= 650
+
+
+def test_multi_story_patrol_notification_links_to_branch_pending_issues(client, db, review_teams, dsh_settings):
+    dsh_settings.dsh_environments = ["MASTER"]
+    bug_a = dict(
+        title="事务未回滚", location="A.java#run:L20", severity="P1", category="可靠性",
+        trigger="下游超时", mechanism="捕获异常后吞掉", impact="状态不一致", author_name="王五",
+    )
+    bug_b = dict(
+        title="空指针风险", location="B.java#calc:L9", severity="P1", category="正确性",
+        trigger="参数为空", mechanism="未判空直接解引用", impact="接口报错", author_name="赵六",
+    )
+    body = dict(
+        PAYLOAD, env_code="MASTER", branch="SITA", team_ids=["a"], notify_members=True,
+        idempotency_key="notify-multi-branch-1", title="SITA 巡检", summary="发现 2 个故事问题",
+        story_reviews=[
+            dict(story_id="DEV-3001", source_branch="DEV-3001", authors=["王五"],
+                 changed_files=["A.java"], findings=[bug_a], open_questions=[]),
+            dict(story_id="DEV-3002", source_branch="DEV-3002", authors=["赵六"],
+                 changed_files=["B.java"], findings=[bug_b], open_questions=[]),
+        ],
+    )
+    res = client.post(REPORT, headers=HEADERS, json=body)
+    assert res.status_code == 200, res.text
+    review_url = res.json()["published"][0]["review_url"]
+    qs = parse_qs(urlsplit(review_url).query)
+    assert qs == {"tab": ["issues"], "status": ["PENDING"], "team_id": ["a"], "branch": ["SITA"]}
+
+    ext = db.scalars(select(ExternalNotificationDelivery)).all()
+    assert ext and review_url in ext[0].message
+
+    listed = client.get("/api/reviews/issues?team_id=a&branch=SITA&status=PENDING").json()
+    assert listed["total"] == 2
+    assert {item["story_id"] for item in listed["items"]} == {"DEV-3001", "DEV-3002"}
+    other = client.get("/api/reviews/issues?team_id=a&branch=UAT&status=PENDING").json()
+    assert other["total"] == 0
+
+
+def test_review_topics_carried_pending_conventions_and_code_snippet(
+    client, db, review_teams, dsh_settings, monkeypatch,
+):
+    import httpx
+
+    dsh_settings.dsh_environments = ["MASTER"]
+    dsh_settings.dsh_web_url = "http://bridge.test:9000"
+
+    bug_a = dict(
+        title="未重复验签", location="loan-core/PayCtrl.java#pay:L12", severity="P1", category="渠道安全",
+        trigger="调用支付接口", mechanism="Controller未验签", impact="可能被伪造请求", author_name="张三",
+    )
+    bug_b = dict(
+        title="金额未判空", location="loan-core/RateSvc.java#calc:L30", severity="P1", category="正确性",
+        trigger="金额为null", mechanism="直接调用BigDecimal方法", impact="空指针异常", author_name="张三",
+    )
+    # Round 1 on DEV-5001 finds bug_a on PayCtrl.java
+    r1 = client.post(REPORT, headers=HEADERS, json=dict(
+        PAYLOAD, env_code="MASTER", branch="PR#51→SITA", team_ids=["a"], notify_members=False,
+        idempotency_key="conv-r1", title="DEV-5001 R1", summary="发现1个问题",
+        head_commit="MASTER-loan-core:11111111",
+        story_reviews=[dict(
+            story_id="DEV-5001", source_branch="DEV-5001", authors=["张三"],
+            changed_files=["loan-core/PayCtrl.java"], findings=[bug_a], open_questions=[],
+        )],
+    ))
+    assert r1.status_code == 200, r1.text
+
+    # Round 2 on DEV-5001 only touches RateSvc.java (does NOT touch PayCtrl.java), finds bug_b
+    r2 = client.post(REPORT, headers=HEADERS, json=dict(
+        PAYLOAD, env_code="MASTER", branch="PR#51→SITA", team_ids=["a"], notify_members=False,
+        idempotency_key="conv-r2", title="DEV-5001 R2", summary="发现1个新问题",
+        head_commit="MASTER-loan-core:22222222",
+        story_reviews=[dict(
+            story_id="DEV-5001", source_branch="DEV-5001", authors=["张三"],
+            changed_files=["loan-core/RateSvc.java"], findings=[bug_b], open_questions=[],
+        )],
+    ))
+    assert r2.status_code == 200, r2.text
+
+    # 1. /api/reviews/topics groups both rounds into 1 row with 2 rounds in timeline & 2 pending issues total
+    topics = client.get("/api/reviews/topics?team_id=a").json()
+    assert topics["total"] == 1
+    topic = topics["items"][0]
+    assert topic["title"] == "DEV-5001"
+    assert topic["round_count"] == 2
+    assert topic["pending"] == 2
+    assert [r["round_no"] for r in topic["rounds"]] == [2, 1]
+
+    # 2. Opening latest round (#2) shows bug_b in items AND bug_a in carried_pending!
+    detail = client.get(f"/api/reviews/runs/{topic['latest_run_id']}").json()
+    assert len(detail["items"]) == 1 and detail["items"][0]["title"] == "金额未判空"
+    assert len(detail["carried_pending"]) == 1 and detail["carried_pending"][0]["title"] == "未重复验签"
+
+    issue_a_id = detail["carried_pending"][0]["id"]
+    issue_b_id = detail["items"][0]["id"]
+
+    # 3. Code snippet proxy forwards env_code, location, head_commits, and refs cleanly
+    captured = {}
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            return False
+        async def post(self, url, headers=None, json=None):
+            captured["url"] = url
+            captured["headers"] = headers
+            captured["json"] = json
+            return httpx.Response(200, json={
+                "repo": "loan-core", "path": "RateSvc.java", "ref": "22222222", "commit": "22222222",
+                "start_line": 28, "end_line": 32, "highlight_start": 30, "highlight_end": 30,
+                "total_lines": 50, "lines": [{"num": 30, "text": "return amount.add(fee);"}],
+            })
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
+    snippet = client.get(f"/api/reviews/issues/{issue_b_id}/code?run_id={topic['latest_run_id']}&context=10")
+    assert snippet.status_code == 200, snippet.text
+    assert snippet.json()["highlight_start"] == 30
+    assert captured["url"].endswith("/internal/workfollow/code-snippet")
+    assert captured["json"]["env_code"] == "MASTER"
+    assert captured["json"]["location"] == "loan-core/RateSvc.java#calc:L30"
+    assert captured["json"]["head_commits"] == ["MASTER-loan-core:22222222"]
+    assert "DEV-5001" in captured["json"]["refs"]
+
+    # 4. Reject bug_a with FRAMEWORK_GUARD reason, false-positive bug_b with AI_MISREAD
+    dec_a = client.patch(f"/api/reviews/issues/{issue_a_id}/decision", json={
+        "status": "REJECTED",
+        "decision_reason": "FRAMEWORK_GUARD",
+        "decision_note": "loan-gateway 已统一验签与防重放，下游 Controller 不再重复验签",
+    })
+    assert dec_a.status_code == 200 and dec_a.json()["decision_reason"] == "FRAMEWORK_GUARD"
+
+    dec_b = client.patch(f"/api/reviews/issues/{issue_b_id}/decision", json={
+        "status": "FALSE_POSITIVE",
+        "decision_reason": "AI_MISREAD",
+        "decision_note": "上游注解已校验 @NotNull",
+    })
+    assert dec_b.status_code == 200 and dec_b.json()["decision_reason"] == "AI_MISREAD"
+
+    # 5. /api/reviews/conventions counts both, puts FRAMEWORK_GUARD in candidates (excludes AI_MISREAD), generates Markdown draft
+    conv = client.get("/api/reviews/conventions?team_id=a").json()
+    assert conv["total_rejected"] == 2
+    assert conv["reason_counts"] == {"FRAMEWORK_GUARD": 1, "AI_MISREAD": 1}
+    assert len(conv["candidates"]) == 1
+    assert conv["candidates"][0]["id"] == issue_a_id
+    assert "上游/网关/框架已统一兜底" in conv["markdown_draft"]
+    assert "loan-gateway 已统一验签与防重放" in conv["markdown_draft"]
+
+    # 6. Publish conventions draft into Team Knowledge under 评审背景约定 category
+    pub = client.post("/api/reviews/conventions/publish", json={
+        "team_id": "a",
+        "title": "贷款系统评审背景约定",
+        "markdown": conv["markdown_draft"],
+    })
+    assert pub.status_code == 200, pub.text
+    assert pub.json()["ok"] is True and pub.json()["path"].startswith("/notes?view=knowledge")
+
+
+def test_pending_review_runs_count_counts_runs_not_issues(client, review_teams, dsh_settings):
+    dsh_settings.dsh_environments = ["MASTER"]
+    assert client.get("/api/reviews/pending-runs/count").json() == {"count": 0}
+
+    bug1 = dict(
+        title="未幂等", location="A.java#run:L10", severity="P0", category="可靠性",
+        trigger="重试", mechanism="无幂等键", impact="重复扣款", author_name="张三",
+    )
+    bug2 = dict(
+        title="未判空", location="A.java#run:L20", severity="P1", category="正确性",
+        trigger="入参为空", mechanism="直接解引用", impact="空指针", author_name="张三",
+    )
+    res = client.post(REPORT, headers=HEADERS, json=dict(
+        PAYLOAD, env_code="MASTER", branch="SITA", team_ids=["a"], notify_members=False,
+        idempotency_key="pending-runs-count-1", title="单轮双问题", summary="发现 2 个问题",
+        story_reviews=[dict(
+            story_id="DEV-4001", source_branch="DEV-4001", authors=["张三"],
+            changed_files=["A.java"], findings=[bug1, bug2], open_questions=[],
+        )],
+    ))
+    assert res.status_code == 200, res.text
+    # 1 run with 2 pending findings must count as 1 pending review record, not 2 issues.
+    assert client.get("/api/reviews/pending-runs/count").json() == {"count": 1}
+
+    issues = client.get("/api/reviews/issues?team_id=a&status=PENDING").json()["items"]
+    assert len(issues) == 2
+    assert client.patch(f"/api/reviews/issues/{issues[0]['id']}/decision", json={"status": "ADOPTED", "decision_note": ""}).status_code == 200
+    assert client.get("/api/reviews/pending-runs/count").json() == {"count": 1}
+    assert client.patch(f"/api/reviews/issues/{issues[1]['id']}/decision", json={"status": "REJECTED", "decision_note": ""}).status_code == 200
+    assert client.get("/api/reviews/pending-runs/count").json() == {"count": 0}

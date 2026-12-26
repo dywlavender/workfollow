@@ -12,6 +12,7 @@ export const GIT_OPTIONS = [
   '-c', 'core.askPass=',
 ]
 
+export const GIT_MAX_BUFFER = 256*1024*1024
 export function gitEnvironment(extra = {}) {
   const env = { ...process.env }
   for (const name of Object.keys(env)) {
@@ -40,11 +41,12 @@ export function git(target, config, args, { allowMissing = false, env, gitOption
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
     timeout: config.git.timeoutMs,
+    maxBuffer: GIT_MAX_BUFFER,
     windowsHide: true,
   })
   if (result.status === 0) return result.stdout.trim()
   if (allowMissing && !result.error && [1, 128].includes(result.status)) return null
-  const reason = result.error?.code === 'ETIMEDOUT' ? '超时' : '失败'
+  const reason = result.error?.code === 'ETIMEDOUT' ? '超时' : result.error?.code === 'ENOBUFS'? '输出超出缓冲上限' : '失败'
   throw new Error(`Git ${args[0]} ${reason}`)
 }
 

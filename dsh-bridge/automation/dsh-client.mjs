@@ -54,7 +54,15 @@ function readTurn(page) {
   const events = page.records.map((record) => record.event)
   const end = events.findLast((event) => event.type === 'turn/end')
   if (!end) return null
-  if (end.data.reason.kind !== 'completed') throw new Error('DSH 评审没有正常完成')
+  if (end.data.reason.kind !== 'completed') {
+    const reason = end.data.reason ?? {}
+    const kind = typeof reason.kind === 'string' ? reason.kind : 'unknown'
+    const rawDetail = reason.error?.message ?? reason.message ?? reason.detail ?? ''
+    const detail = typeof rawDetail === 'string' && rawDetail.trim()
+      ? `：${rawDetail.trim().replace(/\s+/g, ' ').slice(0, 240)}`
+      : ''
+    throw new Error(`DSH 评审没有正常完成（${kind}${detail}）`)
+  }
   const finalMessage = events
     .filter((event) => event.type === 'assistant/message' && event.data.turn === end.data.turn && !event.data.interrupted)
     .map((event) => event.data.message.content.filter((part) => part.type === 'text').map((part) => part.text).join('').trim())
@@ -84,41 +92,77 @@ export async function reviewWithDsh(config, targetOrGroup, prompt, { bridge, int
     'x-wf-automation': 'code-review',
   }
   const timeout = AbortSignal.timeout(config.review.timeoutMs)
-  const call = async (method, request, signal = timeout) => {
+  const perCallMs = Math.min(30_000, Math.max(5_000, config.review.timeoutMs))
+  const call = async (method, request, signal = timeout, requestTimeoutMs = perCallMs) => {
     const rpcId = randomUUID()
+    const combinedSignal = requestTimeoutMs
+      ? AbortSignal.any([signal, AbortSignal.timeout(requestTimeoutMs)])
+      : signal
     const { body } = await postJson(`${config.dshUrl}/api/${method}`, {
       type: 'client-request',
       rpcId,
       method,
       payload: { args: request ? { request } : {} },
-    }, headers, signal, `DSH ${method}`)
+    }, headers, combinedSignal, `DSH ${method}`)
     if (body?.type !== 'server-response' || body.rpcId !== rpcId || body.result?.ok !== true) {
       const code = body?.result?.error?.code
+      const rawMsg = body?.result?.error?.message
       const detail = typeof code === 'string' && /^[a-zA-Z0-9_/.-]{1,80}$/.test(code) ? `（${code}）` : ''
-      throw new Error(`DSH ${method} 调用失败${detail}`)
+      const reason = typeof rawMsg === 'string' && rawMsg.trim() ? `：${rawMsg.trim().replace(/\s+/g, ' ').slice(0, 200)}` : ''
+      const err = new Error(`DSH ${method} 调用失败${detail}${reason}`)
+      if (typeof code === 'string') err.rpcCode = code
+      throw err
     }
     return body.result.value
   }
   const model = selectModel(await call('session/modelCatalog'), config.review.preferredModel)
-  const { sessionId } = await call('session/create', {
-    cwd: envRoot, agentPreset: 'workfollow-code-review',
-  })
-  const { skills } = await call('skills/list', { sessionId })
-  if (!skills.some((skill) => skill.name === 'knowledge-code-review' && skill.modelInvocable)) {
-    throw new Error('当前 DSH 会话未加载可用的 knowledge-code-review Skill')
+  const hasReviewSkill = (skills) =>
+    Array.isArray(skills) && skills.some((skill) => skill.name === 'knowledge-code-review' && skill.modelInvocable)
+
+  let sessionId = null
+  let lastSessionError = null
+  for (const preset of ['workfollow-code-review', 'standard']) {
+    let created
+    try {
+      created = await call('session/create', { cwd: envRoot, agentPreset: preset })
+    } catch (err) {
+      lastSessionError = err
+      if (preset === 'workfollow-code-review' && ['agent-preset/not-found', 'agent-preset/invalid'].includes(err.rpcCode)) {
+        continue
+      }
+      throw err
+    }
+    const { skills } = await call('skills/list', { sessionId: created.sessionId })
+    if (hasReviewSkill(skills)) {
+      sessionId = created.sessionId
+      break
+    }
+    lastSessionError = new Error('当前 DSH 会话未加载可用的 knowledge-code-review Skill')
+    if (preset !== 'workfollow-code-review') break
   }
+  if (!sessionId) throw lastSessionError ?? new Error('当前 DSH 会话未加载可用的 knowledge-code-review Skill')
   await call('session/selectModel', { ...model, sessionId })
   try {
+    // session/prompt may wait in the bridge concurrency queue, so allow the full review timeout.
     const receipt = await call('session/prompt', {
       sessionId,
       requestId: randomUUID(),
       mode: 'queue',
       content: [{ type: 'text', text: prompt }],
-    })
+    }, timeout, 0)
     if (receipt.accepted !== true) throw new Error('DSH 没有接受评审请求')
     const address = { kind: 'session', sessionId }
+    let consecutivePollErrors = 0
     while (!timeout.aborted) {
-      const page = await call('session/page', { address, maxMessages: 15 })
+      let page
+      try {
+        page = await call('session/page', { address, maxMessages: 15 })
+        consecutivePollErrors = 0
+      } catch (pollError) {
+        if (timeout.aborted || ++consecutivePollErrors >= 3) throw pollError
+        await sleep(pollMs, undefined, { signal: timeout })
+        continue
+      }
       const text = readTurn(page)
       if (text) return text
       await sleep(pollMs, undefined, { signal: timeout })
@@ -126,7 +170,7 @@ export async function reviewWithDsh(config, targetOrGroup, prompt, { bridge, int
     throw new Error('DSH 评审超时')
   } catch (error) {
     try {
-      await call('session/cancel', { sessionId }, AbortSignal.timeout(5000))
+      await call('session/cancel', { sessionId }, AbortSignal.timeout(5000), 0)
     } catch {
       if (timeout.aborted) throw new Error('DSH 评审超时，取消请求未确认')
     }

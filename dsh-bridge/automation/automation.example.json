@@ -30,5 +30,14 @@
     "category_name": "每日质量巡检",
     "reviewer_user_id": "system-code-review",
     "preferred_model": ""
+  },
+  "pr_review": {
+    "enabled": false,
+    "interval_minutes": 10,
+    "max_units_per_tick": 3,
+    "notify_policy": "issues_only",
+    "category_name": "PR代码评审",
+    "target_branches": [],
+    "envs": []
   }
 }

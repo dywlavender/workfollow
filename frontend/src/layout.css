@@ -690,9 +690,11 @@ html[data-atmosphere="on"] .common-manager-panel {
   }
 
   .task-app-shell > .sidebar.is-task-shell .rail-badge {
-    top: 2px;
+    top: 50%;
+    right: 10px;
     min-width: 18px;
     height: 18px;
+    padding: 0 5px;
   }
 
   .task-app-shell > .sidebar.is-task-shell .user-card { min-height: 44px; }

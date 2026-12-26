@@ -17,6 +17,8 @@ const DIFF_EXCLUDES = [
 ]
 const DIFF_OPTIONS = ['--no-ext-diff', '--no-textconv', '--no-color', '--no-renames']
 const MAX_TEXT = 64 * 1024
+const MAX_GREP_TEXT = 16 * 1024
+const MAX_GREP_LINE_CHARS = 240
 
 export function gitPathspec(path = '', extraExcludes = []) {
   return ['--', ...(path ? [':(literal)' + path] : []), ...GIT_PATH_EXCLUDES,
@@ -82,6 +84,26 @@ async function resolveBranch(repo, config, name, signal) {
   if (await gitText(repo, config, ['check-ref-format', ref], signal, true) === null) throw new Error('Git 分支名无效')
   const revision = await gitText(repo, config, ['rev-parse', '--quiet', '--verify', '--end-of-options', ref + '^{commit}'], signal, true)
   return revision ? { ref: repo.remote + '/' + branch, revision } : null
+}
+
+async function resolveFallbackBranch(repo, config, signal) {
+  // Sibling repos without a matching dev branch default to master, then repo default branch.
+  return (await resolveBranch(repo, config, 'master', signal))
+    ?? (await resolveBranch(repo, config, undefined, signal))
+}
+
+async function resolveForRead(repo, config, explicitRef, binding, signal) {
+  if (explicitRef !== undefined) {
+    return { branch: await resolveBranch(repo, config, explicitRef, signal), fallback: false }
+  }
+  const bound = binding?.branch
+  let branch = await resolveBranch(repo, config, bound, signal)
+  if (branch) return { branch, fallback: false }
+  if (bound && binding?.fallbackRepos?.includes(repo.name)) {
+    branch = await resolveFallbackBranch(repo, config, signal)
+    if (branch) return { branch, fallback: true }
+  }
+  return { branch: null, fallback: false }
 }
 
 function readToolConfig(bridgePath) {
@@ -314,7 +336,7 @@ export function createGitBranchService({ configPath, bindings = new Map(), persi
       const { config, repos: [repo] } = await withRepos(scope, args, signal)
       if (!repo) throw new Error('请指定当前工作区的仓库')
       const path = normalizePath(args.file_path)
-      const branch = await resolveBranch(repo, config, args.ref ?? bindings.get(scope.sessionId)?.branch, signal)
+      const { branch, fallback } = await resolveForRead(repo, config, args.ref, bindings.get(scope.sessionId), signal)
       if (!branch) throw new Error('此仓库没有所选分支，请明确指定主干或其他分支')
       const object = branch.revision + ':' + path
       if (await gitText(repo, config, ['cat-file', '-t', object], signal, true) !== 'blob') {
@@ -347,8 +369,9 @@ export function createGitBranchService({ configPath, bindings = new Map(), persi
       } })
       if (binary) throw new Error('此工具只读取文本文件')
       const total = lines + Number(last !== undefined && last !== 10)
-      return { repo: repo.name, ref: branch.ref, path, start_line: start, end_line: Math.min(end, total),
-        total_lines: total, truncated: limited || end < total, text: Buffer.concat(parts).toString('utf8') }
+      return { repo: repo.name, ref: branch.ref, ...(fallback ? { fallback: true } : {}), path, start_line: start,
+        end_line: Math.min(end, total), total_lines: total, truncated: limited || end < total,
+        text: Buffer.concat(parts).toString('utf8') }
     },
 
     async wf_git_grep(scope, args, signal) {
@@ -356,18 +379,16 @@ export function createGitBranchService({ configPath, bindings = new Map(), persi
       if (typeof args.pattern !== 'string' || !args.pattern || Buffer.byteLength(args.pattern) > 512 ||
           /[\r\n\u0000]/u.test(args.pattern)) throw new Error('搜索内容无效')
       const path = normalizePath(args.path, true)
-      const limit = integer(args.max_matches, 50, 100)
+      const limit = integer(args.max_matches, 25, 50)
       const binding = bindings.get(scope.sessionId)
       const matches = []
       const searched = []
       const missing_repos = []
-      let budget = MAX_TEXT
+      let budget = MAX_GREP_TEXT
       let truncated = false
       for (const repo of repos) {
         if (matches.length >= limit || budget <= 0) { truncated = true; break }
-        let branch = await resolveBranch(repo, config, args.ref ?? binding?.branch, signal)
-        const fallback = !branch && args.ref === undefined && binding?.fallbackRepos.includes(repo.name)
-        if (fallback) branch = await resolveBranch(repo, config, undefined, signal)
+        const { branch, fallback } = await resolveForRead(repo, config, args.ref, binding, signal)
         if (!branch) { missing_repos.push(repo.name); continue }
         searched.push({ repo: repo.name, ref: branch.ref, fallback: Boolean(fallback) })
         const result = await runGit(repo, config, [
@@ -384,8 +405,10 @@ export function createGitBranchService({ configPath, bindings = new Map(), persi
           if (endText < 0) break
           const relative = output.toString('utf8', start + branch.revision.length + 1, endPath)
           if (!isPrivateRelativePath(relative)) {
+            const rawLine = output.toString('utf8', endLine + 1, endText)
+            const text = rawLine.length > MAX_GREP_LINE_CHARS ? rawLine.slice(0, MAX_GREP_LINE_CHARS) + '…' : rawLine
             const row = { repo: repo.name, ref: branch.ref, path: relative,
-              line: Number(output.toString('utf8', endPath + 1, endLine)), text: output.toString('utf8', endLine + 1, endText) }
+              line: Number(output.toString('utf8', endPath + 1, endLine)), text }
             budget -= Buffer.byteLength(JSON.stringify(row))
             if (matches.length === limit || budget < 0) { truncated = true; break }
             matches.push(row)
@@ -400,7 +423,7 @@ export function createGitBranchService({ configPath, bindings = new Map(), persi
       const { config, repos: [repo] } = await withRepos(scope, args, signal)
       if (!repo) throw new Error('请指定当前工作区的仓库')
       const dir = normalizePath(args.dir, true)
-      const branch = await resolveBranch(repo, config, args.ref ?? bindings.get(scope.sessionId)?.branch, signal)
+      const { branch, fallback } = await resolveForRead(repo, config, args.ref, bindings.get(scope.sessionId), signal)
       if (!branch) throw new Error('此仓库没有所选分支，请明确指定其他分支')
       const limit = integer(args.limit, 100, 200)
       const result = await runGit(repo, config, ['ls-tree', '-z', ...(args.recursive ? ['-r'] : []),
@@ -412,7 +435,234 @@ export function createGitBranchService({ configPath, bindings = new Map(), persi
         const path = (dir ? dir + '/' : '') + entry.slice(tab + 1)
         return isPrivateRelativePath(path) ? [] : [{ path, type: entry.slice(0, tab).split(' ')[1] }]
       })
-      return { repo: repo.name, ref: branch.ref, entries: visible.slice(0, limit), truncated: result.truncated || visible.length > limit }
+      return { repo: repo.name, ref: branch.ref, ...(fallback ? { fallback: true } : {}),
+        entries: visible.slice(0, limit), truncated: result.truncated || visible.length > limit }
+    },
+
+    async readSnippet(root, args, signal) {
+      const rawLoc = typeof args.location === 'string' ? args.location.trim().replaceAll('\\', '/').replace(/^\.\//u, '') : ''
+      if (!rawLoc) throw new Error('缺少代码位置')
+      let body = rawLoc
+      let targetStart = 1
+      let targetEnd = 1
+      const lineMatch = /:L?(\d+)(?:-L?(\d+))?$/iu.exec(body)
+      if (lineMatch) {
+        targetStart = Math.max(1, Number(lineMatch[1]))
+        targetEnd = lineMatch[2] ? Math.max(targetStart, Number(lineMatch[2])) : targetStart
+        body = body.slice(0, lineMatch.index)
+      }
+      const rawPath = body.split('#', 1)[0].trim().replace(/^\/+/u, '')
+      if (!rawPath || (!rawPath.includes('/') && !rawPath.includes('.'))) {
+        throw new Error('该位置不是代码文件路径')
+      }
+
+      const config = readToolConfig(configPath)
+      const repos = await discover(root, config, signal)
+      if (!repos.length) throw new Error('当前环境工作区没有可用的 Git 仓库')
+
+      const commitEntries = []
+      for (const rawCommit of Array.isArray(args.head_commits) ? args.head_commits : []) {
+        const token = String(rawCommit || '').trim()
+        if (!token) continue
+        const colon = token.lastIndexOf(':')
+        if (colon > 0) {
+          commitEntries.push({ label: token.slice(0, colon).trim(), sha: token.slice(colon + 1).trim() })
+        } else {
+          commitEntries.push({ label: '', sha: token })
+        }
+      }
+
+      const matchCommitLabel = (repoName, label) => {
+        if (!label || repoName === '.') return true
+        const l = label.toLowerCase()
+        const r = repoName.toLowerCase()
+        return l === r || l.endsWith('-' + r) || l.endsWith('/' + r)
+      }
+
+      const expandedRefs = []
+      const prIds = []
+      for (const rawRef of Array.isArray(args.refs) ? args.refs : []) {
+        const val = String(rawRef || '').trim()
+        if (!val) continue
+        expandedRefs.push(val)
+        const prMatch = /^PR#([\d,]+)/iu.exec(val)
+        if (prMatch) {
+          for (const id of prMatch[1].split(',')) {
+            if (/^\d+$/u.test(id)) prIds.push(id)
+          }
+        }
+        const arrow = val.lastIndexOf('→')
+        if (arrow >= 0 && val.slice(arrow + 1).trim()) expandedRefs.push(val.slice(arrow + 1).trim())
+      }
+      expandedRefs.push('master')
+      const uniqueRefs = [...new Set(expandedRefs)]
+      const uniquePrIds = [...new Set(prIds)]
+
+      // Build prioritized (repo, candidatePath) pairs so multi-repo workspaces work even when
+      // the AI omitted the repo folder prefix or used target.id (e.g. MASTER-loan-core/...).
+      const repoCandidates = []
+      const seenCandidate = new Set()
+      const addCandidate = (repo, relPath, priority) => {
+        let safe
+        try { safe = normalizePath(relPath) } catch { return }
+        const key = `${repo.name}\0${safe}`
+        if (seenCandidate.has(key)) return
+        seenCandidate.add(key)
+        repoCandidates.push({ repo, safePath: safe, priority })
+      }
+
+      if (repos.length === 1 && repos[0].name === '.') {
+        addCandidate(repos[0], rawPath, 0)
+      } else {
+        const slash = rawPath.indexOf('/')
+        if (slash > 0) {
+          const prefix = rawPath.slice(0, slash)
+          const rest = rawPath.slice(slash + 1)
+          for (const r of repos) {
+            if (r.name === prefix || r.name.toLowerCase() === prefix.toLowerCase()) {
+              addCandidate(r, rest, 0)
+            } else if (prefix.toLowerCase().endsWith('-' + r.name.toLowerCase())) {
+              addCandidate(r, rest, 1)
+            }
+          }
+        }
+        // Prioritize repos explicitly recorded in head_commit for this review run.
+        const commitMatchedRepos = repos.filter((r) => commitEntries.some((c) => c.label && matchCommitLabel(r.name, c.label)))
+        for (const r of commitMatchedRepos) addCandidate(r, rawPath, 2)
+        for (const r of repos) addCandidate(r, rawPath, 3)
+      }
+      if (!repoCandidates.length) throw new Error('该文件路径不允许查询')
+
+      const revisionsCache = new Map()
+      const resolveRevisionsForRepo = async (repo) => {
+        if (revisionsCache.has(repo.name)) return revisionsCache.get(repo.name)
+        const list = []
+        const seenRevs = new Set()
+        const tryAddRev = async (spec, label) => {
+          const rev = await gitText(repo, config, ['rev-parse', '--quiet', '--verify', '--end-of-options', `${spec}^{commit}`], signal, true)
+          if (!rev || seenRevs.has(rev)) return
+          seenRevs.add(rev)
+          list.push({ ref: label || rev.slice(0, 8), revision: rev })
+        }
+
+        for (const { label, sha } of commitEntries) {
+          if (!/^[0-9a-f]{7,40}$/iu.test(sha)) continue
+          if (matchCommitLabel(repo.name, label)) {
+            await tryAddRev(sha, sha.slice(0, 8))
+          }
+        }
+        for (const prId of uniquePrIds) {
+          await tryAddRev(`refs/workfollow-pr/${repo.remote}/${prId}/head`, `PR#${prId}`)
+        }
+        for (const refName of uniqueRefs) {
+          try {
+            const resolved = await resolveBranch(repo, config, refName, signal)
+            if (resolved && !seenRevs.has(resolved.revision)) {
+              seenRevs.add(resolved.revision)
+              list.push(resolved)
+            }
+          } catch { /* ignore invalid synthetic branch labels like PR#11→SITA */ }
+        }
+        try {
+          const def = await resolveBranch(repo, config, undefined, signal)
+          if (def && !seenRevs.has(def.revision)) {
+            seenRevs.add(def.revision)
+            list.push(def)
+          }
+        } catch { /* ignore */ }
+        revisionsCache.set(repo.name, list)
+        return list
+      }
+
+      let repo = null
+      let safePath = ''
+      let chosen = null
+
+      // Pass 1: exact path lookup across prioritized (repo, path) candidates.
+      for (const cand of repoCandidates) {
+        const revs = await resolveRevisionsForRepo(cand.repo)
+        for (const c of revs) {
+          if (await gitText(cand.repo, config, ['cat-file', '-t', `${c.revision}:${cand.safePath}`], signal, true) === 'blob') {
+            repo = cand.repo
+            safePath = cand.safePath
+            chosen = c
+            break
+          }
+        }
+        if (chosen) break
+      }
+
+      // Pass 2: if AI wrote a bare filename or partial subpath (e.g. Repay.java or com/foo/Repay.java),
+      // search the file tree of the relevant repo/branch by suffix match.
+      if (!chosen) {
+        const suffixTarget = '/' + rawPath.replace(/^\/+/u, '')
+        const searchRepos = [
+          ...new Map(repoCandidates.map((c) => [c.repo.name, c.repo])).values(),
+        ]
+        for (const candRepo of searchRepos) {
+          const revs = await resolveRevisionsForRepo(candRepo)
+          const firstRev = revs[0]
+          if (!firstRev) continue
+          const treeRes = await runGit(candRepo, config, ['ls-tree', '-r', '-z', '--name-only', firstRev.revision], {
+            signal, maxBytes: 512 * 1024, allowMissing: true,
+          })
+          if (!treeRes?.output?.length) continue
+          const entries = treeRes.output.toString('utf8').split('\0').filter(Boolean)
+          const hit = entries.find((p) =>
+            !isPrivateRelativePath(p) && (p === rawPath || p.endsWith(suffixTarget)),
+          )
+          if (hit) {
+            repo = candRepo
+            safePath = normalizePath(hit)
+            chosen = firstRev
+            break
+          }
+        }
+      }
+
+      if (!chosen || !repo) throw new Error('在对应分支中未找到该文件，可能已重命名、删除或未同步到当前工作区')
+
+      const ctxLines = integer(args.context, 15, 60)
+      const start = Math.max(1, targetStart - ctxLines)
+      const end = Math.min(Math.max(targetEnd, targetStart) + ctxLines, start + 140)
+      let linesCount = 0
+      let lastByte
+      let binary = false
+      let bytes = 32 * 1024
+      const chunks = []
+      await runGit(repo, config, ['show', '--no-textconv', `${chosen.revision}:${safePath}`], { signal, onChunk(chunk) {
+        lastByte = chunk.at(-1)
+        binary ||= chunk.includes(0)
+        for (let offset = 0; offset < chunk.length;) {
+          const nl = chunk.indexOf(10, offset)
+          const endOffset = nl < 0 ? chunk.length : nl + 1
+          if (linesCount + 1 >= start && linesCount + 1 <= end && bytes > 0) {
+            const part = chunk.subarray(offset, Math.min(endOffset, offset + bytes))
+            if (part.length) chunks.push(part)
+            bytes -= part.length
+          }
+          if (nl >= 0) linesCount++
+          offset = endOffset
+        }
+      } })
+      if (binary) throw new Error('仅支持查看文本代码文件')
+      const totalLines = linesCount + Number(lastByte !== undefined && lastByte !== 10)
+      const text = Buffer.concat(chunks).toString('utf8')
+      const rawLines = text ? text.replace(/\r?\n$/u, '').split(/\r?\n/u) : []
+      const clampedStart = Math.min(targetStart, Math.max(1, totalLines))
+      const clampedEnd = Math.min(Math.max(targetEnd, clampedStart), Math.max(1, totalLines))
+      return {
+        repo: repo.name,
+        path: safePath,
+        ref: chosen.ref,
+        commit: chosen.revision.slice(0, 8),
+        start_line: start,
+        end_line: start + rawLines.length - 1,
+        highlight_start: clampedStart,
+        highlight_end: clampedEnd,
+        total_lines: totalLines,
+        lines: rawLines.map((lineText, idx) => ({ num: start + idx, text: lineText })),
+      }
     },
   }
 }
@@ -446,11 +696,11 @@ export function registerGitBranchTools(ctx, service, scopeFor) {
       { branch: string, base_branch: string, repos: { type: 'array', items: string }, refresh: boolean }, ['branch']),
     register('wf_git_diff', '对比两个远端分支，可用 three-dot 查看开发分支引入的变更，用 two-dot 对比两棵树。' + hint,
       { target_ref: string, base_ref: string, repo: string, file_path: string, mode: { enum: ['three-dot', 'two-dot'] }, max_bytes: integer }, ['target_ref']),
-    register('wf_git_read', '读取远端分支树中的文本，可按行分页；省略 ref 时使用当前绑定的分支。',
+    register('wf_git_read', '读取远端分支树中的文本，可按行分页；省略 ref 时优先读当前绑定分支，无该分支的兄弟仓库自动回退到 master。',
       { repo: string, file_path: string, ref: string, start_line: integer, end_line: integer }, ['repo', 'file_path']),
-    register('wf_git_grep', '检索指定远端分支的文件内容，每项结果注明仓库和来源分支。',
+    register('wf_git_grep', '检索指定远端分支的文件内容，每项结果注明仓库和来源分支；省略 ref 时无该分支的兄弟仓库自动回退到 master。优先传入 repo 和 path 缩小范围，避免全仓宽正则搜索（默认最多返回 25 条、每行截断）。',
       { pattern: string, ref: string, repo: string, path: string, fixed_string: boolean, ignore_case: boolean, max_matches: integer }, ['pattern']),
-    register('wf_git_tree', '列出指定远端分支的目录结构；省略 ref 时使用当前绑定的分支。',
+    register('wf_git_tree', '列出指定远端分支的目录结构；省略 ref 时优先读当前绑定分支，无该分支的兄弟仓库自动回退到 master。',
       { repo: string, ref: string, dir: string, recursive: boolean, limit: integer }, ['repo']),
   ]
   return () => disposers.forEach(dispose => dispose())

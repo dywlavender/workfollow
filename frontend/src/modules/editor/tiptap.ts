@@ -1,6 +1,6 @@
 import type { Extensions } from '@tiptap/core'
 import type { Editor as CoreEditor } from '@tiptap/core'
-import { Node } from '@tiptap/core'
+import { Extension, Node } from '@tiptap/core'
 import Highlight from '@tiptap/extension-highlight'
 import Image from '@tiptap/extension-image'
 import Link from '@tiptap/extension-link'
@@ -42,6 +42,98 @@ export const WorkFollowTextStyle = TextStyle.extend({
           const fontSize = normalizeFontSize(attributes.fontSize)
           return fontSize ? { style: `font-size: ${fontSize}` } : {}
         },
+      },
+    }
+  },
+})
+
+export type WorkFollowTextAlignValue = 'left' | 'center' | 'right'
+
+const allowedTextAligns = new Set<WorkFollowTextAlignValue>(['left', 'center', 'right'])
+
+export const WorkFollowTextAlign = Extension.create({
+  name: 'workFollowTextAlign',
+  addGlobalAttributes() {
+    return [
+      {
+        types: ['heading', 'paragraph'],
+        attributes: {
+          textAlign: {
+            default: null,
+            parseHTML: (element: HTMLElement) => {
+              const value = element.style.textAlign?.trim().toLowerCase() as WorkFollowTextAlignValue | undefined
+              return value && allowedTextAligns.has(value) ? value : null
+            },
+            renderHTML: (attributes: { textAlign?: WorkFollowTextAlignValue | null }) => {
+              const value = attributes.textAlign
+              return value && allowedTextAligns.has(value) && value !== 'left'
+                ? { style: `text-align: ${value}` }
+                : {}
+            },
+          },
+        },
+      },
+    ]
+  },
+})
+
+const MAX_INDENT_LEVEL = 6
+
+export function adjustEditorIndent(editor: CoreEditor, delta: 1 | -1): boolean {
+  if (editor.isActive('taskItem')) {
+    return delta > 0
+      ? editor.chain().focus().sinkListItem('taskItem').run()
+      : editor.chain().focus().liftListItem('taskItem').run()
+  }
+  if (editor.isActive('listItem')) {
+    return delta > 0
+      ? editor.chain().focus().sinkListItem('listItem').run()
+      : editor.chain().focus().liftListItem('listItem').run()
+  }
+  const target = editor.isActive('heading') ? 'heading' : 'paragraph'
+  const current = Number(editor.getAttributes(target).indent) || 0
+  const next = Math.max(0, Math.min(MAX_INDENT_LEVEL, current + delta))
+  if (next === current) return false
+  return editor.chain().focus().updateAttributes(target, { indent: next || null }).run()
+}
+
+export const WorkFollowIndent = Extension.create({
+  name: 'workFollowIndent',
+  addGlobalAttributes() {
+    return [
+      {
+        types: ['heading', 'paragraph'],
+        attributes: {
+          indent: {
+            default: null,
+            parseHTML: (element: HTMLElement) => {
+              const raw = element.getAttribute('data-indent')
+              if (raw) {
+                const parsed = Number.parseInt(raw, 10)
+                if (Number.isFinite(parsed) && parsed > 0) return Math.min(MAX_INDENT_LEVEL, parsed)
+              }
+              return null
+            },
+            renderHTML: (attributes: { indent?: number | null }) => {
+              const level = Number(attributes.indent) || 0
+              return level > 0
+                ? { 'data-indent': String(level), style: `padding-inline-start: ${level * 2}em` }
+                : {}
+            },
+          },
+        },
+      },
+    ]
+  },
+  addKeyboardShortcuts() {
+    return {
+      Tab: () => {
+        if (this.editor.isActive('table') || this.editor.isActive('codeBlock')) return false
+        return adjustEditorIndent(this.editor, 1)
+      },
+      'Shift-Tab': () => {
+        if (this.editor.isActive('table') || this.editor.isActive('codeBlock')) return false
+        return adjustEditorIndent(this.editor, -1)
       },
     }
   },
@@ -272,6 +364,8 @@ export function createWorkFollowEditorExtensions(
     TaskReferenceNode,
     Underline,
     WorkFollowTextStyle,
+    WorkFollowTextAlign,
+    WorkFollowIndent,
     Highlight.configure({ multicolor: true }),
     Link.configure({ openOnClick: false }),
     WorkFollowImage.configure({ inline: false }),

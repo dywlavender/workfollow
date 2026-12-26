@@ -1,5 +1,6 @@
 import { defineStore } from 'pinia'
 
+import { ledger } from '@/api/reviews'
 import { fetchUnreadNotificationCount } from '@/services/api'
 
 export type RealtimeStatus = 'idle' | 'connecting' | 'open' | 'reconnecting'
@@ -57,6 +58,7 @@ export const useRealtimeStore = defineStore('realtime', {
   state: () => ({
     status: 'idle' as RealtimeStatus,
     unreadCount: 0,
+    pendingReviewRunsCount: 0,
     reconnectGeneration: 0,
     lastTaskChange: null as TaskChangedEvent | null,
     lastNoteChange: null as NoteChangedEvent | null,
@@ -71,6 +73,13 @@ export const useRealtimeStore = defineStore('realtime', {
         // The last known count is more useful than clearing the badge while offline.
       }
     },
+    async refreshPendingReviewRunsCount() {
+      try {
+        this.pendingReviewRunsCount = Math.max(0, await ledger.pendingRunsCount())
+      } catch {
+        // Keep last known count on transient errors.
+      }
+    },
     connect(userId: string) {
       if (connectedUserId === userId && source) return
       this.disconnect()
@@ -82,6 +91,7 @@ export const useRealtimeStore = defineStore('realtime', {
         this.status = 'open'
         if (wasOffline) this.reconnectGeneration += 1
         void this.refreshUnreadCount()
+        void this.refreshPendingReviewRunsCount()
       })
       source.addEventListener('error', () => {
         if (source) this.status = 'reconnecting'

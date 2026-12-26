@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import Counter
 from hmac import compare_digest
+import re
 from typing import Annotated
 from urllib.parse import urlencode, urlsplit
 
@@ -22,7 +23,7 @@ from app.models.team import Team, TeamMember, TeamMemberRole, TeamMemberStatus, 
 from app.models.team_note import TeamNoteCategory, TeamNoteSourceType
 from app.schemas.note import NoteCreate
 from app.schemas.team import TeamNoteCreate
-from app.services.review_ledger_service import StructuredReview, ingest
+from app.services.review_ledger_service import Run, StructuredReview, ingest_report
 from app.services import notification_dispatcher, team_note_service
 from app.services.external_notification_service import public_route_url
 from app.services.note_service import create_note
@@ -160,6 +161,115 @@ def _report_document(settings: Settings, payload: ReportContent) -> dict:
     return document
 
 
+_SEVERITY_ORDER = {"P0": 0, "P1": 1, "P2": 2}
+_LOC_LINE_RE = re.compile(r":L?(\d+(?:-L?\d+)?)$", re.IGNORECASE)
+_GENERIC_ROOT_DIRS = frozenset({
+    "src", "app", "lib", "pkg", "internal", "cmd", "test", "tests",
+    "docs", "scripts", "config", "public", "assets",
+})
+
+
+def _short_location(location: str) -> str:
+    raw = (location or "").strip().replace("\\", "/").removeprefix("./")
+    if not raw:
+        return ""
+    line_suffix = ""
+    match = _LOC_LINE_RE.search(raw)
+    if match:
+        line_suffix = ":" + match.group(1).replace("L", "").replace("l", "")
+        raw = raw[:match.start()]
+    file_part = raw.split("#", 1)[0]
+    parts = [p for p in file_part.split("/") if p]
+    if not parts:
+        return location.strip()
+    base = parts[-1]
+    app_prefix = parts[0] if len(parts) >= 2 and parts[0].lower() not in _GENERIC_ROOT_DIRS else ""
+    return f"{app_prefix}/{base}{line_suffix}" if app_prefix else f"{base}{line_suffix}"
+
+
+def _collect_notification_findings(payload: CodeReviewReport) -> list[tuple[str | None, object]]:
+    items: list[tuple[str | None, object]] = []
+    if payload.story_reviews:
+        for batch in payload.story_reviews:
+            for f in batch.findings or []:
+                items.append((batch.story_id, f))
+    elif payload.findings:
+        for f in payload.findings:
+            items.append((payload.story_id, f))
+    items.sort(key=lambda pair: _SEVERITY_ORDER.get(pair[1].severity, 9))
+    return items
+
+
+def _format_finding_line(idx: int, story_id: str | None, finding: object, *, include_impact: bool) -> str:
+    tags = [t for t in (story_id, getattr(finding, "author_name", None)) if t]
+    who = f"[{'·'.join(tags)}]" if tags else ""
+    loc = _short_location(getattr(finding, "location", ""))
+    title = getattr(finding, "title", "")
+    line = f"{idx}. [{finding.severity}]{who} {title}"
+    if loc:
+        line += f"（{loc}）"
+    if include_impact:
+        impact = (getattr(finding, "impact_text", "") or "").strip()
+        if impact:
+            short_impact = impact if len(impact) <= 45 else impact[:44] + "…"
+            line += f"：{short_impact}"
+    return line
+
+
+def _build_review_notification_texts(payload: CodeReviewReport, label: str) -> tuple[str, str]:
+    findings = _collect_notification_findings(payload)
+    if not findings:
+        return payload.summary, f"【{label}】{payload.summary}"
+
+    total = len(findings)
+    in_app_lines = [payload.summary]
+    in_app_len = len(payload.summary)
+    shown_in_app = 0
+    for idx, (story_id, f) in enumerate(findings[:8], start=1):
+        line = _format_finding_line(idx, story_id, f, include_impact=True)
+        if in_app_len + len(line) + 1 > 1400 and shown_in_app > 0:
+            break
+        in_app_lines.append(line)
+        in_app_len += len(line) + 1
+        shown_in_app += 1
+    if total > shown_in_app:
+        in_app_lines.append(f"…等共 {total} 个问题，详见完整报告")
+
+    ext_head = f"【{label}】{payload.summary}"
+    ext_lines = [ext_head]
+    ext_len = len(ext_head)
+    shown_ext = 0
+    for idx, (story_id, f) in enumerate(findings[:5], start=1):
+        line = _format_finding_line(idx, story_id, f, include_impact=False)
+        if len(line) > 110:
+            line = line[:109] + "…"
+        if ext_len + len(line) + 1 > 460 and shown_ext > 0:
+            break
+        ext_lines.append(line)
+        ext_len += len(line) + 1
+        shown_ext += 1
+    if total > shown_ext:
+        ext_lines.append(f"…等共 {total} 个问题")
+
+    return "\n".join(in_app_lines), "\n".join(ext_lines)
+
+
+def _review_pending_path(team_id: str, payload: CodeReviewReport, runs: list[Run]) -> str | None:
+    if not runs:
+        return None
+    params: dict[str, str] = {"tab": "issues", "status": "PENDING", "team_id": team_id}
+    has_findings = any(r.new_issue_count or r.persisted_issue_count for r in runs)
+    has_questions = any(r.open_question_count for r in runs)
+    if not has_findings and has_questions:
+        params["item_kind"] = "OPEN_QUESTION"
+    topic_ids = list(dict.fromkeys(r.topic_id for r in runs))
+    if len(topic_ids) == 1:
+        params["topic_id"] = topic_ids[0]
+    elif payload.branch and payload.branch not in {"patrol", payload.env_code}:
+        params["branch"] = payload.branch
+    return f"/reviews?{urlencode(params)}"
+
+
 def _publish(db: Session, settings: Settings, payload: CodeReviewReport | ChatReport, base: str) -> dict:
     document = _report_document(settings, payload)
     # Serialize publishers before checking the audit record. SQLite requires a
@@ -213,6 +323,7 @@ def _publish(db: Session, settings: Settings, payload: CodeReviewReport | ChatRe
         )
         in_app_count = external_count = 0
         deduplicated = note_id is not None
+        ingested_runs: list[Run] = []
         if note_id is None:
             active_members = db.execute(
                 select(TeamMember.user_id, TeamMember.role).join(User, User.id == TeamMember.user_id).where(
@@ -234,20 +345,40 @@ def _publish(db: Session, settings: Settings, payload: CodeReviewReport | ChatRe
                 commit=False,
             )
             note_id = note.id
-            if isinstance(payload, CodeReviewReport) and (payload.findings is not None or payload.open_questions is not None):
-                ingest(db, team.id, payload, "PATROL", note_id=note_id)
+            if isinstance(payload, CodeReviewReport):
+                ingested_runs = ingest_report(db, team.id, payload, "PATROL", note_id=note_id)
             db.add(AuditLog(
                 team_id=team.id, actor_user_id=actor_id, action=action,
                 resource_type="TEAM_NOTE", resource_id=note_id,
                 metadata_json={"idempotency_key": payload.idempotency_key, "notify_members": notify_members, **metadata},
             ))
+        elif isinstance(payload, CodeReviewReport):
+            ingested_runs = db.scalars(
+                select(Run).where(Run.team_id == team.id, Run.team_note_id == note_id).order_by(Run.created_at, Run.id)
+            ).all()
         query = urlencode({"view": "knowledge", "knowledge": note_id, "teamId": team.id})
         path = f"/notes?{query}"
-        url = f"{base}{path}" if base else public_route_url(path, settings)
+        knowledge_url = f"{base}{path}" if base else public_route_url(path, settings)
+        review_path = _review_pending_path(team.id, payload, ingested_runs) if isinstance(payload, CodeReviewReport) else None
+        review_url = (f"{base}{review_path}" if base else public_route_url(review_path, settings)) if review_path else None
+        notification_url = review_url or knowledge_url
         if notify_members and not deduplicated:
             event_key = f"{payload.idempotency_key}:{team.id}"
             label = (f"代码评审｜{team.name}｜{environment_label}" if environment_label
                      else f"团队报告｜{team.name}｜{payload.title}")
+            if isinstance(payload, CodeReviewReport):
+                notif_body, ext_msg = _build_review_notification_texts(payload, label)
+            else:
+                notif_body, ext_msg = payload.summary, f"【{label}】{payload.summary}"
+            notif_data = {
+                "eventType": event.value, "eventKey": event_key, "teamId": team.id, "teamName": team.name,
+                **extra_data,
+                "noteId": note_id, "teamNoteId": note_id,
+                "url": notification_url, "knowledgeUrl": knowledge_url,
+            }
+            if review_url and review_path:
+                notif_data["reviewUrl"] = review_url
+                notif_data["reviewPath"] = review_path
             dispatched = notification_dispatcher.dispatch_event(
                 db,
                 event=event.value,
@@ -257,26 +388,24 @@ def _publish(db: Session, settings: Settings, payload: CodeReviewReport | ChatRe
                 in_app_type=event,
                 external_type=event,
                 title=payload.title,
-                body=payload.summary,
-                external_message=f"【{label}】{payload.summary}",
-                data_json={
-                    "eventType": event.value, "eventKey": event_key, "teamId": team.id, "teamName": team.name,
-                    **extra_data,
-                    "noteId": note_id, "teamNoteId": note_id,
-                    "url": url, "knowledgeUrl": url,
-                },
+                body=notif_body,
+                external_message=ext_msg,
+                data_json=notif_data,
                 event_key=event_key,
                 settings=settings,
                 commit=False,
             )
             in_app_count, external_count = dispatched.in_app_count, dispatched.external_count
 
-        result["published"].append({
+        published_item = {
             "team_id": team.id, "team_name": team.name, "note_id": note_id,
-            "knowledge_url": url,
+            "knowledge_url": knowledge_url,
             "in_app_count": in_app_count, "external_count": external_count, "deduplicated": deduplicated,
             "notified": bool(in_app_count or external_count),
-        })
+        }
+        if review_url:
+            published_item["review_url"] = review_url
+        result["published"].append(published_item)
     db.commit()
     return result
 

@@ -5,10 +5,12 @@ import {
   GLOBAL_USER_ACTIONS, WORKSPACE_USER_ACTIONS, WORKSPACE_ADMIN_ACTIONS, SESSION_USER_ACTIONS, SESSION_ADMIN_ACTIONS,
 } from "./workfollow-authz.mjs";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { spawn } from "node:child_process";
 import { timingSafeEqual } from "node:crypto";
 import { closeSync, createReadStream, existsSync, statSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { pipeline } from "node:stream/promises";
+import { fileURLToPath } from "node:url";
 import {
   createFileFence, openPreview, createUserFiles, createUserWorkspaces, isReportShareId, isSafeFilename, isSafeId,
   registerUserFileTool, registerUserWorkspaceTools, managePersonalFile,
@@ -23,7 +25,7 @@ import { createDiagnosticsService, registerDiagnosticsTools } from "./workfollow
 
 export const name = "workfollow-dsh-bridge";
 export const inject = ["webServer", "connection", "remoteAccess", "workspaceRegistry", "sessions", "agents"];
-const BRIDGE_VERSION = "0.1.27";
+const BRIDGE_VERSION = "0.1.38";
 const ADMIN_PERMISSION_VERSION = 2;
 
 const WORKFOLLOW_PRINCIPAL_KIND = "workfollow-user";
@@ -1426,6 +1428,45 @@ export async function apply(ctx) {
     }
   });
 
+  const disposeCodeSnippetRoute = ctx.webServer.register({
+    kind: "exact",
+    path: "/internal/workfollow/code-snippet",
+    auth: "anonymous",
+    handler: async (req, res) => {
+      const reply = (status, data) => {
+        res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+        res.end(JSON.stringify(data));
+      };
+      const auth = authenticateRequest(req);
+      if ("rejection" in auth) {
+        return reply(auth.rejection, { detail: auth.rejection === 401 ? "unauthorized" : "forbidden" });
+      }
+      if (req.method !== "POST") return reply(405, { detail: "POST required" });
+      let body;
+      try {
+        body = await readJsonBody(req);
+      } catch {
+        return reply(400, { detail: "invalid JSON body" });
+      }
+      const envCode = canonicalEnvCode(body.env_code);
+      const env = envCode ? cfg.environments[envCode] : null;
+      if (!env) return reply(404, { detail: "当前环境未配置代码目录" });
+      if (auth.role !== "ROOT" && !(auth.allowedEnvs || []).map(canonicalEnvCode).includes(envCode)) {
+        logAuthzDeny({ ...auth, layer: "http", action: "code-snippet", reason: "env-not-allowed" });
+        return reply(403, { detail: "无权查看该环境代码" });
+      }
+      try {
+        const snippet = await gitBranches.readSnippet(env.path, body);
+        return reply(200, snippet);
+      } catch (err) {
+        const detail = typeof err?.message === "string" && err.message.length < 120
+          ? err.message
+          : "无法读取对应分支的代码片段";
+        return reply(404, { detail });
+      }
+    },
+  });
+
   const disposeLimitsRoute = ctx.webServer.register({
     kind: "exact",
     path: "/internal/workfollow/limits",
@@ -1651,10 +1692,88 @@ export async function apply(ctx) {
     });
   }
 
+  // 10. Optional zero-token Git PR watcher (pure `git ls-remote` polling every N minutes;
+  //     invokes DSH review only when a new or updated PR is detected).
+  let prWatchStartTimer = null;
+  let prWatchInterval = null;
+  let prWatchChild = null;
+  let prWatchWatchdog = null;
+  const automationConfigPath =
+    process.env.WF_DSH_AUTOMATION_CONFIG || resolve(dirname(cfg.configPath), "automation", "automation.json");
+  if (existsSync(automationConfigPath)) {
+    try {
+      const autoRaw = JSON.parse(readFileSync(automationConfigPath, "utf8").replace(/^\uFEFF/, ""));
+      if (autoRaw?.pr_review?.enabled === true) {
+        const intervalMin = Math.max(1, Number(autoRaw.pr_review.interval_minutes ?? 10) || 10);
+        const watchdogMin = Math.max(intervalMin * 3, 30);
+        const prWorkerPath = fileURLToPath(new URL("./automation/pr-watcher.mjs", import.meta.url));
+        const clearWatchdog = () => {
+          if (prWatchWatchdog) {
+            clearTimeout(prWatchWatchdog);
+            prWatchWatchdog = null;
+          }
+        };
+        const killStuckChild = (child, reason) => {
+          console.warn(`[workfollow-dsh-bridge] terminating stuck pr-watcher (pid=${child.pid}): ${reason}`);
+          try { child.kill("SIGTERM"); } catch {}
+          const forceTimer = setTimeout(() => {
+            if (prWatchChild === child) {
+              try { child.kill("SIGKILL"); } catch {}
+              prWatchChild = null;
+            }
+          }, 5_000);
+          forceTimer.unref?.();
+        };
+        const runPrWatcher = () => {
+          if (prWatchChild) return;
+          const child = spawn(process.execPath, [prWorkerPath, "--config", automationConfigPath], {
+            stdio: ["ignore", "inherit", "inherit"],
+            windowsHide: true,
+          });
+          prWatchChild = child;
+          clearWatchdog();
+          prWatchWatchdog = setTimeout(() => {
+            if (prWatchChild === child) killStuckChild(child, `exceeded ${watchdogMin}m watchdog`);
+          }, watchdogMin * 60_000);
+          prWatchWatchdog.unref?.();
+          child.on("close", () => {
+            if (prWatchChild === child) {
+              prWatchChild = null;
+              clearWatchdog();
+            }
+          });
+          child.on("error", (err) => {
+            if (prWatchChild === child) {
+              prWatchChild = null;
+              clearWatchdog();
+            }
+            console.warn("[workfollow-dsh-bridge] pr-watcher spawn error:", err?.message || err);
+          });
+        };
+        prWatchStartTimer = setTimeout(() => {
+          runPrWatcher();
+          prWatchInterval = setInterval(runPrWatcher, intervalMin * 60_000);
+          prWatchInterval.unref?.();
+        }, 30_000);
+        prWatchStartTimer.unref?.();
+        console.log(`[workfollow-dsh-bridge] PR watcher enabled · interval=${intervalMin}m · watchdog=${watchdogMin}m`);
+      }
+    } catch (err) {
+      console.warn("[workfollow-dsh-bridge] skipped PR watcher init:", err?.message || err);
+    }
+  }
+
   // Cleanup on plugin unload.
   ctx.effect(() => () => {
     clearInterval(pollTimer);
     clearInterval(sweepTimer);
+    if (prWatchStartTimer) clearTimeout(prWatchStartTimer);
+    if (prWatchInterval) clearInterval(prWatchInterval);
+    if (prWatchWatchdog) clearTimeout(prWatchWatchdog);
+    if (prWatchChild) {
+      try { prWatchChild.kill("SIGKILL"); } catch {}
+      prWatchChild = null;
+    }
     concurrency.close();
     if (welcomeAckTimer) clearTimeout(welcomeAckTimer);
     restoreConfigEditorReconcile();
@@ -1671,6 +1790,7 @@ export async function apply(ctx) {
     disposeTaskRoute();
     disposeTaskAgent();
     taskControl.close();
+    disposeCodeSnippetRoute();
     disposeLimitsRoute();
     disposePersonalFiles();
     disposeUserFileRoute();

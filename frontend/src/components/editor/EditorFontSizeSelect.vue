@@ -5,13 +5,17 @@ import { computed } from 'vue'
 import { normalizeFontSize, workFollowFontSizes } from '@/modules/editor/fontSizing'
 
 const props = defineProps<{
-  editor: Editor
+  editor: Editor | null
   compact?: boolean
 }>()
 
-const currentFontSize = computed(() => normalizeFontSize(props.editor.getAttributes('textStyle').fontSize) ?? '')
+const currentFontSize = computed(() => {
+  if (!props.editor || props.editor.isDestroyed) return ''
+  return normalizeFontSize(props.editor.getAttributes('textStyle').fontSize) ?? ''
+})
 
 function setFontSize(event: Event) {
+  if (!props.editor || props.editor.isDestroyed) return
   const value = normalizeFontSize((event.target as HTMLSelectElement).value)
   props.editor.chain().focus().setMark('textStyle', { fontSize: value }).run()
 }
@@ -47,6 +51,11 @@ function setFontSize(event: Event) {
   background-color: var(--color-accent-soft);
   color: var(--color-accent);
   outline: none;
+}
+
+.editor-font-size select option {
+  background-color: var(--color-bg-surface);
+  color: var(--color-text-primary);
 }
 
 .editor-font-size.compact select {

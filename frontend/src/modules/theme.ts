@@ -664,9 +664,9 @@ function themeVariables(
     '--theme-bg-hover': surfaceSet.hover,
     '--theme-bg-muted': surfaceSet.muted,
     '--theme-bg-selected': primarySoft,
-    '--theme-text-primary': isDark ? '#F3F4F6' : '#171A21',
-    '--theme-text-secondary': isDark ? '#B3B8C2' : '#5F6672',
-    '--theme-text-tertiary': isDark ? '#8A919E' : '#6B7280',
+    '--theme-text-primary': isDark ? '#F3F4F6' : '#111827',
+    '--theme-text-secondary': isDark ? '#D1D5DB' : '#333C4A',
+    '--theme-text-tertiary': isDark ? '#9CA3AF' : '#4B5563',
     '--theme-border-light': surfaceSet.borderLight,
     '--theme-border-normal': surfaceSet.borderNormal,
     '--theme-code-bg': isDark ? '#0B0D11' : '#171A21',
@@ -753,6 +753,13 @@ export function createNaiveThemeOverrides(
       textColorHoverPrimary: variables['--palette-on-primary'],
       textColorPressedPrimary: variables['--palette-on-primary'],
       textColorFocusPrimary: variables['--palette-on-primary'],
+    },
+    Card: {
+      textColor: variables['--theme-text-primary'],
+      titleTextColor: variables['--theme-text-primary'],
+    },
+    Modal: {
+      textColor: variables['--theme-text-primary'],
     },
   }
 }

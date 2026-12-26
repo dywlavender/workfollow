@@ -171,7 +171,7 @@ export function apply(ctx) {
       force: { ...boolean, description: '重新提取近期提交。' },
     }, ['env_code'])
   register('wf_publish_patrol_report',
-    '评审请同时提交 findings 与 open_questions，已完整检查且无缺陷时传 findings=[]，未完成检查应省略。将只读质量巡检报告发布至所选环境的团队知识库。通知策略由任务设置决定，正常时也要如实填写 has_issues=false 并发布。外部通知计数为入队数。只写证据、影响与修正建议，摘要和正文不包含凭据、源码大段引用或外部链接。', {
+    '评审请同时提交 findings 与 open_questions，已完整检查且无缺陷时传 findings=[]，未完成检查应省略。多故事合入同一分支时，工具会按 Git 合并链路自动拆分 DEV-故事编号与责任开发。将只读质量巡检报告发布至所选环境的团队知识库。通知策略由任务设置决定，正常时也要如实填写 has_issues=false 并发布。外部通知计数为入队数。只写证据、影响与修正建议，摘要和正文不包含凭据、源码大段引用或外部链接。', {
       env_code: string,
       branch: { ...string, description: '与提取增量差异时使用的远端分支一致。' },
       ...reviewFields,
@@ -179,7 +179,7 @@ export function apply(ctx) {
       run_id: { ...string, description: '增量评审工具返回的当前任务批次 ID。独立巡检可省略。' },
       has_issues: { ...boolean, description: '有已确认的问题才填 true。' },
       summary: { ...string, description: '一句话摘要，最多 120 字。' },
-      markdown: { ...string, description: '完整 Markdown 报告。' },
+      markdown: { ...string, description: '极简 Markdown 报告：固定三段（一句话结论 / 必改问题清单：每条只列位置、影响、怎么改、原因 / 待确认项无则省略），不写逐文件流水账和排查过程。' },
       title: string,
       category_name: string,
       team_ids: { type: 'array', items: string, description: '可从该环境已配置的接收团队中选择。' },

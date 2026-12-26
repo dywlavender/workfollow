@@ -65,9 +65,13 @@ test('installed native tools never expand the member or patrol policy implicitly
     assert(ADMIN_CHAT_TOOLS.has(tool), tool);
   }
   assert.deepEqual([...MEMBER_CHAT_TOOLS].filter(tool => !tool.startsWith('wf_')).sort(), safe.sort());
-  assert.deepEqual([...PATROL_ALLOWED_TOOLS].filter(tool => !tool.startsWith('wf_')).sort(), ['read', 'skill']);
+  assert.deepEqual([...PATROL_ALLOWED_TOOLS].filter(tool => !tool.startsWith('wf_')).sort(), ['read', 'skill', 'todo_write']);
   assert.equal([...MEMBER_CHAT_TOOLS].filter(x => x.startsWith('wf_diag_')).length, 6);
   assert.equal([...MEMBER_CHAT_TOOLS].filter(x => x.startsWith('wf_git_')).length, 6);
   assert(!PATROL_ALLOWED_TOOLS.has('wf_git_use_branch'));
+  const patchYml = readFileSync(resolve(import.meta.dirname, '../workfollow-dsh.patch.yml'), 'utf8');
+  assert.match(patchYml, /name:\s*['"]@deepseek-ai\/dsh-tool-todo['"][\s\S]{0,120}allowParallelInProgress:\s*(?:true|false)/);
+  assert.match(patchYml, /@deepseek-ai\/dsh-compaction-basic/);
+  assert.match(patchYml, /@deepseek-ai\/dsh-compaction-tool-result-pruner/);
   t.diagnostic('Native tools outside member policy: ' + [...native].filter(x => !MEMBER_CHAT_TOOLS.has(x)).sort().join(', '));
 });

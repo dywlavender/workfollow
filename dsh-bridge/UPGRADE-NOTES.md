@@ -4,6 +4,90 @@
 
 ---
 
+## 0.1.38 修复多应用工作区查看代码片段找不到仓库的问题
+
+更新 DSH 桥接（可选同步更新 WorkFollow 以支持前序遗留问题双轮提交回溯，无数据库迁移）。
+
+- **兼容多种路径写法与分支/PR 快照定位**：[workfollow-git-branch.mjs](workfollow-git-branch.mjs) 的 `readSnippet` 不再强依赖路径首段必须严格等于目录名——当 AI 省略应用目录前缀（如 `src/main/java/...`）、写成 `环境-应用名/...`、大小写不同或只写短文件名时，按 `head_commit` 关联仓库 → 同工作区兄弟仓库 → 树后缀匹配依次定位，并支持读取 `refs/workfollow-pr/<remote>/<prId>/head`、开发分支 `DEV-*`、目标分支与 `master`。
+- **前序遗留问题兼容**：[reviews.py](../backend/app/api/routes/reviews.py) 同时传入当前轮次与该问题最近出现轮次的 `head_commit` 和分支名。
+
+## 0.1.37 详情内联看代码、按分支聚合轮次与不采纳规范沉淀
+
+同时更新 WorkFollow 与 DSH 桥接（建议同步更新知识底座 `knowledge-code-review` 与 `knowledge-build` Skill）。
+
+- **数据库迁移 `0040`**：WorkFollow 重启会自动执行 `alembic upgrade head`，为 `review_issues` 新增可空字段 `decision_reason`（不采纳/误报归因分类），无数据破坏。
+- **评审详情弹窗内联查看分支代码**：[workfollow-git-branch.mjs](workfollow-git-branch.mjs) 与 [workfollow-bridge.mjs](workfollow-bridge.mjs) 新增 `/internal/workfollow/code-snippet` 只读接口，[reviews.py](../backend/app/api/routes/reviews.py) 与 [ReviewLedgerPage.vue](../frontend/src/views/ReviewLedgerPage.vue) 支持在评审卡片中直接点击代码位置展开对应提交/分支的源码片段与问题行高亮，无需本地切分支。
+- **评审记录默认按分支聚合 + 遗留待处理一次清**：新增 `/api/reviews/topics`，同一分支多轮评审默认折成 1 行展示当前去重进度，点击「共 N 轮 ▾」可展开历史演进；打开最新一轮详情时，同分支前序轮次未闭环的待处理问题会一并附在下方，无需再翻历史轮次。
+- **不采纳快捷归因与约定沉淀闭环**：点「不采纳 / 误报」时提供快捷归因（上游/框架已兜底、符合内部规范、项目背景、AI 误读代码），在「统计分析」页自动汇总待沉淀规范并支持一键复制 Markdown 草稿（贴入 `<系统>-knowledge/architecture.md`）或一键保存到团队知识库「评审背景约定」分类；评审 Skill 已同步增加命中已知架构兜底与团队约定时自动跳过的规则。
+
+## 0.1.36 优化评审问题卡片主次顺序与多应用路径展示
+
+仅需更新 WorkFollow（覆盖程序文件后重启即可；无数据库迁移；如之前未升级 `0.1.35` 桥接，可一并更新 `WorkFollow-DSH-Bridge-0.1.36.zip`）。
+
+- **评审卡片按「原因 → 影响 → 怎么改」直觉顺序展示**：[ReviewLedgerPage.vue](../frontend/src/views/ReviewLedgerPage.vue) 默认直接展示「原因」便于开发一步判真假；取消「影响」全宽黄底块，仅保留「怎么改」淡蓝高亮；「触发条件」改为按长度自适应折叠（短内容不再多点一次展开）；`+ 备注` 移至右侧弱化展示。
+- **多应用短路径保留应用名与方法名**：评审卡片位置展示为 `应用名 / 文件名#方法名:行号`（裁掉中间 `src/main/java/...` 冗余路径，点击仍复制完整路径）；后端推送通知同步保留 `应用名/文件名:行号`（[dsh_reports.py](../backend/app/api/routes/dsh_reports.py)）。
+
+## 0.1.35 多应用跨仓库上下游联合核查（防误报）
+
+更新 DSH 桥接并同步更新知识底座 `knowledge-code-review` Skill（无需动 WorkFollow，无数据库迁移）。
+
+- **PR 自动探测同系统兄弟应用与配套分支**：[pr-watcher.mjs](automation/pr-watcher.mjs) 在评审 PR 时，自动扫描同环境其他关联应用——若兄弟应用存在同故事 `DEV-*` 配套开发分支（即使尚未提 PR），自动同步并指示评审优先读该 `DEV-*` 分支；无开发分支的兄弟应用自动同步并默认读 `master`，把关联应用与分支对照表注入评审上下文。巡检工具 [patrol.mjs](automation/patrol.mjs) 同步返回同环境未变更关联应用清单。
+- **跨仓库工具默认回退 `master`**：[workfollow-git-branch.mjs](workfollow-git-branch.mjs) 统一 `wf_git_read`、`wf_git_grep`、`wf_git_tree` 的分支回退逻辑——绑定开发分支后，无该开发分支的兄弟仓库不再报错，自动回退读取 `master` 并标明来源分支。
+- **跨应用必查与防误报红线**：[knowledge-code-review/SKILL.md](../../知识底座/.agents/skills/knowledge-code-review/SKILL.md) 与 [REVIEW-DETAILS.md](../../知识底座/.agents/skills/knowledge-code-review/references/REVIEW-DETAILS.md) 明确跨应用接口/MQ/契约变更必须核对上下游源码，下游已兜底则排除，查不到下游代码一律降级为待确认项，禁止凭猜测报缺陷。
+
+## 0.1.34 评审结果易读化改造（说人话 + 分层展示 + 通知瘦身）
+
+同时更新 WorkFollow 与 DSH 桥接（建议同步更新知识底座 `knowledge-code-review` Skill；无需数据库迁移）。
+
+- **AI 输出精简说人话**：[knowledge-code-review/SKILL.md](../../知识底座/.agents/skills/knowledge-code-review/SKILL.md)、[pr-watcher.mjs](automation/pr-watcher.mjs)、[workfollow-team-reports.mjs](workfollow-team-reports.mjs) 与 [workfollow-patrol-tools.mjs](workfollow-patrol-tools.mjs) 明确标题 ≤ 25 字大白话、`impact` / `suggestion` 各 1~2 句不车轱辘重复，Markdown 报告固定三段（一句话结论 / 必改问题清单 / 待确认项），不写逐文件流水账。
+- **评审详情分层聚焦、不再满屏文字墙**：[ReviewLedgerPage.vue](../frontend/src/views/ReviewLedgerPage.vue) 默认只展示「级别 + 标题 + 短位置（点击可复制完整路径）+ 影响 + 怎么改」，把「触发条件与代码依据」和「裁决备注输入框」改为按需展开；从「待处理问题」点击某一条「去处理」时直接置顶聚焦该条，同轮其他问题默认折叠。
+- **通知路径瘦身**：[dsh_reports.py](../backend/app/api/routes/dsh_reports.py) 站内与外部推送把超长代码路径自动缩写为 `文件名:行号`（如 `Repay.java:88`）。
+
+## 0.1.33 代码评审通知直达分支待处理问题
+
+仅需更新 WorkFollow（覆盖程序文件后重启即可；无需更新 DSH 桥接，无数据库迁移）。
+
+- **评审通知链接直达「待处理问题」**：结构化代码评审（PR 评审 / 巡检）生成的站内通知点击跳转与外部推送链接，均改为直接跳转到「评审台账 → 待处理问题（`status=PENDING`）」，并自动按所属团队与本次评审分支/故事预筛（单故事/单分支按 `topic_id` 精确匹配，多故事巡检按 `branch` 匹配）。历史无结构化结果的纯 Markdown 报告仍保留跳转团队知识库；评审详情弹框内依然保留「完整报告 ↗」入口。
+- **评审台账支持 URL 筛选同步与分支筛选**：`/api/reviews/*` 新增 `branch` 精确过滤参数，`ReviewLedgerPage` 完整同步 `tab`、`status`、`team_id`、`topic_id`、`branch`、`item_kind` 等 URL 查询参数，打开/关闭评审详情弹框不再丢失筛选条件。
+
+## 0.1.32 防止长评审撑爆 128K 上下文
+
+仅需更新 DSH 桥接（建议同步更新知识底座 `knowledge-code-review/SKILL.md`；无需动 WorkFollow，无数据库迁移）。
+
+- **评审预设补齐自动压缩与大结果裁剪**：[workfollow-dsh.patch.yml](workfollow-dsh.patch.yml) 为 `workfollow-code-review` 挂载 `compaction` 组（`@deepseek-ai/dsh-compaction-basic` + `@deepseek-ai/dsh-compaction-tool-result-pruner`，超过 8 KB 的历史工具输出自动裁剪并在接近窗口上限时自动压缩，已通过真实 DSH 0.2.3-alpha.3 现场验证）。
+- **收紧 `wf_git_grep` 输出体积**：[workfollow-git-branch.mjs](workfollow-git-branch.mjs) 单次总预算由 64 KB 收紧至 16 KB、默认返回上限由 50 条降至 25 条（最大 50 条）、单行超长文本按 240 字符截断，避免一次宽正则搜索吃掉 1.5 万 Token。
+- **透出模型终止真实原因**：[dsh-client.mjs](automation/dsh-client.mjs) 的 `readTurn()` 在 `turn/end` 非正常完成时直接带出 `reason.kind` 与 `reason.error.message`（如上下文超限 400），不再只报笼统的「DSH 评审没有正常完成」。
+
+## 0.1.31 评审预设自动回退与详细错误透出
+
+仅需更新 DSH 桥接（无需重启或更新 WorkFollow，无数据库迁移）。包含 `0.1.29` 与 `0.1.30` 全部修复。
+
+- **预设容错自动回退**：[dsh-client.mjs](automation/dsh-client.mjs) 优先使用只读 `workfollow-code-review` 预设；当运行时预设缺失/失效或未加载 `knowledge-code-review` 时，自动回退到 `standard`（仍受桥接 `USER` 只读围栏约束），避免因未重启桥接或旧配置导致 PR 评审连续失败。
+- **透出真实错误原因**：DSH RPC 失败日志现在同时输出错误码与服务端具体 `message`，不再只剩单个错误码。
+
+## 0.1.30 修复 PR 监测子进程僵尸挂起与单次 RPC 超时
+
+仅需更新 DSH 桥接（无需重启或更新 WorkFollow，无数据库迁移）。包含 `0.1.29` 的 `workfollow-code-review` 预设修复。
+
+- **彻底根除 PR 监测子进程僵尸化**：[workfollow-bridge.mjs](workfollow-bridge.mjs) 改用 `spawn`（去除无用 IPC 通道）并增加看门狗超时（默认 30 分钟，`SIGTERM` 后 5 秒 `SIGKILL` 强制回收）；[pr-watcher.mjs](automation/pr-watcher.mjs) 执行完毕后显式 `process.exit`，不再因 HTTP keep-alive 句柄残留挂死子进程。
+- **单次 DSH RPC 超时保护与轮询容错**：[dsh-client.mjs](automation/dsh-client.mjs) 为 `session/modelCatalog`、`session/create`、`skills/list`、`session/selectModel`、`session/page` 增加 30 秒单次请求超时及瞬时轮询失败重试（最多 3 次），超时后主动取消会话释放 `system-code-review` 并发名额。
+- 保留 `workfollow-code-review` 只读评审预设（含 `0.1.29` 补齐的 `allowParallelInProgress: false`），不再需要临时改用 `standard` 预设。
+
+## 0.1.29 修复代码评审预设加载失败
+
+仅需更新 DSH 桥接（无需重启或更新 WorkFollow，无数据库迁移）。
+
+- 修复 `0.1.28` 在 `workfollow-dsh.patch.yml` 新增 `@deepseek-ai/dsh-tool-todo` 时遗漏必填配置 `allowParallelInProgress: false` 导致 `workfollow-code-review` 预设初始化报错 `agent-preset/invalid` 的问题；已补充契约校验并通过真实 DSH 0.2.3-alpha.3 现场启动验证。
+
+## 0.1.28 故事归属串联与纯 Git PR 自动监测
+
+同时更新 WorkFollow 与 DSH 桥接。覆盖原程序文件，保留 `.env`、`bridge.json`、`.secrets`、`.dsh-home` 和现有 `automation.json`。
+
+- **数据库迁移 `0039`**：WorkFollow 停机后用 `deploy\windows\start.bat` 重启会自动执行 `alembic upgrade head`，为评审台账新增 `story_id`、`branch`、`authors_json`、`author_name`、`author_email`、`source_branch` 可空字段及索引（建议升级前先备份 `data/workfollow.db`）。
+- **`DEV-<故事编号>` 自动归属与跨阶段串联**：普通 Merge 合入 `SITA`/`UAT` 时，桥接自动解析每个合并单元的 `DEV-*` 故事编号与真实提交人（共享文件按行号 `git blame` 精确定位），同一次巡检按故事自动拆分独立台账主题，并把 `DEV-*` 预审、PR 评审、`SITA` 和 `UAT` 轮次串联到同一主题。评审台账页新增「搜故事号 / 开发人」筛选与「责任开发」列。
+- **评审通知包含具体问题明细**：代码评审与 PR 评审触发站内通知与外部推送时，除摘要与报告链接外，自动按严重程度（`P0 → P1 → P2`）附带具体问题清单（含故事号、责任开发、问题标题与代码位置；外部 GET 推送自动控制长度上限避免超长截断）。
+- **纯 Git 10 分钟自动 PR 监测（可选，默认关闭）**：针对支持 `refs/pull/<id>/head` 与 `refs/pull/<id>/MERGE` 的 Git 平台，在 `automation/automation.json` 新增 `pr_review.enabled = true` 并重启桥接即可开启。首次运行自动记录历史 PR 为基线不重评；之后每 10 分钟零 Token 探测，仅在出现新 PR 或 PR 推送新提交时唤起评审（同一 `DEV-*` 跨多仓库自动联合评审，不同故事拆开逐个评审），默认仅发现问题时通知所属团队。
+
 ## 0.1.27 评审台账页面优化
 
 每次评审、问题台账和统计分析分为三个页签。使用同版本 WorkFollow 与 DSH 桥接更新包。数据库迁移沿用 0.1.26 的 `0038`。

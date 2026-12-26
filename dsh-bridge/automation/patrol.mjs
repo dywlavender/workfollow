@@ -10,15 +10,19 @@ import {
   runKbAnchorCheck,
 } from '../workfollow-kb-signals.mjs'
 import { randomUUID } from 'node:crypto'
-import { dirname } from 'node:path'
+import { realpathSync } from 'node:fs'
+import { dirname, relative } from 'node:path'
 import { setImmediate as yieldToEvents } from 'node:timers/promises'
 import { isMain, isSameOrInsideReal, loadPatrolConfig, logger, readJson, sameDirectory, validateGitBranch, writeJson } from './config.mjs'
 import { publicationResult } from '../workfollow-team-reports.mjs'
 import { loadBridge, resolveEnvironmentRoot } from './dsh-client.mjs'
-import { collectEnvironmentReviewMaterial, environmentReviewEvidence, prepareReviewRanges, reviewCursorKey, reviewEntry } from './review-material.mjs'
+import {
+  aggregateEnvironmentAttribution, collectEnvironmentReviewMaterial, environmentReviewEvidence,
+  extractStoryId, prepareReviewRanges, reviewCursorKey, reviewEntry,
+} from './review-material.mjs'
 import { deliverPendingReport, loadPendingReport, mergeTeamIds, noChangeReport, queueReport, reviewReportMetadata,
   reviewRunPath, reviewStatePath, saveReviewEntries, standaloneReportMetadata } from './report-delivery.mjs'
-import { syncRepos, withSyncLock } from './sync-repos.mjs'
+import { git, syncRepos, withSyncLock } from './sync-repos.mjs'
 
 const ENVIRONMENT_ID = /^[a-zA-Z0-9_-]{1,32}$/
 const SHANGHAI_DAY = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai', dateStyle: 'short' })
@@ -162,6 +166,7 @@ export async function syncAndDiff(config, args, session, signal) {
     signal?.throwIfAborted()
     const runId = randomUUID()
     const changedServices = items.map(({ target }) => target.id)
+    const attribution = aggregateEnvironmentAttribution(collected)
     writeJson(reviewRunPath(config, runId), {
       session_id: session.id, env_code: env, branch,
       metadata: reviewReportMetadata(config, env, items, branch),
@@ -177,14 +182,203 @@ export async function syncAndDiff(config, args, session, signal) {
           return match ? [prefix + match[1]] : []
         })
       }))],
+      attribution,
     })
+    const changedIdSet = new Set(changedServices)
+    const siblingRepos = selected.targets
+      .filter((t) => !changedIdSet.has(t.id))
+      .map((t) => {
+        let repo = t.id
+        try {
+          repo = relative(realpathSync(selected.root), realpathSync(t.path)).replace(/\\/g, '/') || '.'
+        } catch { /* fallback to id */ }
+        const remotePrefix = `refs/remotes/${t.remote}/`
+        const hasBranch = Boolean(branch && git(t, config, ['rev-parse', '--quiet', '--verify', `${remotePrefix}${branch}^{commit}`], { allowMissing: true }))
+        const hasMaster = Boolean(git(t, config, ['rev-parse', '--quiet', '--verify', `${remotePrefix}master^{commit}`], { allowMissing: true }))
+        const ref = hasBranch ? branch : (hasMaster ? 'master' : t.branch)
+        return { repo, ref }
+      })
+    const siblingHint = siblingRepos.length
+      ? '同系统其他未变更关联应用（涉及跨应用调用/契约核对时可按下列 repo 与 ref 用 wf_git_grep / wf_git_read 查证）：\n'
+        + siblingRepos.map((s) => `- ${s.repo}（ref="${s.ref}"）`).join('\n')
+        + '\n\n'
+      : ''
     return {
       ok: true, has_changes: true, run_id: runId, env_code: env, branch,
       changed_services: changedServices,
+      ...(siblingRepos.length ? { sibling_repos: siblingRepos } : {}),
       total_commits: collected.reduce((total, item) => total + item.range.count, 0),
-      material_text: environmentReviewEvidence(collected, config.review.commitLimit),
+      ...(attribution.stories.length ? {
+        stories: attribution.stories.map((s) => ({
+          story_id: s.story_id,
+          source_branch: s.source_branch,
+          authors: s.authors.map((a) => a.name),
+          changed_files: s.changed_files,
+          commit_count: s.commit_count,
+        })),
+      } : {}),
+      material_text: siblingHint + environmentReviewEvidence(collected, config.review.commitLimit),
     }
   }, { signal })
+}
+
+function parseLocation(location) {
+  const clean = String(location || '').trim().replace(/\\/g, '/').replace(/^\.\//u, '')
+  const lineMatch = /:L?(\d+)(?:-L?\d+)?$/iu.exec(clean)
+  const line = lineMatch ? Number(lineMatch[1]) : null
+  const withoutLine = clean.replace(/:L?\d+(?:-L?\d+)?$/iu, '')
+  const filePath = withoutLine.split('#')[0]
+  return { filePath, line }
+}
+
+function blameCommitAtLine(config, repoInfo, repoFile, line) {
+  if (!repoInfo?.path || !repoInfo?.head || !repoFile || !Number.isInteger(line) || line < 1) return null
+  try {
+    const out = git({ path: repoInfo.path }, config, [
+      'blame', '-L', `${line},${line}`, '--porcelain', repoInfo.head, '--', repoFile,
+    ], { allowMissing: true })
+    const first = out?.split('\n')[0]?.split(' ')[0]
+    return first && /^[0-9a-f]{7,40}$/iu.test(first) ? first : null
+  } catch {
+    return null
+  }
+}
+
+function buildAttributedReviewPayload(config, run, args, summary) {
+  const rawFindings = args.findings
+  const rawQuestions = args.open_questions
+  if (rawFindings === undefined && rawQuestions === undefined) return {}
+
+  const changedFiles = run ? run.changed_files ?? [] : args.changed_files ?? []
+  const attribution = run?.attribution
+  const stories = attribution?.stories ?? []
+  const fileAttributions = attribution?.file_attributions ?? {}
+  const commitMap = attribution?.commit_map ?? {}
+  const repoHeads = attribution?.repo_heads ?? {}
+  const validStoryIds = new Set(stories.map((s) => s.story_id).filter(Boolean))
+  const singleStory = stories.length === 1 ? stories[0] : null
+  const blameCache = new Map()
+
+  const resolveItem = (rawItem) => {
+    const { story_id: hintStoryRaw, ...rest } = rawItem
+    const hintStory = extractStoryId(hintStoryRaw)
+    const { filePath, line } = parseLocation(rest.location)
+    const entries = filePath ? (fileAttributions[filePath] ?? []) : []
+
+    let chosen = null
+    if (entries.length) {
+      const uniqueStories = new Set(entries.map((e) => e.story_id || '__unattributed__'))
+      const uniqueAuthors = new Set(entries.map((e) => (e.author_email || e.author_name || '').toLowerCase()).filter(Boolean))
+      if ((uniqueStories.size > 1 || uniqueAuthors.size > 1) && line) {
+        const latest = entries.at(-1)
+        const cacheKey = `${latest.repo_id}:${latest.repo_file}:${line}`
+        if (!blameCache.has(cacheKey)) {
+          blameCache.set(cacheKey, blameCommitAtLine(config, repoHeads[latest.repo_id], latest.repo_file, line))
+        }
+        const blamedHash = blameCache.get(cacheKey)
+        const blamed = blamedHash ? commitMap[latest.repo_id]?.[blamedHash] : null
+        if (blamed) chosen = blamed
+      }
+      if (!chosen && hintStory) {
+        chosen = [...entries].reverse().find((e) => e.story_id === hintStory) ?? null
+      }
+      if (!chosen) chosen = entries.at(-1)
+    } else if (hintStory && validStoryIds.has(hintStory)) {
+      const matched = stories.find((s) => s.story_id === hintStory)
+      chosen = {
+        story_id: matched.story_id,
+        source_branch: matched.source_branch,
+        author_name: matched.authors.length === 1 ? matched.authors[0].name : '',
+        author_email: matched.authors.length === 1 ? matched.authors[0].email : '',
+      }
+    } else if (singleStory) {
+      chosen = {
+        story_id: singleStory.story_id,
+        source_branch: singleStory.source_branch,
+        author_name: singleStory.authors.length === 1 ? singleStory.authors[0].name : '',
+        author_email: singleStory.authors.length === 1 ? singleStory.authors[0].email : '',
+      }
+    }
+
+    const enriched = {
+      ...rest,
+      ...((rest.author_name || chosen?.author_name) ? { author_name: (rest.author_name || chosen.author_name).slice(0, 120) } : {}),
+      ...((rest.author_email || chosen?.author_email) ? { author_email: (rest.author_email || chosen.author_email).slice(0, 200) } : {}),
+      ...((rest.source_branch || chosen?.source_branch) ? { source_branch: (rest.source_branch || chosen.source_branch).slice(0, 120) } : {}),
+    }
+    return { storyId: chosen?.story_id ?? null, item: enriched }
+  }
+
+  const findingsResolved = rawFindings?.map(resolveItem)
+  const questionsResolved = rawQuestions?.map(resolveItem)
+  const allAuthors = [...new Set(stories.flatMap((s) => s.authors.map((a) => a.name)).filter(Boolean))]
+
+  const base = {
+    ...(findingsResolved !== undefined ? { findings: findingsResolved.map((r) => r.item) } : {}),
+    ...(questionsResolved !== undefined ? { open_questions: questionsResolved.map((r) => r.item) } : {}),
+    changed_files: changedFiles,
+    ...(allAuthors.length ? { authors: allAuthors.slice(0, 50) } : {}),
+  }
+
+  const hasDevStory = stories.some((s) => s.story_id)
+  if (!hasDevStory) return base
+
+  const batches = new Map()
+  for (const s of stories) {
+    const key = s.story_id || '__unattributed__'
+    batches.set(key, {
+      story_id: s.story_id,
+      source_branch: s.source_branch,
+      authors: s.authors.map((a) => a.name).filter(Boolean).slice(0, 50),
+      changed_files: s.reviewable_files ?? [],
+      findings: findingsResolved !== undefined ? [] : undefined,
+      open_questions: questionsResolved !== undefined ? [] : undefined,
+    })
+  }
+  const ensureUnattributed = () => {
+    if (!batches.has('__unattributed__')) {
+      batches.set('__unattributed__', {
+        story_id: null,
+        source_branch: null,
+        authors: [],
+        changed_files: [],
+        findings: findingsResolved !== undefined ? [] : undefined,
+        open_questions: questionsResolved !== undefined ? [] : undefined,
+      })
+    }
+    return batches.get('__unattributed__')
+  }
+  for (const r of findingsResolved ?? []) {
+    const batch = (r.storyId && batches.get(r.storyId)) || ensureUnattributed()
+    batch.findings.push(r.item)
+  }
+  for (const r of questionsResolved ?? []) {
+    const batch = (r.storyId && batches.get(r.storyId)) || ensureUnattributed()
+    batch.open_questions.push(r.item)
+  }
+
+  const storyReviews = [...batches.values()].map((b) => {
+    const findingCount = b.findings?.length ?? 0
+    const questionCount = b.open_questions?.length ?? 0
+    const label = b.story_id || '未归属变更'
+    const who = b.authors.length ? `（${b.authors.slice(0, 3).join('、')}）` : ''
+    const storySummary = batches.size === 1
+      ? summary
+      : (findingCount || questionCount
+        ? `${label}${who}：发现 ${findingCount} 个问题${questionCount ? `，${questionCount} 个待确认项` : ''}`
+        : `${label}${who}：本轮巡检未发现问题`).slice(0, 300)
+    return {
+      ...(b.story_id ? { story_id: b.story_id } : {}),
+      ...(b.source_branch ? { source_branch: b.source_branch } : {}),
+      authors: b.authors,
+      summary: storySummary,
+      changed_files: b.changed_files,
+      ...(b.findings !== undefined ? { findings: b.findings } : {}),
+      ...(b.open_questions !== undefined ? { open_questions: b.open_questions } : {}),
+    }
+  })
+
+  return { ...base, story_reviews: storyReviews }
 }
 
 function reportText(value, label, maxLength) {
@@ -235,11 +429,9 @@ export async function publishPatrolReport(config, args, session, signal) {
     }
     const teams = resolveTeams(args.team_ids, selected.teams, run)
     const always = session.notifyPolicy === 'always'
+    const attributed = buildAttributedReviewPayload(config, run, args, summary)
     const report = {
-      ...(args.findings !== undefined || args.open_questions !== undefined ? {
-        findings: args.findings, open_questions: args.open_questions,
-        changed_files: run ? run.changed_files ?? [] : args.changed_files ?? [],
-      } : {}),
+      ...attributed,
       ...(run?.metadata ?? standaloneReportMetadata(config, env, day, title, branch, session.id)),
       env_code: env, title, summary, markdown, category_name: category,
       tags: [...new Set(['质量巡检', env, ...(branch ? [branch.slice(0, 120)] : [])])],

@@ -109,14 +109,18 @@ function items(required) {
       additionalProperties: false,
       required,
       properties: {
-        title: field,
+        title: { ...field, description: '≤25字大白话标题，直接说清什么场景会出什么错' },
         location: { ...field, description: '工作区相对路径#符号:L行号或需求条款号' },
         category: field,
         severity: { type: 'string', enum: ['P0', 'P1', 'P2'] },
-        trigger: field,
-        mechanism: field,
-        impact: field,
-        suggestion: field,
+        trigger: { ...field, description: '1句话简明触发条件，勿与后果重复' },
+        mechanism: { ...field, description: '1-2句简明代码原因，不抄大段源码' },
+        impact: { ...field, description: '1句话说清线上/业务后果' },
+        suggestion: { ...field, description: '1-2句直接可落地的改法' },
+        story_id: { ...field, description: '可选，用户故事编号如 DEV-1024；巡检有批次时自动按 Git 归属' },
+        author_name: { ...field, description: '可选，责任开发姓名；巡检有批次时自动按 Git 提取' },
+        author_email: { ...field, description: '可选，责任开发邮箱' },
+        source_branch: { ...field, description: '可选，来源开发分支' },
       },
     },
   }
@@ -144,6 +148,8 @@ export function registerReviewTool(ctx, cfg, senderFor) {
         env_code: field,
         branch: field,
         repo: field,
+        story_id: { ...field, description: '可选，用户故事编号如 DEV-1024；branch 以 DEV- 开头时自动识别' },
+        authors: { type: 'array', items: field, description: '可选，本次评审涉及的开发人姓名列表' },
         changed_files: { type: 'array', items: field },
         ...reviewFields,
       },
@@ -162,11 +168,19 @@ export function registerReviewTool(ctx, cfg, senderFor) {
         args.findings.some((f) => reviewFields.findings.items.required.some((k) => !f[k]?.trim()))
       )
         throw new Error('请补全评审参数')
+      const stripItemStory = (list) => list?.map(({ story_id: _ignored, ...rest }) => rest)
+      const payload = {
+        ...args,
+        findings: stripItemStory(args.findings),
+        ...(args.open_questions !== undefined ? { open_questions: stripItemStory(args.open_questions) } : {}),
+        sender_id: sender,
+        idempotency_key: key,
+      }
       const response = await fetch(backendUrl(cfg.workfollowUrl) + '/api/dsh/reviews/ingest', {
         method: 'POST',
         redirect: 'error',
         headers: { 'content-type': 'application/json', ...reportHeaders(cfg.internalToken, cfg.reportPublicUrl) },
-        body: JSON.stringify({ ...args, sender_id: sender, idempotency_key: key }),
+        body: JSON.stringify(payload),
         signal: AbortSignal.any([exec.signal, AbortSignal.timeout(30000)]),
       })
       const result = await response.json().catch(() => null)

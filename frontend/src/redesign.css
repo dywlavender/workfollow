@@ -1,7 +1,17 @@
 /* WorkFollow visual refresh: calm, information-first SaaS UI. */
 /* Component-level visual refresh. Shared dimensions live in layout.css. */
 
-* { scrollbar-width: thin; scrollbar-color: var(--color-border) transparent; }
+* { scrollbar-width: thin; scrollbar-color: color-mix(in srgb, var(--color-border) 80%, transparent) transparent; }
+*::-webkit-scrollbar { width: 6px; height: 6px; }
+*::-webkit-scrollbar-track { background: transparent; }
+*::-webkit-scrollbar-thumb {
+  border-radius: var(--radius-full);
+  background: color-mix(in srgb, var(--color-text-tertiary) 28%, transparent);
+}
+*::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--color-text-tertiary) 48%, transparent);
+}
+*::-webkit-scrollbar-corner { background: transparent; }
 body { background: var(--color-bg-page); }
 button, input, textarea, select { font-family: inherit; }
 time, .rail-badge, .task-view-count, .home-panel-count, .home-assignment-progress {

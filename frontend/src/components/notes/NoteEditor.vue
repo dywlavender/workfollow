@@ -54,7 +54,7 @@ import { filterStandaloneAttachments } from '@/modules/editor/attachmentReferenc
 import { formatLastSavedAt } from '@/modules/editor/saveStatus'
 import { createNoteCollaboration, type DocumentCollaborationSession, type DocumentCollaborationStatus } from '@/modules/editor/documentCollaboration'
 import { CollaborationInitializationError, initializeCollaborativeField } from '@/modules/editor/collaborationInitialization'
-import { createWorkFollowEditorExtensions, collapseAllEmptyParagraphs } from '@/modules/editor/tiptap'
+import { createWorkFollowEditorExtensions, collapseAllEmptyParagraphs, workFollowHighlightColors } from '@/modules/editor/tiptap'
 import { contentJsonSemanticallyEqual } from '@/modules/editor/contentProjection'
 import { importedTableTruncated, tableFromHtml, tableFromTsv, type ImportedTable } from '@/modules/editor/tablePaste'
 import { workFollowSlashCommands, type WorkFollowSlashCommand } from '@/modules/editor/slashCommands'
@@ -1590,6 +1590,14 @@ onBeforeUnmount(() => {
             </div>
             <div class="selection-menu-host">
               <BubbleMenu v-if="editor" :key="`bubble-${editorMountKey}`" :editor="editor" :tippy-options="bubbleMenuOptions" class="selection-menu">
+                <button type="button" :class="{ active: editor.isActive('bold') }" title="粗体" aria-label="粗体" @mousedown.prevent @click="editor.chain().focus().toggleBold().run()"><strong>B</strong></button>
+                <button type="button" :class="{ active: editor.isActive('italic') }" title="斜体" aria-label="斜体" @mousedown.prevent @click="editor.chain().focus().toggleItalic().run()"><em>I</em></button>
+                <button type="button" :class="{ active: editor.isActive('underline') }" title="下划线" aria-label="下划线" @mousedown.prevent @click="editor.chain().focus().toggleUnderline().run()"><u>U</u></button>
+                <button type="button" :class="{ active: editor.isActive('strike') }" title="删除线" aria-label="删除线" @mousedown.prevent @click="editor.chain().focus().toggleStrike().run()"><s>S</s></button>
+                <button type="button" :class="{ active: editor.isActive('code') }" title="行内代码" aria-label="行内代码" @mousedown.prevent @click="editor.chain().focus().toggleCode().run()"><code>&lt;/&gt;</code></button>
+                <button type="button" :class="{ active: editor.isActive('highlight') }" title="高亮" aria-label="高亮" @mousedown.prevent @click="editor.chain().focus().toggleHighlight({ color: workFollowHighlightColors[4].value }).run()">高亮</button>
+                <button type="button" :class="{ active: editor.isActive('link') }" title="链接" aria-label="链接" @mousedown.prevent @click="setLink">链接</button>
+                <span class="selection-menu-sep" aria-hidden="true" />
                 <button type="button" @mousedown.prevent @click="createTodoFromSelection">创建代办</button>
                 <button type="button" @mousedown.prevent @click="copySelection">复制</button>
               </BubbleMenu>

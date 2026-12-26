@@ -1,6 +1,8 @@
 """Shared ingestion for bridge reports and authenticated manual reviews."""
+import hashlib
 import json
 import re
+from types import SimpleNamespace
 import unicodedata
 from typing import Annotated, Literal
 
@@ -13,6 +15,43 @@ from app.models.todo import local_now
 
 PathText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=255)]
 Short = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
+STORY_ID_RE = re.compile(r"(?:^|[^A-Za-z0-9_])(DEV-[A-Za-z0-9][A-Za-z0-9._-]{0,59})(?=$|[^A-Za-z0-9._-])", re.I)
+
+
+def extract_story_id(text: str | None) -> str | None:
+    if not text:
+        return None
+    match = STORY_ID_RE.search(text.strip())
+    return ("DEV-" + match.group(1)[4:]) if match else None
+
+
+def parse_authors(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    try:
+        loaded = json.loads(raw)
+        if isinstance(loaded, list):
+            return [str(x).strip() for x in loaded if str(x).strip()]
+    except (ValueError, TypeError):
+        pass
+    return []
+
+
+def merge_authors(*groups) -> list[str]:
+    seen = set()
+    result = []
+    for group in groups:
+        for item in group or []:
+            clean = str(item or "").strip()
+            if not clean:
+                continue
+            key = clean.lower()
+            if key not in seen:
+                seen.add(key)
+                result.append(clean[:120])
+                if len(result) >= 50:
+                    return result
+    return result
 
 
 class Question(BaseModel):
@@ -25,6 +64,9 @@ class Question(BaseModel):
     mechanism_text: str = Field("", validation_alias=AliasChoices("mechanism_text", "mechanism"))
     impact_text: str = Field("", validation_alias=AliasChoices("impact_text", "impact"))
     suggestion_text: str = Field("", validation_alias=AliasChoices("suggestion_text", "suggestion", "fix"))
+    author_name: str | None = Field(None, max_length=120)
+    author_email: str | None = Field(None, max_length=200)
+    source_branch: str | None = Field(None, max_length=120)
 
 
 class Finding(Question):
@@ -33,11 +75,25 @@ class Finding(Question):
     impact_text: str = Field(min_length=1, validation_alias=AliasChoices("impact_text", "impact"))
 
 
+class StoryReviewBatch(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    story_id: str | None = Field(None, max_length=64)
+    source_branch: str | None = Field(None, max_length=120)
+    authors: list[Short] = Field(default_factory=list, max_length=50)
+    summary: str | None = Field(None, max_length=300)
+    changed_files: list[PathText] = Field(default_factory=list, max_length=10000)
+    findings: list[Finding] | None = Field(None, max_length=500)
+    open_questions: list[Question] | None = Field(None, max_length=500)
+
+
 class StructuredReview(BaseModel):
     findings: list[Finding] | None = Field(None, max_length=500)
     open_questions: list[Question] | None = Field(None, max_length=500)
     changed_files: list[PathText] = Field(default_factory=list, max_length=10000)
     repo: str = Field(default="all", min_length=1, max_length=120, pattern=r"^[^:]+$")
+    story_id: str | None = Field(None, max_length=64)
+    authors: list[Short] = Field(default_factory=list, max_length=50)
+    story_reviews: list[StoryReviewBatch] | None = Field(None, max_length=100)
 
 
 class Submission(StructuredReview):
@@ -127,10 +183,16 @@ def add_issue(db, run, item, kind):
 def ingest(db, team_id, data, source, actor=None, note_id=None):
     # Caller holds the team write lock. Idempotency is per team, including fan-out.
     kind = getattr(data, "review_type", "CODE")
+    story_id = None
     if kind == "CODE":
         if not data.env_code or not data.branch or len(data.branch) > 120 or ":" in data.branch:
             raise HTTPException(422, "请填写有效环境与分支")
-        key = f"code:{data.env_code}:{data.branch}:{data.repo}"
+        raw_story = getattr(data, "story_id", None)
+        story_id = extract_story_id(raw_story) if raw_story else extract_story_id(data.branch)
+        if story_id:
+            key = f"code:{data.env_code}:story:{story_id}" + ("" if data.repo == "all" else f":{data.repo}")
+        else:
+            key = f"code:{data.env_code}:{data.branch}:{data.repo}"
     else:
         if not data.doc_slug:
             raise HTTPException(422, "请填写固定文档标识或需求号")
@@ -146,14 +208,30 @@ def ingest(db, team_id, data, source, actor=None, note_id=None):
     if not topic:
         topic = Topic(team_id=team_id, review_type=kind, topic_key=key, run_count=0)
         db.add(topic)
+    run_authors = merge_authors(
+        getattr(data, "authors", None),
+        [i.author_name for i in (data.findings or []) if i.author_name],
+        [i.author_name for i in (data.open_questions or []) if i.author_name],
+    )
+    topic.story_id = story_id
     topic.env_code = data.env_code if kind == "CODE" else None
     topic.branch = data.branch if kind == "CODE" else None
-    topic.title = data.title if kind == "DESIGN" else f"{data.env_code}@{data.branch}" + (f" · {data.repo}" if data.repo != "all" else "")
+    if kind == "DESIGN":
+        topic.title = data.title
+    elif story_id:
+        topic.title = f"{story_id}" + (f" · {data.repo}" if data.repo != "all" else "")
+    else:
+        topic.title = f"{data.env_code}@{data.branch}" + (f" · {data.repo}" if data.repo != "all" else "")
+    merged_topic_authors = merge_authors(parse_authors(topic.authors_json), run_authors)
+    if merged_topic_authors:
+        topic.authors_json = json.dumps(merged_topic_authors, ensure_ascii=False)
     topic.run_count += 1
     topic.latest_run_at = local_now()
     db.flush()
     files = {normalize(p) for p in data.changed_files}
     run = Run(team_id=team_id, topic_id=topic.id, review_type=kind, source=source, round_no=topic.run_count,
+              branch=data.branch if kind == "CODE" else None,
+              authors_json=json.dumps(run_authors, ensure_ascii=False) if run_authors else None,
               summary=data.summary, team_note_id=note_id, created_by=actor, idempotency_key=data.idempotency_key,
               base_commit=data.base_commit, head_commit=data.head_commit, changed_files_json=json.dumps(sorted(files)))
     db.add(run)
@@ -170,6 +248,11 @@ def ingest(db, team_id, data, source, actor=None, note_id=None):
         elif match.last_seen_run_id != run.id:
             match.seen_rounds += 1
             match.last_seen_run_id = run.id
+            if not match.author_name and item.author_name:
+                match.author_name = item.author_name
+                match.author_email = item.author_email or match.author_email
+            if not match.source_branch and item.source_branch:
+                match.source_branch = item.source_branch
             if match.status == "AUTO_FIXED":
                 match.status, match.resolved_run_id, match.decided_at = "PENDING", None, None
             run.persisted_issue_count += 1
@@ -186,6 +269,49 @@ def ingest(db, team_id, data, source, actor=None, note_id=None):
         run.open_question_count += 1
     db.flush()
     return run
+
+
+def _sub_idempotency_key(base_key: str, suffix: str) -> str:
+    candidate = f"{base_key}:s:{suffix}"
+    if len(candidate) <= 160:
+        return candidate
+    digest = hashlib.sha256(candidate.encode("utf-8")).hexdigest()[:16]
+    return f"{base_key[:140]}:s:{digest}"
+
+
+def ingest_report(db, team_id, payload, source, actor=None, note_id=None):
+    if payload.story_reviews:
+        runs = []
+        seen_keys = set()
+        for idx, batch in enumerate(payload.story_reviews):
+            if batch.findings is None and batch.open_questions is None:
+                continue
+            story_id = extract_story_id(batch.story_id) if batch.story_id else None
+            suffix = story_id or "unattributed"
+            if suffix in seen_keys:
+                suffix = f"{suffix}:{idx}"
+            seen_keys.add(suffix)
+            sub = SimpleNamespace(
+                review_type="CODE",
+                env_code=payload.env_code,
+                branch=payload.branch,
+                repo=payload.repo,
+                story_id=story_id,
+                authors=batch.authors,
+                title=payload.title,
+                summary=(batch.summary or payload.summary)[:300],
+                base_commit=payload.base_commit,
+                head_commit=payload.head_commit,
+                changed_files=batch.changed_files,
+                findings=batch.findings,
+                open_questions=batch.open_questions,
+                idempotency_key=_sub_idempotency_key(payload.idempotency_key, suffix),
+            )
+            runs.append(ingest(db, team_id, sub, source, actor=actor, note_id=note_id))
+        return runs
+    if payload.findings is not None or payload.open_questions is not None:
+        return [ingest(db, team_id, payload, source, actor=actor, note_id=note_id)]
+    return []
 
 
 def metrics(rows):

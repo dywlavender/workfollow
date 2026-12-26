@@ -16,11 +16,16 @@ class LedgerRow:
 
 class ReviewTopic(LedgerRow, Base):
     __tablename__ = "review_topics"
-    __table_args__ = (UniqueConstraint("team_id", "topic_key"),)
+    __table_args__ = (
+        UniqueConstraint("team_id", "topic_key"),
+        Index("ix_review_topics_team_story", "team_id", "story_id"),
+    )
     topic_key = Column(String(200), nullable=False)
     title = Column(String(200), nullable=False)
+    story_id = Column(String(64))
     env_code = Column(String(32))
     branch = Column(String(120))
+    authors_json = Column(Text)
     run_count = Column(Integer, nullable=False, default=0)
     latest_run_at = Column(DateTime, nullable=False)
 
@@ -35,6 +40,8 @@ class ReviewRun(LedgerRow, Base):
     topic_id = ref("review_topics")
     source = Column(String(24), nullable=False)
     round_no = Column(Integer, nullable=False)
+    branch = Column(String(120))
+    authors_json = Column(Text)
     idempotency_key = Column(String(160), nullable=False)
     base_commit = Column(String(128))
     head_commit = Column(String(128))
@@ -50,8 +57,11 @@ class ReviewRun(LedgerRow, Base):
 
 class ReviewIssue(LedgerRow, Base):
     __tablename__ = "review_issues"
-    __table_args__ = (Index("ix_review_issues_topic_status", "topic_id", "status"),
-                      Index("ix_review_issues_team_created", "team_id", "created_at"))
+    __table_args__ = (
+        Index("ix_review_issues_topic_status", "topic_id", "status"),
+        Index("ix_review_issues_team_created", "team_id", "created_at"),
+        Index("ix_review_issues_team_author", "team_id", "author_name"),
+    )
     topic_id = ref("review_topics")
     item_kind = Column(String(16), nullable=False)
     fingerprint = Column(String(64), nullable=False)
@@ -60,11 +70,15 @@ class ReviewIssue(LedgerRow, Base):
     severity = Column(String(8), nullable=False)
     location = Column(String(255), nullable=False)
     file_path = Column(String(255))
+    author_name = Column(String(120))
+    author_email = Column(String(200))
+    source_branch = Column(String(120))
     trigger_text = Column(Text, nullable=False)
     mechanism_text = Column(Text, nullable=False)
     impact_text = Column(Text, nullable=False)
     suggestion_text = Column(Text, nullable=False)
     status = Column(String(24), nullable=False, default="PENDING")
+    decision_reason = Column(String(32))
     decision_note = Column(String(300))
     decided_by = ref("users", True)
     decided_at = Column(DateTime)

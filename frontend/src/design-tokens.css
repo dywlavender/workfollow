@@ -1,3 +1,31 @@
+/* Local offline HarmonyOS Sans SC (.woff2 only: Regular 400, Medium 500, Bold 600-700) */
+@font-face {
+  font-family: 'HarmonyOS Sans SC';
+  src: local('HarmonyOS Sans SC'), local('HarmonyOS_Sans_SC_Regular'),
+    url('@lobehub/webfont-harmony-sans-sc/fonts/HarmonyOS_Sans_SC_Regular.woff2') format('woff2');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'HarmonyOS Sans SC';
+  src: local('HarmonyOS Sans SC Medium'), local('HarmonyOS_Sans_SC_Medium'),
+    url('@lobehub/webfont-harmony-sans-sc/fonts/HarmonyOS_Sans_SC_Medium.woff2') format('woff2');
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'HarmonyOS Sans SC';
+  src: local('HarmonyOS Sans SC Bold'), local('HarmonyOS_Sans_SC_Bold'),
+    url('@lobehub/webfont-harmony-sans-sc/fonts/HarmonyOS_Sans_SC_Bold.woff2') format('woff2');
+  font-weight: 600 700;
+  font-style: normal;
+  font-display: swap;
+}
+
 /* WorkFollow design tokens: primitive -> semantic -> component. */
 :root {
   /* Primitive: neutral and status colors. Palette primitives are injected by theme.ts. */
@@ -5,9 +33,9 @@
   --neutral-50: #f7f8fa;
   --neutral-100: #f1f3f6;
   --neutral-200: #dde1e7;
-  --neutral-500: #6b7280;
-  --neutral-700: #5f6672;
-  --neutral-900: #171a21;
+  --neutral-500: #4b5563;
+  --neutral-700: #333c4a;
+  --neutral-900: #111827;
   --neutral-completed: #aeb5bf;
   --neutral-abandoned: #817a76;
   --neutral-abandoned-border: #a99c94;
@@ -20,11 +48,11 @@
   --status-danger-soft: #fff0f2;
 
   /* Primitive: type. Compact product UI uses a finite scale. */
-  --font-family-sans: Inter, "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
-  --font-family-mono: "JetBrains Mono", "SFMono-Regular", Consolas, monospace;
-  --font-size-micro: 10px;
-  --font-size-caption: 11px;
-  --font-size-label: 12px;
+  --font-family-sans: "Segoe UI Variable Text", "Segoe UI", "HarmonyOS Sans SC", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+  --font-family-mono: "Cascadia Mono", "SF Mono", "JetBrains Mono", Consolas, Menlo, monospace;
+  --font-size-micro: 11px;
+  --font-size-caption: 12px;
+  --font-size-label: 13px;
   --font-size-body-sm: 13px;
   --font-size-body: 14px;
   --font-size-title-sm: 16px;
@@ -51,9 +79,9 @@
   --line-height-document: 1.8;
   --line-height-editor: 1.85;
   --tracking-normal: 0;
-  --tracking-section: -.015em;
-  --tracking-heading: -.02em;
-  --tracking-tight: -.025em;
+  --tracking-section: -.01em;
+  --tracking-heading: -.01em;
+  --tracking-tight: -.01em;
   --tracking-display: -.035em;
   --tracking-label: .04em;
   --tracking-wide: .05em;
@@ -451,7 +479,7 @@
   --note-native-body-line-height: 1.74;
   --note-native-body-line-height-compact: 1.66;
   --note-native-body-line-height-comfortable: 1.82;
-  --font-family-serif: "Songti SC", "Noto Serif SC", Georgia, serif;
+  --font-family-serif: "Songti SC", "Noto Serif SC", "STSong", "SimSun", Georgia, serif;
   --note-folder-blue: #3b6fd8;
   --note-folder-amber: #d97b29;
   --note-folder-purple: #8454c4;
