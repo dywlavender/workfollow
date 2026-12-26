@@ -52,7 +52,7 @@ const topics = computed(() => (reviewList.value?.mode === 'topics' ? reviewList.
 const runs = computed(() => (reviewList.value?.mode === 'runs' ? reviewList.value.items : []))
 const issues = computed(() => (reviewList.value?.mode === 'issues' ? reviewList.value.items : []))
 const conventions = ref<ConventionsData>()
-const publishTeamId = ref('')
+const publishTeamId = ref<string | null>(null)
 const publishingConventions = ref(false)
 const detail = ref<Detail>()
 const kind = ref('FINDING')
@@ -237,7 +237,7 @@ async function refresh(requestedPage = page.value) {
       conventions.value = conv
       const teamIds = Object.keys(data.teams)
       if (!publishTeamId.value || !(publishTeamId.value in data.teams)) {
-        publishTeamId.value = filters.team_id || (teamIds.length === 1 ? teamIds[0] : '')
+        publishTeamId.value = filters.team_id || (teamIds.length === 1 ? teamIds[0] : null)
       }
     } else {
       const [data, list] = await Promise.all([ledger.stats({ ...filters }), fetchReviewPage(requestedPage)])
