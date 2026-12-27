@@ -18,7 +18,10 @@ export default defineConfig(() => {
       rollupOptions: {
         output: {
           manualChunks(id) {
-            if (id.includes('/node_modules/@tiptap/') || id.includes('/node_modules/@tiptap/pm/') || id.includes('/node_modules/prosemirror-')) return 'tiptap-vendor'
+            if (
+              (id.includes('/node_modules/@tiptap/') || id.includes('/node_modules/@tiptap/pm/') || id.includes('/node_modules/prosemirror-'))
+              && !id.includes('/node_modules/prosemirror-markdown/')
+            ) return 'tiptap-vendor'
             if (id.includes('/node_modules/naive-ui/')
               || id.includes('/node_modules/vueuc/')
               || id.includes('/node_modules/vooks/')

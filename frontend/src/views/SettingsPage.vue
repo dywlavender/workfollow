@@ -86,8 +86,15 @@ function selectSection(section: SettingsSection) {
   void router.replace({ query })
 }
 const nicknameDraft = ref('')
+const employeeNoDraft = ref('')
+const gitIdentitiesDraft = ref('')
 const profileSaving = ref(false)
-const profileDirty = computed(() => nicknameDraft.value.trim() !== (authStore.user?.nickname ?? ''))
+const profileDirty = computed(
+  () =>
+    nicknameDraft.value.trim() !== (authStore.user?.nickname ?? '') ||
+    employeeNoDraft.value.trim() !== (authStore.user?.employeeNo ?? '') ||
+    gitIdentitiesDraft.value.trim() !== (authStore.user?.gitIdentities ?? ''),
+)
 const agentTokenStatus = ref<AgentTokenStatus | null>(null)
 const agentTokenLoading = ref(false)
 const revealedAgentToken = ref('')
@@ -110,9 +117,17 @@ const paletteGroups = computed(() => [
   },
 ])
 
-watch(() => authStore.user?.nickname, (nickname) => {
-  if (!profileSaving.value) nicknameDraft.value = nickname ?? ''
-}, { immediate: true })
+watch(
+  () => [authStore.user?.nickname, authStore.user?.employeeNo, authStore.user?.gitIdentities] as const,
+  ([nickname, employeeNo, gitIdentities]) => {
+    if (!profileSaving.value) {
+      nicknameDraft.value = nickname ?? ''
+      employeeNoDraft.value = employeeNo ?? ''
+      gitIdentitiesDraft.value = gitIdentities ?? ''
+    }
+  },
+  { immediate: true },
+)
 
 watch(activeSection, (section) => {
   if (section === 'account' && agentTokenStatus.value === null) void loadAgentTokenStatus()
@@ -205,6 +220,8 @@ async function signOut() {
 
 async function saveProfile() {
   const nickname = nicknameDraft.value.trim()
+  const employeeNo = employeeNoDraft.value.trim() || null
+  const gitIdentities = gitIdentitiesDraft.value.trim() || null
   if (!nickname) {
     feedback.error('昵称不能为空。')
     return
@@ -212,11 +229,13 @@ async function saveProfile() {
   if (!profileDirty.value) return
   profileSaving.value = true
   try {
-    await authStore.updateProfile({ nickname })
-    nicknameDraft.value = nickname
-    feedback.success('昵称已保存。')
+    const updated = await authStore.updateProfile({ nickname, employeeNo, gitIdentities })
+    nicknameDraft.value = updated.nickname
+    employeeNoDraft.value = updated.employeeNo ?? ''
+    gitIdentitiesDraft.value = updated.gitIdentities ?? ''
+    feedback.success('账号资料已保存。')
   } catch (cause: any) {
-    feedback.error(cause?.response?.data?.detail ?? '保存昵称失败，请稍后重试。')
+    feedback.error(cause?.response?.data?.detail ?? '保存账号资料失败，请稍后重试。')
   } finally {
     profileSaving.value = false
   }
@@ -353,10 +372,32 @@ async function saveProfile() {
               <input id="account-nickname" v-model="nicknameDraft" type="text" maxlength="120" autocomplete="nickname" />
               <small>这个名称会显示在侧边栏和团队协作成员列表中。</small>
             </label>
+            <label for="account-employee-no">
+              <span>工号</span>
+              <input
+                id="account-employee-no"
+                v-model="employeeNoDraft"
+                type="text"
+                maxlength="64"
+                placeholder="例如：012345 或 E10086（留空则默认使用登录用户名）"
+              />
+              <small>用于外部通知定向推送（userIds 参数）及代码评审 Git 提交者精准匹配；用中文名注册的账号请在此填写工号。</small>
+            </label>
+            <label for="account-git-identities">
+              <span>Git 邮箱 / 其他别名（选填）</span>
+              <input
+                id="account-git-identities"
+                v-model="gitIdentitiesDraft"
+                type="text"
+                maxlength="500"
+                placeholder="例如：zhangsan@corp.com, zhangsan（多个用逗号分隔）"
+              />
+              <small>若 Git 提交使用的不是工号，可在此补充邮箱或别名用于代码评审归属匹配。</small>
+            </label>
             <footer>
               <span>用户名不可修改。</span>
               <button class="primary-button" type="submit" :disabled="profileSaving || !profileDirty">
-                {{ profileSaving ? '保存中…' : '保存昵称' }}
+                {{ profileSaving ? '保存中…' : '保存资料' }}
               </button>
             </footer>
           </form>

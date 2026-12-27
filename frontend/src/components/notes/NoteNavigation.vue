@@ -415,7 +415,6 @@ function formatSharedRecipients(note: SharedByMeNote): string {
             <button type="button" class="note-native-tree-note-btn" @click="selectPersonalNote(note)">
               <IconFileText :size="14" />
               <span class="note-native-tree-note-title">{{ note.title || '未命名笔记' }}</span>
-              <em class="note-native-count">{{ dayjs(note.updatedAt).format('M/D') }}</em>
             </button>
             <button type="button" class="note-native-tree-note-delete" aria-label="删除笔记" @click.stop="emit('removeNote', note)">
               <IconTrash :size="13" />
@@ -582,7 +581,6 @@ function formatSharedRecipients(note: SharedByMeNote): string {
                         <button type="button" class="note-native-tree-note-btn" @click="emit('selectKnowledge', item)">
                           <IconFileText :size="14" />
                           <span class="note-native-tree-note-title">{{ item.title || '未命名知识' }}</span>
-                          <em class="note-native-count">{{ dayjs(item.updatedAt).format('M/D') }}</em>
                         </button>
                       </div>
                       <p v-if="!uncategorizedKnowledge.length && !categories.length" class="note-native-empty-folder" :style="{ '--depth': 1 }">暂无团队知识</p>
@@ -625,7 +623,6 @@ function formatSharedRecipients(note: SharedByMeNote): string {
                         <button type="button" class="note-native-tree-note-btn" @click="emit('selectKnowledge', item)">
                           <IconFileText :size="14" />
                           <span class="note-native-tree-note-title">{{ item.title || '未命名知识' }}</span>
-                          <em class="note-native-count">{{ dayjs(item.updatedAt).format('M/D') }}</em>
                         </button>
                       </div>
                       <p v-if="!(knowledgeByCategory.get(category.id)?.length)" class="note-native-empty-folder" :style="{ '--depth': 1 }">空分类</p>
@@ -648,7 +645,6 @@ function formatSharedRecipients(note: SharedByMeNote): string {
                       <span class="note-native-collab-item-title">{{ item.title || '未命名知识' }}</span>
                       <span class="note-native-collab-item-meta">
                         <span>{{ item.category?.name ?? '未分类' }}</span>
-                        <em>{{ dayjs(item.updatedAt).format('M/D') }}</em>
                       </span>
                     </button>
                   </div>
@@ -692,7 +688,6 @@ function formatSharedRecipients(note: SharedByMeNote): string {
                       <span class="note-native-collab-item-meta">
                         <span>{{ item.sharedBy.nickname }}</span>
                         <span class="note-native-collab-pill" :class="{ editable: item.permission === 'EDITABLE' }">{{ item.permission === 'EDITABLE' ? '可编辑' : '只读' }}</span>
-                        <em>{{ dayjs(item.updatedAt).format('M/D') }}</em>
                       </span>
                     </button>
                   </div>
@@ -733,7 +728,6 @@ function formatSharedRecipients(note: SharedByMeNote): string {
                       <span class="note-native-collab-item-title">{{ item.title || '未命名笔记' }}</span>
                       <span class="note-native-collab-item-meta">
                         <span>{{ formatSharedRecipients(item) }}</span>
-                        <em>{{ dayjs(item.updatedAt).format('M/D') }}</em>
                       </span>
                     </button>
                     <button type="button" class="note-native-collab-item-delete" aria-label="删除笔记" @click.stop="emit('removeNote', item)">

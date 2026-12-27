@@ -2,11 +2,11 @@ import { kbEvalTools } from './workfollow-kb-eval.mjs'
 import { auditTools } from "./workfollow-usage-audit.mjs";
 import { GIT_QUERY_TOOLS, GIT_USE_BRANCH } from "./workfollow-git-branch.mjs";
 import { TEAM_REPORT_TOOL } from "./workfollow-team-reports.mjs";
-import { DIAGNOSTIC_TOOLS } from "./workfollow-diagnostics.mjs";
+import { DIAGNOSTIC_DB_TOOLS, DIAGNOSTIC_TOOLS } from "./workfollow-diagnostics.mjs";
 import { NOTE_QUERY_TOOLS, kbSyncTools } from "./workfollow-notes-tools.mjs";
 
 export const PATROL_ALLOWED_TOOLS = new Set([
-  "read", "skill", "todo_write", "wf_sync_and_diff", "wf_publish_patrol_report", ...auditTools, ...kbEvalTools, ...kbSyncTools, ...GIT_QUERY_TOOLS,
+  "read", "skill", "todo_write", "wf_sync_and_diff", "wf_publish_patrol_report", ...auditTools, ...kbEvalTools, ...kbSyncTools, ...GIT_QUERY_TOOLS, ...DIAGNOSTIC_DB_TOOLS,
 ]);
 export const MEMBER_CHAT_TOOLS = new Set([
   "read", "glob", "grep", "skill", "todo_write", "ask_user_question", "present",

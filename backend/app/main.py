@@ -15,6 +15,7 @@ from app.db.session import SessionLocal
 from app.models.agent_action import AgentActionLog
 from app.services.external_notification_service import NotificationWorker
 from app.services.search_index_service import repair_fts_index
+from app.services.sql_validation_service import SqlValidationWorker
 from app.services.template_service import seed_builtin_templates
 
 
@@ -61,9 +62,12 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         repair_fts_index(db)
     notification_worker = NotificationWorker(settings)
     notification_worker.start()
+    sql_validation_worker = SqlValidationWorker(settings)
+    sql_validation_worker.start()
     try:
         yield
     finally:
+        sql_validation_worker.stop()
         notification_worker.stop()
 
 

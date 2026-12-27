@@ -564,9 +564,10 @@ function metadataFromTodo(todo) {
 const knownBlockNodes = new Set([
   'doc', 'paragraph', 'heading', 'blockquote', 'codeBlock', 'bulletList', 'orderedList',
   'listItem', 'taskList', 'taskItem', 'horizontalRule', 'table', 'tableRow', 'tableCell',
-  'tableHeader', 'image', 'taskReference',
+  'tableHeader', 'image', 'taskReference', 'diagramBlock', 'callout', 'toggle',
+  'columns', 'column', 'mathBlock', 'fileCard', 'bookmark',
 ])
-const knownInlineNodes = new Set(['text', 'hardBreak'])
+const knownInlineNodes = new Set(['text', 'hardBreak', 'mathInline', 'dateChip', 'wikiLink', 'inlineTag'])
 const inlineContainers = new Set(['paragraph', 'heading', 'codeBlock'])
 
 /**
@@ -623,7 +624,8 @@ function bootstrapSchema(root) {
     if (type === 'doc') { add(type, null, 'block*'); continue }
     if (type === 'text') { add(type, 'inline'); continue }
     if (type === 'paragraph' || type === 'heading' || type === 'codeBlock') { add(type, 'block', 'inline*'); continue }
-    if (type === 'blockquote') { add(type, 'block', 'block+'); continue }
+    if (type === 'blockquote' || type === 'callout' || type === 'toggle' || type === 'column') { add(type, 'block', 'block+'); continue }
+    if (type === 'columns') { add(type, 'block', 'column+'); continue }
     if (type === 'bulletList' || type === 'orderedList' || type === 'taskList') {
       add(type, 'block', type === 'taskList' ? 'taskItem+' : 'listItem+')
       continue
@@ -632,11 +634,22 @@ function bootstrapSchema(root) {
     if (type === 'table') { add(type, 'block', 'tableRow+'); continue }
     if (type === 'tableRow') { add(type, 'block', '(tableCell|tableHeader)+'); continue }
     if (type === 'tableCell' || type === 'tableHeader') { add(type, 'block', 'block+'); continue }
-    if (type === 'horizontalRule' || type === 'image' || type === 'taskReference') {
+    if (
+      type === 'horizontalRule'
+      || type === 'image'
+      || type === 'taskReference'
+      || type === 'diagramBlock'
+      || type === 'mathBlock'
+      || type === 'fileCard'
+      || type === 'bookmark'
+    ) {
       add(type, 'block', undefined, true)
       continue
     }
-    if (type === 'hardBreak') { add(type, 'inline', undefined, true); continue }
+    if (type === 'hardBreak' || type === 'mathInline' || type === 'dateChip' || type === 'wikiLink' || type === 'inlineTag') {
+      add(type, 'inline', undefined, true)
+      continue
+    }
     if (inlineNodes.has(type)) add(type, 'inline', undefined, true)
     else add(type, 'block', undefined, true)
   }
@@ -681,8 +694,19 @@ function legacyDescriptionToContentJson(description) {
 function contentJsonHasText(contentJson) {
   if (!contentJson || typeof contentJson !== 'object') return false
   if (contentJson.type === 'text' && typeof contentJson.text === 'string' && contentJson.text.length > 0) return true
-  // diagramBlock（流程图）与 image/taskReference 一样属于非文字正文内容
-  if (contentJson.type === 'image' || contentJson.type === 'taskReference' || contentJson.type === 'diagramBlock') return true
+  // diagramBlock / 数学公式 / 卡片 / 行内芯片等均属于非空正文内容
+  if (
+    contentJson.type === 'image'
+    || contentJson.type === 'taskReference'
+    || contentJson.type === 'diagramBlock'
+    || contentJson.type === 'mathBlock'
+    || contentJson.type === 'mathInline'
+    || contentJson.type === 'fileCard'
+    || contentJson.type === 'bookmark'
+    || contentJson.type === 'dateChip'
+    || contentJson.type === 'wikiLink'
+    || contentJson.type === 'inlineTag'
+  ) return true
   return Array.isArray(contentJson.content) && contentJson.content.some(contentJsonHasText)
 }
 

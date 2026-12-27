@@ -56,6 +56,10 @@ async function read(notification: Notification) {
     }
     const teamNoteId = typeof notification.dataJson.teamNoteId === 'string' ? notification.dataJson.teamNoteId : null
     const teamId = typeof notification.dataJson.teamId === 'string' ? notification.dataJson.teamId : null
+    if (notification.dataJson.eventType === 'SQL_VALIDATION_REPORT' && typeof notification.dataJson.runId === 'string' && teamId) {
+      await router.push({ path: '/sql-validation', query: { teamId, run: notification.dataJson.runId } })
+      return
+    }
     if (isTeamReport(notification) && teamNoteId && teamId) {
       await router.push({ path: '/notes', query: { view: 'knowledge', knowledge: teamNoteId, teamId } })
       return

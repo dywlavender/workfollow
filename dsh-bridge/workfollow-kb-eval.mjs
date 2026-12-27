@@ -307,13 +307,74 @@ export async function collectKbHealth(dir,range,cfg,_post,args) {
   const unusedList = [...docs].sort()
   const brokenSet = new Set()
   const unanchoredSet = new Set()
+  const bloatWarnings = []
   for (const s of anchorCheck?.skills ?? []) {
     for (const issue of s.issues ?? []) if (issue.doc) brokenSet.add(`${s.skill}/${issue.doc}`)
     for (const d of s.unanchored_business_docs ?? []) if (d) unanchoredSet.add(`${s.skill}/${d}`)
+    for (const w of s.bloat_warnings ?? []) {
+      bloatWarnings.push({ skill: s.skill, doc: `${s.skill}/${w.doc}`, line: w.line, kind: w.kind, detail: w.detail })
+    }
   }
   const cleanupCandidates = unusedList
     .filter((d) => brokenSet.has(d) || unanchoredSet.has(d))
     .map((doc) => ({ doc, reason: brokenSet.has(doc) ? 'unused_and_broken_anchor' : 'unused_and_unanchored' }))
+
+  // Best-effort fetch of Review Ledger noise redline & recurring mechanical findings (never blocks KB health)
+  let ledgerNoise = null
+  if (cfg.workfollowUrl && cfg.internalToken && !cfg.skipLedgerNoiseFetch) {
+    try {
+      const resp = await fetch(`${cfg.workfollowUrl}/api/dsh/reviews/noisy-categories?days=${Math.max(range.length, 30)}`, {
+        method: 'GET',
+        headers: { 'x-wf-internal-token': cfg.internalToken },
+        redirect: 'error',
+        signal: AbortSignal.timeout(5000),
+      })
+      if (resp.ok) ledgerNoise = await resp.json()
+    } catch { /* ignore when offline or endpoint unavailable */ }
+  }
+
+  const subtractionCandidates = []
+  const seenSub = new Set()
+  const addSub = (doc, reason, detail) => {
+    const key = `${doc}|${reason}`
+    if (!doc || seenSub.has(key)) return
+    seenSub.add(key)
+    subtractionCandidates.push({ doc, reason, detail })
+  }
+  for (const w of bloatWarnings) addSub(w.doc, w.kind, w.detail)
+  for (const c of cleanupCandidates) addSub(c.doc, c.reason, '长期零命中且存在断链或零锚点，建议归档删减')
+  for (const s of samples) {
+    if (s.type === 'stale_or_misleading' && s.reason === 'search_after_doc') {
+      for (const d of s.docs ?? []) addSub(d, 'misleading_triggers_heavy_search', '读完该文档后仍触发 ≥12 次检索，疑似内容过时或过于笼统')
+    }
+  }
+
+  const staticRuleCandidates = []
+  const seenStatic = new Set()
+  for (const item of ledgerNoise?.recurring_mechanical ?? []) {
+    const key = `${item.category}|${item.severity}`
+    seenStatic.add(key)
+    staticRuleCandidates.push({
+      source: 'review_ledger',
+      category: item.category,
+      severity: item.severity,
+      count: item.count,
+      sample_titles: item.sample_titles ?? [],
+      recommendation: '该类机械/规范问题在近 30 天反复出现，建议下沉为 Lint / Checkstyle / CI 脚本或单测，减少重复大模型评审成本',
+    })
+  }
+  const MECHANICAL_CAT_RE = /规范|日志|注释|风格|隐性规格|命名|格式/
+  for (const entry of reviewFixThrough.by_category ?? []) {
+    if (entry.total >= 3 && MECHANICAL_CAT_RE.test(entry.category) && ![...seenStatic].some((k) => k.startsWith(`${entry.category}|`))) {
+      staticRuleCandidates.push({
+        source: 'patrol_outcomes',
+        category: entry.category,
+        count: entry.total,
+        recommendation: '该类问题多次出现，建议评估能否下沉为静态检查或模板单测',
+      })
+    }
+  }
+
   const metrics={skill_trigger_rate:sessions.length?triggered/sessions.length:null,users:members.size,sessions:sessions.length,turns,tokens,corrupt_lines:corrupt,truncated,implicit_corrections:corrected,
     positive:[...votes.values()].filter(v=>v.rating==='positive').length,negative:samples.filter(s=>s.type==='negative_feedback').length,
     skills:[...skills].sort().map(name=>{
@@ -323,6 +384,10 @@ export async function collectKbHealth(dir,range,cfg,_post,args) {
     hit:averages(sessions.filter(s=>s.hit)),miss:averages(sessions.filter(s=>!s.hit)),
     stale_doc_candidates:[...stale.values()],semantic_drift_candidates:semanticDrift,blind_spot_dirs:dirs,unused_kb_docs:unusedList,
     cleanup_candidates:cleanupCandidates,
+    ...(bloatWarnings.length ? { kb_bloat_warnings: bloatWarnings } : {}),
+    ...(subtractionCandidates.length ? { subtraction_candidates: subtractionCandidates } : {}),
+    ...(staticRuleCandidates.length ? { static_rule_candidates: staticRuleCandidates } : {}),
+    ...(ledgerNoise?.noisy_categories?.length ? { ledger_noisy_categories: ledgerNoise.noisy_categories } : {}),
     ...(anchorCheck && anchorCheck.status !== 'skipped' ? { anchor_check: anchorCheck } : {}),
     review_fix_through: reviewFixThrough,
     infra_health: infraHealth}
@@ -331,6 +396,9 @@ export async function collectKbHealth(dir,range,cfg,_post,args) {
   const hasSignalFindings = (anchorCheck?.total_issues ?? 0) > 0
     || semanticDrift.length > 0
     || (reviewFixThrough.noisy_categories?.length ?? 0) > 0
+    || (ledgerNoise?.noisy_categories?.length ?? 0) > 0
+    || subtractionCandidates.length > 0
+    || staticRuleCandidates.length > 0
     || infraHealth.sync_failures.length > 0
     || infraHealth.diagnostics_alerts.length > 0
   const result={ok:true,date:range.at(-1),days:range.length,sessions:sessions.length,page,has_findings:samples.some(s=>s.type!=='repeated_hotspots') || hasSignalFindings,items:[]}

@@ -53,7 +53,7 @@ export const useAuthStore = defineStore('auth', {
         this.loading = false
       }
     },
-    async updateProfile(payload: { nickname: string }) {
+    async updateProfile(payload: { nickname: string; employeeNo?: string | null; gitIdentities?: string | null }) {
       const updated = await updateCurrentUser(payload)
       this.user = updated
       return updated

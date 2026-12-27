@@ -60,6 +60,8 @@ export interface User {
   id: string
   username: string
   nickname: string
+  employeeNo?: string | null
+  gitIdentities?: string | null
   avatarUrl: string | null
   systemRole: 'ROOT' | 'NORMAL'
   canCreateTeam: boolean
@@ -95,7 +97,11 @@ export async function fetchCurrentUser(): Promise<User> {
   return data
 }
 
-export async function updateCurrentUser(payload: { nickname: string }): Promise<User> {
+export async function updateCurrentUser(payload: {
+  nickname: string
+  employeeNo?: string | null
+  gitIdentities?: string | null
+}): Promise<User> {
   const { data } = await api.patch<User>('/auth/me', payload)
   return data
 }
@@ -152,6 +158,14 @@ export async function putAdminUserPermissions(userId: string, payload: { canCrea
 
 export async function putAdminUserSystemRole(userId: string, systemRole: User['systemRole']): Promise<User> {
   const { data } = await api.patch<User>(`/admin/users/${userId}/system-role`, { systemRole })
+  return data
+}
+
+export async function putAdminUserGitIdentities(
+  userId: string,
+  payload: { employeeNo?: string | null; gitIdentities?: string | null },
+): Promise<User> {
+  const { data } = await api.patch<User>(`/admin/users/${userId}/git-identities`, payload)
   return data
 }
 
@@ -685,6 +699,50 @@ export async function copyNote(id: string): Promise<Note> {
   return data
 }
 
+export interface NoteBacklinkItem {
+  kind: 'note' | 'knowledge' | 'task'
+  id: string
+  blockId: string | null
+  title: string
+  location: string
+  updatedAt: string | null
+}
+
+export interface NoteLinkPreview {
+  kind: 'note' | 'task' | 'knowledge'
+  id: string
+  title: string
+  location: string
+  excerpt: string
+  isFavorite?: boolean
+  status?: string
+  completed?: boolean
+  tags?: string[]
+  updatedAt?: string | null
+}
+
+export interface BookmarkPreview {
+  url: string
+  title: string
+  description: string
+  favicon: string
+}
+
+export async function fetchNoteBacklinks(noteId: string): Promise<NoteBacklinkItem[]> {
+  const { data } = await api.get<NoteBacklinkItem[]>(`/notes/${noteId}/backlinks`)
+  return data
+}
+
+export async function fetchNotePreview(noteId: string): Promise<NoteLinkPreview> {
+  const { data } = await api.get<NoteLinkPreview>(`/notes/${noteId}/preview`)
+  return data
+}
+
+export async function fetchBookmarkPreview(url: string): Promise<BookmarkPreview> {
+  const { data } = await api.post<BookmarkPreview>('/notes/bookmark-preview', { url })
+  return data
+}
+
 export type SearchScope = 'all' | 'personal' | 'shared' | 'knowledge'
 export interface SearchExcerptPart { text: string; matched: boolean }
 export interface SearchItem {
@@ -908,7 +966,7 @@ export interface TeamNote {
   categoryId: string | null
   category: KnowledgeCategory | null
   tags: string[]
-  sourceType: 'ADMIN_CREATED' | 'MEMBER_SUBMISSION' | 'ASSISTANT_REPORT'
+  sourceType: 'ADMIN_CREATED' | 'MEMBER_SUBMISSION' | 'ASSISTANT_REPORT' | 'KNOWLEDGE_MIRROR'
   sourceNoteId: string | null
   sourceAuthorId: string | null
   sourceAuthor: User | null
@@ -934,7 +992,7 @@ export interface TeamNoteListItem {
   categoryId: string | null
   category: KnowledgeCategory | null
   tags: string[]
-  sourceType: 'ADMIN_CREATED' | 'MEMBER_SUBMISSION' | 'ASSISTANT_REPORT'
+  sourceType: 'ADMIN_CREATED' | 'MEMBER_SUBMISSION' | 'ASSISTANT_REPORT' | 'KNOWLEDGE_MIRROR'
   sourceNoteId: string | null
   sourceAuthorId: string | null
   sourceAuthor: User | null

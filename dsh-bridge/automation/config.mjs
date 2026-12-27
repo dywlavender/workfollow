@@ -332,6 +332,30 @@ export function loadConfig(path = DEFAULT_CONFIG) {
   if (!Array.isArray(prTargetBranches)) throw new Error('pr_review.target_branches 必须是分支名列表')
   const prEnvs = prRaw.envs ?? []
   if (!Array.isArray(prEnvs)) throw new Error('pr_review.envs 必须是环境码列表')
+  const prNoiseRaw = prRaw.noise_policy && typeof prRaw.noise_policy === 'object' ? prRaw.noise_policy : {}
+  const fpThreshold = prNoiseRaw.fp_threshold === undefined ? 0.25 : Number(prNoiseRaw.fp_threshold)
+  if (!Number.isFinite(fpThreshold) || fpThreshold < 0.05 || fpThreshold > 1) {
+    throw new Error('pr_review.noise_policy.fp_threshold 必须在 0.05 到 1 之间')
+  }
+  const kbMirrorRaw = raw.kb_mirror && typeof raw.kb_mirror === 'object' ? raw.kb_mirror : {}
+  const kbMirrorTeamsRaw = Array.isArray(kbMirrorRaw.teams) ? kbMirrorRaw.teams : []
+  const kbMirrorTeams = kbMirrorTeamsRaw.map((entry, idx) => {
+    if (!entry || typeof entry !== 'object') throw new Error(`kb_mirror.teams[${idx}] 必须是对象`)
+    const teamId = requiredText(entry.team_id, `kb_mirror.teams[${idx}].team_id`)
+    const businessSkills = entry.business_skills === undefined
+      ? null
+      : (Array.isArray(entry.business_skills)
+        ? entry.business_skills.map((s) => requiredText(s, `kb_mirror.teams[${idx}].business_skills`))
+        : (() => { throw new Error(`kb_mirror.teams[${idx}].business_skills 必须是列表`) })())
+    return {
+      teamId,
+      businessSkills,
+      includeGenericSkills: entry.include_generic_skills === undefined ? undefined : entry.include_generic_skills === true,
+    }
+  })
+  const genericTeamIds = Array.isArray(kbMirrorRaw.generic_skills_team_ids)
+    ? kbMirrorRaw.generic_skills_team_ids.map((id) => requiredText(id, 'kb_mirror.generic_skills_team_ids'))
+    : []
   return {
     targets,
     stateDir,
@@ -359,6 +383,20 @@ export function loadConfig(path = DEFAULT_CONFIG) {
       categoryName: requiredText(prRaw.category_name ?? 'PR代码评审', 'pr_review.category_name'),
       targetBranches: [...new Set(prTargetBranches.map(validateGitBranch))],
       envs: [...new Set(prEnvs.map((e) => requiredText(e, 'pr_review.envs')))],
+      noisePolicy: {
+        enabled: prNoiseRaw.enabled !== false,
+        days: positiveInteger(prNoiseRaw.days, 30, 'pr_review.noise_policy.days'),
+        minDecided: positiveInteger(prNoiseRaw.min_decided, 5, 'pr_review.noise_policy.min_decided'),
+        fpThreshold,
+      },
+    },
+    kbMirror: {
+      enabled: kbMirrorRaw.enabled === true,
+      businessCategoryName: requiredText(kbMirrorRaw.business_category_name ?? '知识底座 · 业务文档', 'kb_mirror.business_category_name'),
+      skillCategoryName: requiredText(kbMirrorRaw.skill_category_name ?? '知识底座 · 通用 Skill', 'kb_mirror.skill_category_name'),
+      includeGenericSkills: kbMirrorRaw.include_generic_skills !== false,
+      genericSkillsTeamIds: [...new Set(genericTeamIds)],
+      teams: kbMirrorTeams,
     },
   }
 }

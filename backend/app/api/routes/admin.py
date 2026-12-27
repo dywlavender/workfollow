@@ -5,7 +5,13 @@ from sqlalchemy import func, select
 
 from app.core.dependencies import CurrentUser, DbSession
 from app.models.auth import SystemRole, User
-from app.schemas.auth import AdminUserPermissionsUpdate, AdminUserSystemRoleUpdate, PasswordResetRead, UserRead
+from app.schemas.auth import (
+    AdminUserGitIdentitiesUpdate,
+    AdminUserPermissionsUpdate,
+    AdminUserSystemRoleUpdate,
+    PasswordResetRead,
+    UserRead,
+)
 from app.services import audit_service, password_reset_service
 from app.services.system_permission_service import audit_metadata, require_root
 
@@ -98,6 +104,37 @@ def update_user_system_role(
                 "previousSystemRole": previous_role.value,
                 "systemRole": target.system_role.value,
             },
+        ),
+    )
+    return UserRead.model_validate(target)
+
+
+@router.patch("/users/{user_id}/git-identities", response_model=UserRead)
+def update_user_git_identities(
+    user_id: str,
+    payload: AdminUserGitIdentitiesUpdate,
+    db: DbSession,
+    user: CurrentUser,
+) -> UserRead:
+    require_root(user)
+    target = db.get(User, user_id)
+    if target is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    if "employee_no" in payload.model_fields_set:
+        target.employee_no = payload.employee_no
+    if "git_identities" in payload.model_fields_set:
+        target.git_identities = payload.git_identities
+    db.commit()
+    db.refresh(target)
+    audit_service.record_audit(
+        db,
+        actor_user_id=user.id,
+        action="USER_GIT_IDENTITIES_CHANGED",
+        resource_type="USER",
+        resource_id=target.id,
+        metadata_json=audit_metadata(
+            user,
+            {"userId": target.id, "employeeNo": target.employee_no, "gitIdentities": target.git_identities},
         ),
     )
     return UserRead.model_validate(target)

@@ -14,13 +14,16 @@ from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
 from app.db.session import SessionLocal
-from app.models.auth import User, UserStatus
+from app.models.auth import SystemRole, User, UserStatus
 from app.models.notification import (
     ExternalDeliveryStatus,
     ExternalNotificationDelivery,
     NotificationType,
 )
+from app.models.review_ledger import ReviewIssue, ReviewIssueOccurrence, ReviewRun
+from app.models.team import Team, TeamMember, TeamMemberStatus, TeamStatus
 from app.models.todo import Todo, TodoAssignment, TodoAssignmentStatus, TodoStatus, local_now, new_uuid
+from app.services.review_author_service import issue_belongs_to_user
 
 
 logger = logging.getLogger(__name__)
@@ -112,6 +115,51 @@ def _delivery_url(data_json: dict[str, object] | None, settings: Settings | None
     return None
 
 
+def external_recipient_id(user: User) -> str:
+    """Resolve the external notification userIds value: prefer employee_no over login username."""
+    emp_no = (getattr(user, "employee_no", None) or "").strip()
+    return emp_no or user.username
+
+
+def add_direct_external_notification(
+    db: Session,
+    recipient_code: str,
+    notification_type: NotificationType,
+    message: str,
+    *,
+    delivery_key: str | None = None,
+    data_json: dict[str, object] | None = None,
+    settings: Settings | None = None,
+) -> ExternalNotificationDelivery | None:
+    """Queue an external notification directly to an employee ID without requiring a bound User account."""
+    current_settings = settings or get_settings()
+    if not external_notifications_enabled(current_settings):
+        return None
+    code = recipient_code.strip()
+    if not code:
+        return None
+    key = delivery_key or f"direct:{new_uuid()}:{code}"
+    if db.scalar(
+        select(ExternalNotificationDelivery.id).where(ExternalNotificationDelivery.delivery_key == key)
+    ) is not None:
+        return None
+    delivery = ExternalNotificationDelivery(
+        user_id=None,
+        username=code,
+        notification_type=notification_type,
+        message=message,
+        data_json=data_json or {},
+        delivery_key=key,
+    )
+    db.add(delivery)
+    logger.info(
+        "【外部通知入口】工号直推加入发送队列 type=%s recipient=%s",
+        notification_type.value,
+        code,
+    )
+    return delivery
+
+
 def add_external_notification(
     db: Session,
     user_id: str,
@@ -149,9 +197,10 @@ def add_external_notification(
             user_id,
         )
         return None
+    target_code = external_recipient_id(user)
     delivery = ExternalNotificationDelivery(
         user_id=user.id,
-        username=user.username,
+        username=target_code,
         notification_type=notification_type,
         message=message,
         data_json=data_json or {},
@@ -159,9 +208,10 @@ def add_external_notification(
     )
     db.add(delivery)
     logger.info(
-        "【外部通知入口】加入发送队列 type=%s username=%s task_id=%s task_title=%s",
+        "【外部通知入口】加入发送队列 type=%s username=%s recipient=%s task_id=%s task_title=%s",
         notification_type.value,
         user.username,
+        target_code,
         (data_json or {}).get("taskId", "-"),
         (data_json or {}).get("taskTitle", "-"),
     )
@@ -384,6 +434,49 @@ def _daily_message(
     return "【每日待办】" + "；".join(parts) + f"；查看今日待办：{url}"
 
 
+def _user_pending_review_issues(
+    db: Session,
+    user: User,
+    now: datetime,
+    *,
+    days: int = 30,
+) -> list[tuple[str, str, str]]:
+    """Return personal pending review findings [(issue_id, severity, title)] for user."""
+    team_query = select(Team.id).where(Team.status == TeamStatus.ACTIVE)
+    if user.system_role != SystemRole.ROOT:
+        team_query = team_query.join(TeamMember, TeamMember.team_id == Team.id).where(
+            TeamMember.user_id == user.id,
+            TeamMember.status == TeamMemberStatus.ACTIVE,
+        )
+    cutoff = now - timedelta(days=days)
+    recent_run_ids = select(ReviewRun.id).where(
+        ReviewRun.team_id.in_(team_query),
+        ReviewRun.created_at >= cutoff,
+    )
+    candidates = db.scalars(
+        select(ReviewIssue)
+        .where(
+            ReviewIssue.id.in_(
+                select(ReviewIssueOccurrence.issue_id).where(ReviewIssueOccurrence.run_id.in_(recent_run_ids))
+            ),
+            ReviewIssue.item_kind == "FINDING",
+            ReviewIssue.status == "PENDING",
+        )
+        .order_by(ReviewIssue.severity.asc(), ReviewIssue.created_at.desc(), ReviewIssue.id.asc())
+    ).all()
+    return [
+        (issue.id, issue.severity, issue.title)
+        for issue in candidates
+        if issue_belongs_to_user(issue, user)
+    ]
+
+
+def _review_digest_snippet(pending_reviews: list[tuple[str, str, str]]) -> str:
+    shown = "、".join(f"[{sev}]{title}" for _, sev, title in pending_reviews[:3])
+    suffix = "" if len(pending_reviews) <= 3 else f" 等 {len(pending_reviews)} 项"
+    return f"{shown}{suffix}"
+
+
 def enqueue_daily_task_digests(
     db: Session,
     *,
@@ -417,7 +510,8 @@ def enqueue_daily_task_digests(
         ).all()
         overdue = [(task_id, title, due_at) for task_id, title, due_at in rows if due_at < start]
         today = [(task_id, title, due_at) for task_id, title, due_at in rows if start <= due_at < end]
-        if not overdue and not today:
+        pending_reviews = _user_pending_review_issues(db, user, current)
+        if not overdue and not today and not pending_reviews:
             continue
         event_key = f"daily-task-digest:{current.date().isoformat()}"
         delivery_key = f"{event_key}:{user.id}"
@@ -425,7 +519,17 @@ def enqueue_daily_task_digests(
         from app.services import notification_dispatcher
 
         digest_url = public_route_url("/todos?view=today", current_settings)
-        message = _daily_message(overdue, today, digest_url)
+        review_url = public_route_url("/reviews?tab=issues&status=PENDING&mine=1", current_settings)
+        if overdue or today:
+            message = _daily_message(overdue, today, digest_url)
+            if pending_reviews:
+                message += f"；待处理评审 {len(pending_reviews)} 项（{_review_digest_snippet(pending_reviews)}），去处理：{review_url}"
+            digest_title = "每日待办提醒"
+            primary_url = digest_url
+        else:
+            message = f"【待处理评审】你还有 {len(pending_reviews)} 个未处理的评审问题：{_review_digest_snippet(pending_reviews)}；点击处理：{review_url}"
+            digest_title = "待处理评审提醒"
+            primary_url = review_url
         digest_data = {
             "date": current.date().isoformat(),
             "overdueTaskIds": [task_id for task_id, _, _ in overdue],
@@ -448,9 +552,12 @@ def enqueue_daily_task_digests(
                 }
                 for task_id, title, due_at in today
             ],
-            "url": digest_url,
+            "url": primary_url,
             "eventKey": event_key,
         }
+        if pending_reviews:
+            digest_data["pendingReviewIds"] = [issue_id for issue_id, _, _ in pending_reviews]
+            digest_data["reviewUrl"] = review_url
         existing = db.scalar(
             select(ExternalNotificationDelivery)
             .where(ExternalNotificationDelivery.delivery_key.in_((delivery_key, legacy_delivery_key)))
@@ -475,7 +582,7 @@ def enqueue_daily_task_digests(
             actor_user_id=None,
             in_app_type=NotificationType.DAILY_TASK_DIGEST,
             external_type=NotificationType.DAILY_TASK_DIGEST,
-            title="每日待办提醒",
+            title=digest_title,
             body=message,
             external_message=message,
             data_json=digest_data,

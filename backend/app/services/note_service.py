@@ -33,12 +33,49 @@ def content_to_plain_text(content_json: Mapping[str, object] | None) -> str:
         if not isinstance(node, Mapping):
             return
         node_type = node.get("type")
+        attrs = node.get("attrs") if isinstance(node.get("attrs"), Mapping) else {}
         if node_type == "text":
             value = node.get("text")
             if isinstance(value, str):
                 chunks.append(value)
         elif node_type == "hardBreak":
             chunks.append("\n")
+        elif node_type in {"mathInline", "mathBlock"}:
+            latex = attrs.get("latex")
+            if isinstance(latex, str) and latex:
+                chunks.append(latex)
+        elif node_type == "dateChip":
+            date_val = attrs.get("date")
+            if isinstance(date_val, str) and date_val:
+                chunks.append(date_val)
+        elif node_type == "inlineTag":
+            name = attrs.get("name")
+            if isinstance(name, str) and name:
+                chunks.append(f"#{name}")
+        elif node_type == "wikiLink":
+            title = attrs.get("title")
+            if isinstance(title, str) and title:
+                chunks.append(title)
+        elif node_type == "fileCard":
+            name = attrs.get("name")
+            if isinstance(name, str) and name:
+                chunks.append(name)
+        elif node_type == "bookmark":
+            for key in ("title", "description", "href"):
+                val = attrs.get(key)
+                if isinstance(val, str) and val:
+                    chunks.append(val)
+                    chunks.append(" ")
+        elif node_type == "callout":
+            title = attrs.get("title")
+            if isinstance(title, str) and title:
+                chunks.append(title)
+                chunks.append("\n")
+        elif node_type == "toggle":
+            label = attrs.get("label")
+            if isinstance(label, str) and label:
+                chunks.append(label)
+                chunks.append("\n")
         children = node.get("content")
         if isinstance(children, list):
             for child in children:
@@ -47,7 +84,12 @@ def content_to_plain_text(content_json: Mapping[str, object] | None) -> str:
             "paragraph",
             "heading",
             "blockquote",
+            "callout",
+            "toggle",
             "codeBlock",
+            "mathBlock",
+            "fileCard",
+            "bookmark",
             "listItem",
             "taskItem",
         }:
@@ -93,6 +135,26 @@ def content_to_markdown(content_json: Mapping[str, object] | None) -> str:
                 parts.append(text_val)
             elif ntype == "hardBreak":
                 parts.append("\n")
+            elif ntype == "mathInline":
+                attrs = node.get("attrs") if isinstance(node.get("attrs"), Mapping) else {}
+                latex = str(attrs.get("latex") or "").strip()
+                if latex:
+                    parts.append(f"${latex}$")
+            elif ntype == "dateChip":
+                attrs = node.get("attrs") if isinstance(node.get("attrs"), Mapping) else {}
+                date_val = str(attrs.get("date") or "").strip()
+                if date_val:
+                    parts.append(date_val)
+            elif ntype == "inlineTag":
+                attrs = node.get("attrs") if isinstance(node.get("attrs"), Mapping) else {}
+                tag_name = str(attrs.get("name") or "").strip()
+                if tag_name:
+                    parts.append(f"#{tag_name}")
+            elif ntype == "wikiLink":
+                attrs = node.get("attrs") if isinstance(node.get("attrs"), Mapping) else {}
+                title = str(attrs.get("title") or "").strip()
+                if title:
+                    parts.append(f"[[{title}]]")
             elif ntype in {"image", "attachment", "fileAttachment"}:
                 attrs = node.get("attrs") if isinstance(node.get("attrs"), Mapping) else {}
                 label = attrs.get("alt") or attrs.get("title") or attrs.get("fileName") or attrs.get("name") or ntype
@@ -136,6 +198,37 @@ def content_to_markdown(content_json: Mapping[str, object] | None) -> str:
                 if inner:
                     quoted = "\n".join(f"{indent}> {line}" for block in inner for line in block.splitlines())
                     blocks.append(quoted)
+            elif ntype == "callout":
+                kind = str(attrs.get("kind") or "note").upper()
+                title = str(attrs.get("title") or "").strip()
+                header = f"[!{kind}] {title}".strip()
+                inner = render_blocks(children, "")
+                lines_out = [f"{indent}> {header}"]
+                for block in inner:
+                    for line in block.splitlines():
+                        lines_out.append(f"{indent}> {line}")
+                blocks.append("\n".join(lines_out))
+            elif ntype == "toggle":
+                label = str(attrs.get("label") or "折叠内容").strip()
+                inner = "\n\n".join(render_blocks(children, ""))
+                blocks.append(f"{indent}<details>\n{indent}<summary>{label}</summary>\n\n{inner}\n\n{indent}</details>")
+            elif ntype == "mathBlock":
+                latex = str(attrs.get("latex") or "").strip()
+                if latex:
+                    blocks.append(f"{indent}$$\n{latex}\n{indent}$$")
+            elif ntype == "columns":
+                if isinstance(children, list):
+                    for col in children:
+                        if isinstance(col, Mapping):
+                            blocks.extend(render_blocks(col.get("content"), indent))
+            elif ntype == "fileCard":
+                name = str(attrs.get("name") or "文件").strip()
+                url = str(attrs.get("url") or "").strip()
+                blocks.append(f"{indent}[{name}]({url})" if url else f"{indent}[附件: {name}]")
+            elif ntype == "bookmark":
+                title = str(attrs.get("title") or attrs.get("href") or "书签").strip()
+                href = str(attrs.get("href") or "").strip()
+                blocks.append(f"{indent}[{title}]({href})" if href else f"{indent}{title}")
             elif ntype == "horizontalRule":
                 blocks.append(f"{indent}---")
             elif ntype in {"bulletList", "orderedList", "taskList"}:
@@ -418,7 +511,7 @@ def attachment_ids_in_document(content_json: Mapping[str, object] | None) -> set
                     candidate = attrs.get(key)
                     if isinstance(candidate, str) and candidate:
                         found.add(candidate)
-                candidate = _attachment_id_from_url(attrs.get("src"))
+                candidate = _attachment_id_from_url(attrs.get("src")) or _attachment_id_from_url(attrs.get("url"))
                 if candidate:
                     found.add(candidate)
             children = value.get("content")
@@ -443,14 +536,14 @@ def embedded_rendered_attachment_ids(content_json: Mapping[str, object] | None) 
 
     def visit(value: object) -> None:
         if isinstance(value, Mapping):
-            if value.get("type") in {"image", "diagramBlock"}:
+            if value.get("type") in {"image", "diagramBlock", "fileCard"}:
                 attrs = value.get("attrs")
                 if isinstance(attrs, Mapping):
                     for key in ATTACHMENT_ATTR_KEYS:
                         candidate = attrs.get(key)
                         if isinstance(candidate, str) and candidate:
                             found.add(candidate)
-                    candidate = _attachment_id_from_url(attrs.get("src"))
+                    candidate = _attachment_id_from_url(attrs.get("src")) or _attachment_id_from_url(attrs.get("url"))
                     if candidate:
                         found.add(candidate)
             children = value.get("content")

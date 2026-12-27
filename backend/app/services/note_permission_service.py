@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 from app.models.note import Note
 from app.models.note_share import NoteShare, NoteSharePermission, NoteShareStatus
 from app.models.team import Team, TeamMember, TeamMemberRole, TeamMemberStatus, TeamStatus
-from app.models.team_note import TeamNote
+from app.models.team_note import TeamNote, TeamNoteSourceType
 from app.services.system_permission_service import user_is_root
 
 
@@ -97,6 +97,8 @@ def can_view_team_note(db: Session, note: TeamNote, user_id: str) -> bool:
 
 
 def can_edit_team_note(db: Session, note: TeamNote, user_id: str) -> bool:
+    if note.source_type == TeamNoteSourceType.KNOWLEDGE_MIRROR:
+        return False
     if user_is_root(db, user_id):
         return _active_team_exists(db, note.team_id)
     member = membership(db, user_id, note.team_id)

@@ -29,6 +29,7 @@ from app.models.notification import (
 )
 from app.models.audit import AuditLog
 from app.models.resource_relation import RelationType, ResourceRelation, ResourceType
+from app.models.sql_validation import SqlValidationProject, SqlValidationRun, SqlValidationSchedule
 from app.models.todo import (
     RecurrenceType,
     TaskFileAccess,
@@ -88,6 +89,7 @@ __all__ = [
     "ExternalNotificationDelivery",
     "PendingTaskUpdateNotification",
     "ReviewTopic", "ReviewRun", "ReviewIssue", "ReviewIssueOccurrence",
+    "SqlValidationProject", "SqlValidationRun", "SqlValidationSchedule",
     "AuditLog",
     "RelationType",
     "ResourceRelation",

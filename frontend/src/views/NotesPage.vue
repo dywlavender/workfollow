@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { IconSearch, IconX } from '@tabler/icons-vue'
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
 
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
@@ -1459,6 +1459,29 @@ async function openTask(taskId: string) {
   await router.push({ path: '/todos', query: { view: 'all', todo: taskId } })
 }
 
+async function openLinkedNote(noteId: string, blockId?: string | null, kind?: 'note' | 'knowledge') {
+  if (kind === 'knowledge') {
+    const query: Record<string, string> = { view: 'knowledge', knowledge: noteId }
+    if (selectedTeamId.value) query.teamId = selectedTeamId.value
+    await router.push({ path: '/notes', query })
+    return
+  }
+  const query: Record<string, string> = { view: 'all', note: noteId }
+  if (blockId) query.block = blockId
+  await router.push({ path: '/notes', query })
+}
+
+const immersiveMode = ref(false)
+function toggleImmersiveMode() {
+  immersiveMode.value = !immersiveMode.value
+}
+function onNotesKeydown(event: KeyboardEvent) {
+  if ((event.metaKey || event.ctrlKey) && event.shiftKey && event.key.toLowerCase() === 'f' && personalView.value && selectedNote.value) {
+    event.preventDefault()
+    toggleImmersiveMode()
+  }
+}
+
 async function finishOnboarding() {
   await router.replace('/')
 }
@@ -1506,6 +1529,7 @@ watch(() => realtime.lastNoteChange, (change) => {
 })
 
 onMounted(async () => {
+  window.addEventListener('keydown', onNotesKeydown)
   const metadataRequests = [
     fetchFolders()
       .then((loadedFolders) => { folders.value = loadedFolders })
@@ -1525,8 +1549,15 @@ onMounted(async () => {
   await Promise.all([loadView(), ...metadataRequests])
 })
 
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onNotesKeydown)
+})
+
 onBeforeRouteUpdate(() => flushEditorsForNavigation())
-onBeforeRouteLeave(() => flushEditorsForNavigation())
+onBeforeRouteLeave(() => {
+  window.removeEventListener('keydown', onNotesKeydown)
+  return flushEditorsForNavigation()
+})
 </script>
 
 <template>
@@ -1535,8 +1566,9 @@ onBeforeRouteLeave(() => flushEditorsForNavigation())
       <div><span class="eyebrow">FIRST RUN</span><strong>欢迎来到备忘录</strong><p>先阅读这份使用指南，再开始安排你的工作。</p></div>
       <button class="primary-button" type="button" @click="finishOnboarding">开始使用</button>
     </section>
-    <div class="notes-workspace card is-merged" :aria-busy="viewLoading">
+    <div class="notes-workspace card is-merged" :class="{ 'is-immersive-notes': immersiveMode && personalView && selectedNote }" :aria-busy="viewLoading">
       <NoteNavigation
+        v-if="!(immersiveMode && personalView && selectedNote)"
         :view="currentView"
         :folders="folders"
         :selected-folder-id="selectedFolderId"
@@ -1609,10 +1641,13 @@ onBeforeRouteLeave(() => flushEditorsForNavigation())
         :task-team-id="selectedTeamId ?? null"
         :current-user-id="auth.user?.id"
         :can-assign-tasks="canReview"
+        :immersive="immersiveMode"
         :focus-block-id="typeof route.query.block === 'string' ? route.query.block : null"
         @move-folder="moveSelectedNote"
         @delete-attachment="requestDeleteAttachment"
         @open-task="openTask"
+        @open-note="openLinkedNote"
+        @toggle-immersive="toggleImmersiveMode"
         @share="openShareDialog"
         @publish="openPublish()"
         @favorite="toggleFavorite"

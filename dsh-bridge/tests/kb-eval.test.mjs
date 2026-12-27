@@ -174,3 +174,57 @@ test('legacy direct-root reads only resolve unambiguous names across systems',as
   assert.deepEqual(await unused([skillDirs[0]]),['a-knowledge/SKILL.md'])
   assert.equal((await unused(skillDirs)).length,4)
 })
+
+test('collectKbHealth surfaces bloat subtraction candidates and recurring static-rule candidates', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'wf-kb-subtract-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const stateDir = join(root, 'state')
+  await mkdir(stateDir, { recursive: true })
+  await writeFile(
+    join(stateDir, 'kb-anchor-check.json'),
+    JSON.stringify({
+      status: 'ok',
+      total_issues: 0,
+      total_bloat_warnings: 1,
+      skills: [
+        {
+          skill: 'loan-knowledge',
+          status: 'ok',
+          issues: [],
+          unanchored_business_docs: [],
+          bloat_warnings: [
+            { doc: 'business/huge.md', line: 1, kind: 'doc_too_long', detail: 'business/huge.md 共 240 行' },
+          ],
+        },
+      ],
+    }),
+  )
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    if (String(url).includes('/api/dsh/reviews/noisy-categories')) {
+      return Response.json({
+        noisy_categories: [{ category: '隐性规格', decided: 6, false_positive: 2, fp_rate: 0.3333 }],
+        recurring_mechanical: [{ category: '规范', severity: 'P2', count: 4, sample_titles: ['日志未脱敏'] }],
+      })
+    }
+    return new Response('', { status: 404 })
+  })
+
+  const res = await collectKbHealth(
+    root,
+    ['2026-12-26'],
+    {
+      skillDirs: [],
+      stateDir,
+      workfollowUrl: 'http://wf.example.test',
+      internalToken: 'synthetic-token-123456',
+    },
+    null,
+    {},
+  )
+  assert.equal(res.has_findings, true)
+  assert.equal(res.metrics.subtraction_candidates.length, 1)
+  assert.equal(res.metrics.subtraction_candidates[0].doc, 'loan-knowledge/business/huge.md')
+  assert.equal(res.metrics.static_rule_candidates.length, 1)
+  assert.equal(res.metrics.static_rule_candidates[0].category, '规范')
+  assert.equal(res.metrics.ledger_noisy_categories[0].category, '隐性规格')
+})

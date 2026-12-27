@@ -115,6 +115,10 @@ def me(user: CurrentUser) -> UserRead:
 @router.patch("/me", response_model=UserRead)
 def update_me(payload: UserProfileUpdate, db: DbSession, user: CurrentUser) -> UserRead:
     user.nickname = payload.nickname
+    if "employee_no" in payload.model_fields_set:
+        user.employee_no = payload.employee_no
+    if "git_identities" in payload.model_fields_set:
+        user.git_identities = payload.git_identities
     db.commit()
     db.refresh(user)
     return to_user_read(user)

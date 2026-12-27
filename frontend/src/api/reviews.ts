@@ -13,17 +13,33 @@ export interface Metrics {
   false_rate: number | null
   coverage: number | null
 }
+export interface CategoryStats extends Metrics {
+  label: string
+  noise_alert?: boolean
+}
 export interface Stats extends Metrics {
   runs: number
   pending_topics: number
+  my_pending?: number
+  my_pending_topics?: number
+  nudgeable_team_ids?: string[]
   topics: number
   teams: Record<string, string>
+  noise_policy?: { min_decided: number; fp_threshold: number }
   weekly: (Metrics & { label: string })[]
-  categories: (Metrics & { label: string })[]
+  categories: CategoryStats[]
   missed: number
   questions: number
   closed: number
   question_rate: number | null
+}
+export interface EvalDataset {
+  exported_at: string
+  noise_policy: { min_decided: number; fp_threshold: number }
+  positive_count: number
+  negative_count: number
+  positives: Record<string, unknown>[]
+  negatives: Record<string, unknown>[]
 }
 export interface Run extends Metrics {
   id: string
@@ -31,6 +47,7 @@ export interface Run extends Metrics {
   story_id?: string | null
   branch?: string | null
   authors?: string[]
+  is_mine?: boolean
   summary: string
   team_id: string
   topic_id: string
@@ -60,6 +77,7 @@ export interface Issue {
   author_name?: string | null
   author_email?: string | null
   source_branch?: string | null
+  is_mine?: boolean
   severity: string
   category: string
   seen_rounds: number
@@ -97,6 +115,7 @@ export interface TopicSummary extends Metrics {
   env_code?: string | null
   branch?: string | null
   authors?: string[]
+  is_mine?: boolean
   round_count: number
   total_rounds: number
   latest_run_id: string
@@ -171,7 +190,10 @@ export const ledger = {
       ...(expectedStatus ? { expected_status: expectedStatus } : {}),
     }),
   missed: (id: string, data: object) => api.post('/reviews/runs/' + id + '/missed', data),
+  nudgeTopic: async (topicId: string) =>
+    (await api.post<{ ok: boolean; notified_users: string[]; pending_count: number }>('/reviews/topics/' + encodeURIComponent(topicId) + '/nudge')).data,
   conventions: (params: object) => get<ConventionsData>('conventions', params),
+  evalDataset: (params: object) => get<EvalDataset>('eval-dataset', params),
   publishConventions: (data: { team_id: string; title: string; markdown: string }) =>
     api.post<{ ok: boolean; note_id: string; team_id: string; path: string }>('/reviews/conventions/publish', data),
 }

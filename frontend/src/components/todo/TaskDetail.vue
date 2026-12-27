@@ -13,16 +13,32 @@ import * as Y from 'yjs'
 
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
 import EditorBubbleMenu from '@/components/EditorBubbleMenu.vue'
-import EditorLinkDialog from '@/components/editor/EditorLinkDialog.vue'
+import EditorBlockOverlay from '@/components/editor/EditorBlockOverlay.vue'
+import EditorFindReplaceBar from '@/components/editor/EditorFindReplaceBar.vue'
+import EditorLinkPopover from '@/components/editor/EditorLinkPopover.vue'
 import EditorSheetPickerDialog from '@/components/editor/EditorSheetPickerDialog.vue'
+import EditorTableFloatingMenu from '@/components/editor/EditorTableFloatingMenu.vue'
 import DiagramConflictConfirm from '@/components/editor/DiagramConflictConfirm.vue'
 import DrawioEditorModal from '@/components/editor/DrawioEditorModal.vue'
 import EditorSlashMenu from '@/components/editor/EditorSlashMenu.vue'
 import RichTextToolbar from '@/components/RichTextToolbar.vue'
 import AssigneePopover from '@/components/task/AssigneePopover.vue'
 import TaskRelationDialog from '@/components/task/TaskRelationDialog.vue'
+import { EDITOR_TONES, latestRecentColor } from '@/modules/editor/colors'
 import { createDiagramEditorHandler } from '@/modules/editor/diagramEditor'
 import { createDiagramPresenceBridge, type DiagramPresenceBridge } from '@/modules/editor/diagramPresence'
+import {
+  createImeGuard,
+  createPlainPasteTracker,
+  handleContainerKeys,
+  indentableBackspaceOrEnter,
+  leadingParagraphKey,
+  normalizePastedTableHTML,
+  noteHeadingEnter,
+  noteRuleEnter,
+  pasteMatchingStyle,
+  serializeClipboardText,
+} from '@/modules/editor/editing'
 import {
   isSpreadsheetFile,
   readSpreadsheet,
@@ -30,9 +46,10 @@ import {
   type SpreadsheetData,
   type SpreadsheetSheetMeta,
 } from '@/modules/editor/excelImport'
+import { looksLikeMarkdown } from '@/modules/editor/markdownDetect'
 import { importedTableTruncated, tableFromHtml, tableFromTsv, type ImportedTable } from '@/modules/editor/tablePaste'
 import { createWorkFollowEditorExtensions, collapseAllEmptyParagraphs } from '@/modules/editor/tiptap'
-import { workFollowSlashCommands, type WorkFollowSlashCommand } from '@/modules/editor/slashCommands'
+import { applyCommonSlashCommand, workFollowSlashCommands, type WorkFollowSlashCommand } from '@/modules/editor/slashCommands'
 import { useSlashMenu } from '@/modules/editor/slashMenu'
 import { isDateOnlyDue } from '@/modules/todo/dueDate'
 import { formatLastSavedAt } from '@/modules/editor/saveStatus'
@@ -94,7 +111,12 @@ const choosingRangeEnd = ref(false)
 const timeValue = ref('')
 const calendarMonth = ref(dayjs().startOf('month'))
 const savedSelection = ref<EditorSelection | null>(null)
-const linkDialog = ref<InstanceType<typeof EditorLinkDialog> | null>(null)
+const linkDialog = ref<InstanceType<typeof EditorLinkPopover> | null>(null)
+const findBar = ref<InstanceType<typeof EditorFindReplaceBar> | null>(null)
+const blockOverlay = ref<InstanceType<typeof EditorBlockOverlay> | null>(null)
+const editorAreaRef = ref<HTMLElement | null>(null)
+const imeGuard = createImeGuard()
+const plainPaste = createPlainPasteTracker()
 const slash = useSlashMenu({
   commands: () => availableCommands.value,
   idPrefix: 'task-slash-command',
@@ -158,9 +180,10 @@ const collaborationStatusLabel = computed(() => {
 })
 
 function createTaskEditor(document: TaskCollaborationSession['document']) {
-  const instance = new TiptapEditor({
+  const isBusy = () => imeGuard.isBusy(editor.value?.view)
+  const instance: TiptapEditor = new TiptapEditor({
     extensions: [
-      ...createWorkFollowEditorExtensions('输入内容，或输入 / 插入格式', { collaboration: true }),
+      ...createWorkFollowEditorExtensions('输入内容，或输入 / 插入格式', { collaboration: true, isBusy, sectionFolding: false }),
       Collaboration.configure({ document, field: 'default' }),
     ],
     editorProps: {
@@ -170,23 +193,73 @@ function createTaskEditor(document: TaskCollaborationSession['document']) {
         'aria-label': '代办正文',
         'aria-multiline': 'true',
       },
-      handleKeyDown: (_view, event) => {
-        if (!slash.open.value) return false
-        if (event.key === 'ArrowDown') slash.moveSelection(1)
-        else if (event.key === 'ArrowUp') slash.moveSelection(-1)
-        else if (event.key === 'Enter') {
-          const command = availableCommands.value[slash.activeIndex.value]
-          if (command) insertBlock(command.type)
+      clipboardTextSerializer: (slice, view) => serializeClipboardText(slice, view),
+      handleKeyDown: (view, event): boolean => {
+        if (event.isComposing || event.keyCode === 229 || imeGuard.isBusy(view)) return false
+        plainPaste.onKeyDown(event)
+        if (blockOverlay.value?.handleKeyDown(event)) return true
+        if (slash.open.value) {
+          if (event.key === 'ArrowDown') { event.preventDefault(); slash.moveSelection(1); return true }
+          if (event.key === 'ArrowUp') { event.preventDefault(); slash.moveSelection(-1); return true }
+          if (event.key === 'Enter' && !event.shiftKey) {
+            event.preventDefault()
+            const command = slash.activeCommand()
+            if (command) insertBlock(command.type)
+            return true
+          }
+          if (event.key === 'Escape') { event.preventDefault(); slash.close(true); return true }
         }
-        else if (event.key === 'Escape') slash.close()
-        else return false
-        event.preventDefault()
-        return true
+        if (instance.isEditable && indentableBackspaceOrEnter(view, event)) return true
+        if (instance.isEditable && leadingParagraphKey(view, event)) return true
+        if (instance.isEditable && event.key === 'Enter' && !event.metaKey && !event.ctrlKey && !event.shiftKey && noteRuleEnter(view)) return true
+        if (instance.isEditable && noteHeadingEnter(instance, event)) return true
+
+        return handleContainerKeys(instance, event, {
+          onFind: (replace) => { void findBar.value?.open(replace) },
+          onDuplicateBlock: () => { blockOverlay.value?.duplicateCurrentBlock() },
+          onOpenLink: () => openLinkDialog(),
+          onToggleHighlight: () => {
+            if (!instance.isEditable) return
+            if (instance.isActive('highlight')) { instance.chain().focus().unsetHighlight().run(); return }
+            const recent = latestRecentColor('highlight')
+            if (recent?.hex) instance.chain().focus().setHighlight({ color: recent.hex, tone: null } as any).run()
+            else {
+              const tone = recent?.tone ?? 'amber'
+              instance.chain().focus().setHighlight({ color: EDITOR_TONES[tone].fill, tone } as any).run()
+            }
+          },
+        })
       },
-      handlePaste: (_view, event) => {
+      handleDOMEvents: {
+        contextmenu: (_view, event) => {
+          void blockOverlay.value?.showContextMenu(event)
+          return false
+        },
+        beforeinput: (view, event) => imeGuard.onBeforeInput(view, event),
+        compositionstart: () => {
+          imeGuard.onCompositionStart()
+          slash.close()
+          return false
+        },
+        compositionend: (view) => {
+          imeGuard.onCompositionEnd(() => {
+            if (editor.value) slash.detect(editor.value)
+          }, view)
+          return false
+        },
+      },
+      transformPastedHTML: (html) => normalizePastedTableHTML(html),
+      handlePaste: (view, event) => {
         if (!canEditContent.value || !collaborationContentReady) return false
         const clipboard = event.clipboardData
         if (!clipboard) return false
+        if (plainPaste.consume()) {
+          const text = clipboard.getData('text/plain')
+          if (text) {
+            event.preventDefault()
+            return pasteMatchingStyle(view, text)
+          }
+        }
         const files = Array.from(clipboard.files ?? [])
         const images = files.filter((file) => file.type.startsWith('image/'))
         const spreadsheets = files.filter((file) => isSpreadsheetFile(file))
@@ -196,21 +269,37 @@ function createTaskEditor(document: TaskCollaborationSession['document']) {
           for (const file of spreadsheets) importSpreadsheetIntoTask(file)
           return true
         }
-        // Excel / Numbers / WPS 复制的表格：首行提升为表头；混排网页片段
-        // 仍走 Tiptap 默认解析。纯文本 TSV（复制区域为文本）同样转表。
         const html = clipboard.getData('text/html')
         if (html) {
           const table = tableFromHtml(html)
-          if (!table) return false
+          if (table) {
+            event.preventDefault()
+            insertPastedTable(table)
+            return true
+          }
+        }
+        const plainText = clipboard.getData('text/plain')
+        const textTable = tableFromTsv(plainText)
+        if (textTable) {
           event.preventDefault()
-          insertPastedTable(table)
+          insertPastedTable(textTable)
           return true
         }
-        const textTable = tableFromTsv(clipboard.getData('text/plain'))
-        if (!textTable) return false
-        event.preventDefault()
-        insertPastedTable(textTable)
-        return true
+        if (plainText && !view.state.selection.$from.parent.type.spec.code) {
+          if (/^https?:\/\/[^\s]+$/i.test(plainText.trim()) && view.state.selection.empty && view.state.selection.$from.parent.content.size === 0) {
+            event.preventDefault()
+            void blockOverlay.value?.offerBookmarkForPaste(plainText)
+            return true
+          }
+          if (looksLikeMarkdown(plainText)) {
+            event.preventDefault()
+            void import('@/modules/editor/markdownCodec').then(({ pasteMarkdownIntoView }) => {
+              if (!instance.isDestroyed && instance.isEditable) pasteMarkdownIntoView(instance.view, plainText)
+            })
+            return true
+          }
+        }
+        return false
       },
       handleDrop: (_view, event, _slice, moved) => {
         if (moved || !canEditContent.value || !collaborationContentReady) return false
@@ -225,6 +314,19 @@ function createTaskEditor(document: TaskCollaborationSession['document']) {
       },
       handleClick: (_view, _position, event) => {
         const target = event.target as HTMLElement | null
+        const wikiLink = target?.closest<HTMLElement>('[data-wiki-link]')
+        if (wikiLink) {
+          event.preventDefault()
+          const targetId = wikiLink.dataset.targetId
+          if (targetId) {
+            if (wikiLink.dataset.kind === 'task') {
+              if (targetId !== props.todo?.id) emit('openTask', targetId)
+            } else {
+              emit('openSource', targetId)
+            }
+          }
+          return true
+        }
         const noteLink = target?.closest<HTMLElement>('[data-note-link]')
         const noteId = noteLink?.dataset.noteId
         if (noteId) {
@@ -237,11 +339,23 @@ function createTaskEditor(document: TaskCollaborationSession['document']) {
           emit('openTask', taskId)
           return true
         }
+        const anchor = target?.closest<HTMLAnchorElement>('a[href]:not([data-note-file]):not([data-note-bookmark])')
+        if (anchor) {
+          if (event.metaKey || event.ctrlKey || !instance.isEditable) {
+            window.open(anchor.href, '_blank', 'noopener,noreferrer')
+            return true
+          }
+          if (instance.state.selection.empty) {
+            event.preventDefault()
+            void linkDialog.value?.showBar(anchor)
+            return true
+          }
+        }
         return false
       },
     },
     onUpdate: ({ editor: currentEditor }) => {
-      if (hydratingEditor || !editorReady) return
+      if (hydratingEditor || !editorReady || imeGuard.isBusy(currentEditor.view)) return
       window.clearTimeout(slashDetectTimer)
       slashDetectTimer = window.setTimeout(() => slash.detect(currentEditor), 0)
     },
@@ -1079,51 +1193,43 @@ function insertBlock(type: WorkFollowSlashCommand) {
   if (!currentEditor || !collaborationContentReady) return
   const withSlash = Boolean(slash.range.value)
   const chain = beginCommand(currentEditor, withSlash)
+  chain.run()
+  slash.close()
+  savedSelection.value = null
+
   if (type === 'link') {
-    chain.run()
-    slash.close()
     openLinkDialog()
     return
   }
-  if (type === 'h1') chain.toggleHeading({ level: 1 })
-  else if (type === 'h2') chain.toggleHeading({ level: 2 })
-  else if (type === 'h3') chain.toggleHeading({ level: 3 })
-  else if (type === 'quote') chain.toggleBlockquote()
-  else if (type === 'code') chain.toggleCodeBlock()
-  else if (type === 'ul') chain.toggleBulletList()
-  else if (type === 'ol') chain.toggleOrderedList()
-  else if (type === 'check') chain.toggleTaskList()
-  else if (type === 'hr') chain.setHorizontalRule()
-  else if (type === 'table') chain.insertTable({ rows: 3, cols: 3, withHeaderRow: true })
-  else if (type === 'subtask') chain.toggleTaskList().insertContent('子代办')
-  else if (type === 'attachment') {
+  if (type === 'attachment' || type === 'fileCard') {
     if (!canEditContent.value) return
-    chain.run(); slash.close(); fileInput.value?.click(); return
+    fileInput.value?.click()
+    return
   }
-  else if (type === 'importExcel') {
+  if (type === 'importExcel') {
     if (!canEditContent.value) return
-    chain.run(); slash.close(); excelInput.value?.click(); return
+    excelInput.value?.click()
+    return
   }
-  else if (type === 'diagram') {
+  if (type === 'diagram') {
     if (!canEditContent.value) return
-    chain.run()
-    slash.close()
     void openDiagramEditor({}, (payload) => {
       currentEditor.chain().focus().insertContent(payload).run()
     })
     return
   }
-  else if (type === 'tag') {
+  if (type === 'tag') {
     if (!canEditMetadata.value) return
-    chain.run(); slash.close(); tagPanelOpen.value = true; return
+    tagPanelOpen.value = true
+    return
   }
-  else if (type === 'relation') {
+  if (type === 'relation') {
     if (!canEditContent.value) return
-    chain.run(); slash.close(); relationDialogOpen.value = true; return
+    relationDialogOpen.value = true
+    return
   }
-  chain.run()
-  slash.close()
-  savedSelection.value = null
+  if (applyCommonSlashCommand(currentEditor, type)) return
+  if (type === 'subtask') currentEditor.chain().focus().toggleTaskList().insertContent('子代办').run()
 }
 async function uploadAttachmentFile(event: Event) {
   const input = event.target as HTMLInputElement
@@ -1307,8 +1413,8 @@ async function relateNote(note: NoteListItem) {
     showNotice('已关联笔记')
   } catch { showNotice('关联失败，请确认访问权限') }
 }
-function openLinkDialog() {
-  linkDialog.value?.open()
+function openLinkDialog(anchor?: DOMRect) {
+  linkDialog.value?.open(anchor)
 }
 
 async function requestClose() {
@@ -1344,6 +1450,8 @@ onMounted(() => {
   document.addEventListener('click', closeFloatingPanels)
 })
 onBeforeUnmount(() => {
+  imeGuard.destroy()
+  plainPaste.destroy()
   syncRequest += 1
   editorReady = false
   window.clearTimeout(projectionConfirmTimer)
@@ -1438,10 +1546,21 @@ onBeforeUnmount(() => {
       />
     </header>
 
-    <div class="task-editor-area" @click="closeEditorPanels">
-      <RichTextToolbar v-if="editor && canEditContent" :editor="editor" :attachment="canEditContent" :diagram="canEditContent" @link="openLinkDialog" @attachment="fileInput?.click()" @diagram="openDiagramEditor({}, (payload) => { editor?.chain().focus().insertContent(payload).run() })" />
+    <div ref="editorAreaRef" class="task-editor-area" @click="closeEditorPanels">
+      <RichTextToolbar v-if="editor && canEditContent" :editor="editor" :attachment="canEditContent" :diagram="canEditContent" @link="openLinkDialog" @attachment="fileInput?.click()" @file-card="fileInput?.click()" @diagram="openDiagramEditor({}, (payload) => { editor?.chain().focus().insertContent(payload).run() })" />
+      <EditorFindReplaceBar ref="findBar" :editor="editor" />
       <EditorBubbleMenu v-if="editor && canEditContent" :editor="editor || undefined" :attachment="canEditContent" @link="openLinkDialog" @attachment="fileInput?.click()" />
       <EditorContent class="task-body-editor" :editor="editor || undefined" @click="closeEditorPanels" />
+      <EditorTableFloatingMenu :editor="editor" :scroll-container="editorAreaRef" />
+      <EditorBlockOverlay
+        ref="blockOverlay"
+        :editor="editor"
+        :scroll-container="editorAreaRef"
+        @open-note="(id, blockId) => emit('openSource', id, blockId)"
+        @open-task="(id) => emit('openTask', id)"
+        @open-link="(anchor) => openLinkDialog(anchor as DOMRect | undefined)"
+        @feedback="showNotice"
+      />
       <span v-if="inlineNotice" class="task-editor-inline-notice" role="status">{{ inlineNotice }}</span>
       <input ref="fileInput" class="sr-only" type="file" accept=".png,.jpg,.jpeg,.webp,.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.md,.txt,.mp4,.mov,.m4v,.webm" @change="uploadAttachmentFile" />
       <input ref="excelInput" class="sr-only" type="file" accept=".xlsx,.xls,.csv" @change="importExcelFiles" />
@@ -1469,9 +1588,9 @@ onBeforeUnmount(() => {
       <small v-else-if="!canEditMetadata">代办属性协同尚未就绪，暂时不能修改标题、日期和标签</small>
     </section>
 
-    <EditorSlashMenu :commands="availableCommands" :active-index="slash.activeIndex.value" :position="slash.position.value" :open="slash.open.value" id-prefix="task-slash-command" @select="insertBlock" @hover="slash.activeIndex.value = $event" />
+    <EditorSlashMenu :commands="slash.filteredCommands.value" :active-index="slash.activeIndex.value" :position="slash.position.value" :open="slash.open.value" :query="slash.query.value" id-prefix="task-slash-command" @select="insertBlock" @hover="slash.activeIndex.value = $event" />
     <ConfirmDialog :open="removeDialogOpen" title="删除代办" :message="`确定删除“${todo.title}”吗？删除后无法恢复。`" confirm-label="删除" :danger="true" @close="removeDialogOpen = false" @confirm="confirmRemove" />
-    <EditorLinkDialog ref="linkDialog" :editor="() => editor" />
+    <EditorLinkPopover ref="linkDialog" :editor="() => editor" />
     <EditorSheetPickerDialog :open="sheetPickerOpen" :sheets="sheetPickerSheets" @select="resolveSheetPicker($event)" @close="resolveSheetPicker(null)" />
     <DrawioEditorModal ref="drawioModal" />
     <DiagramConflictConfirm ref="diagramConflict" />

@@ -1,14 +1,22 @@
 from copy import deepcopy
+from html import unescape
+import ipaddress
+import re
 import secrets
+import socket
+from urllib.parse import urljoin, urlsplit
 
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
+import httpx
 from fastapi import APIRouter, File, Form, Header, HTTPException, Query, Response, UploadFile, status
+from pydantic import BaseModel, Field
 
 from app.core.dependencies import CurrentSettings, CurrentUser, DbSession
 from app.models.note import Note
-from app.models.team_note import TeamNoteSubmissionStatus
+from app.models.resource_relation import ResourceType
+from app.models.team_note import TeamNote, TeamNoteStatus, TeamNoteSubmissionStatus
 from app.schemas.note import (
     NoteCapture,
     NoteCollaborationAccess,
@@ -24,7 +32,7 @@ from app.schemas.note import (
     SharedByMeNoteRead,
 )
 from app.schemas.auth import UserRead
-from app.services import note_permission_service, note_service, note_share_service, team_note_service
+from app.services import note_permission_service, note_service, note_share_service, resource_relation_service, team_note_service
 from app.services.content_projection import content_json_semantically_equal
 from app.services.system_permission_service import user_is_root
 from app.services.markdown_import_service import MarkdownImportError, parse_markdown
@@ -152,6 +160,89 @@ async def import_markdown(
     return note
 
 
+class BookmarkPreviewRequest(BaseModel):
+    url: str = Field(min_length=4, max_length=2048)
+
+
+def _is_safe_public_url(raw_url: str) -> str:
+    parsed = urlsplit(raw_url.strip())
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise HTTPException(status_code=400, detail="仅支持 http/https 链接")
+    host = parsed.hostname.lower()
+    if host in {"localhost", "localhost.localdomain"} or host.endswith(".local"):
+        raise HTTPException(status_code=400, detail="不支持访问本地地址")
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise HTTPException(status_code=422, detail="无法解析目标域名") from exc
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
+            raise HTTPException(status_code=400, detail="不允许访问内网或保留地址")
+    return raw_url.strip()
+
+
+def _extract_html_meta(html_text: str, base_url: str) -> dict[str, str]:
+    title_match = re.search(r"<meta[^>]+(?:property|name)=[\"']og:title[\"'][^>]+content=[\"']([^\"']+)[\"']", html_text, re.I)
+    if not title_match:
+        title_match = re.search(r"<meta[^>]+content=[\"']([^\"']+)[\"'][^>]+(?:property|name)=[\"']og:title[\"']", html_text, re.I)
+    if not title_match:
+        title_match = re.search(r"<title[^>]*>([\s\S]*?)</title>", html_text, re.I)
+    title = unescape(re.sub(r"\s+", " ", title_match.group(1)).strip()) if title_match else ""
+
+    desc_match = re.search(r"<meta[^>]+(?:property|name)=[\"'](?:og:description|description)[\"'][^>]+content=[\"']([^\"']+)[\"']", html_text, re.I)
+    if not desc_match:
+        desc_match = re.search(r"<meta[^>]+content=[\"']([^\"']+)[\"'][^>]+(?:property|name)=[\"'](?:og:description|description)[\"']", html_text, re.I)
+    description = unescape(re.sub(r"\s+", " ", desc_match.group(1)).strip()) if desc_match else ""
+
+    icon_match = re.search(r"<link[^>]+rel=[\"'][^\"']*icon[^\"']*[\"'][^>]+href=[\"']([^\"']+)[\"']", html_text, re.I)
+    if not icon_match:
+        icon_match = re.search(r"<link[^>]+href=[\"']([^\"']+)[\"'][^>]+rel=[\"'][^\"']*icon[^\"']*[\"']", html_text, re.I)
+    favicon = urljoin(base_url, unescape(icon_match.group(1).strip())) if icon_match else ""
+    if favicon and not favicon.startswith(("http://", "https://")):
+        favicon = ""
+    return {"title": title[:200], "description": description[:400], "favicon": favicon[:500]}
+
+
+@router.post("/notes/bookmark-preview")
+def fetch_bookmark_preview(payload: BookmarkPreviewRequest, user: CurrentUser) -> dict[str, str]:
+    _ = user
+    url = _is_safe_public_url(payload.url)
+    parsed = urlsplit(url)
+    fallback_title = parsed.hostname or url
+    try:
+        with httpx.Client(timeout=5.0, follow_redirects=False, headers={"User-Agent": "WorkFollowBookmarkBot/1.0"}) as client:
+            current_url = url
+            response: httpx.Response | None = None
+            for _ in range(3):
+                resp = client.get(current_url)
+                if resp.is_redirect and resp.headers.get("location"):
+                    next_url = urljoin(current_url, resp.headers["location"])
+                    current_url = _is_safe_public_url(next_url)
+                    continue
+                response = resp
+                break
+            if response is None or response.status_code >= 400:
+                return {"url": url, "title": fallback_title, "description": "", "favicon": ""}
+            content_type = response.headers.get("content-type", "").lower()
+            if "html" not in content_type and "xml" not in content_type:
+                return {"url": current_url, "title": fallback_title, "description": "", "favicon": ""}
+            raw_bytes = response.content[:262_144]
+            encoding = response.encoding or "utf-8"
+            html_text = raw_bytes.decode(encoding, errors="replace")
+            meta = _extract_html_meta(html_text, current_url)
+            return {
+                "url": current_url,
+                "title": meta["title"] or fallback_title,
+                "description": meta["description"],
+                "favicon": meta["favicon"],
+            }
+    except HTTPException:
+        raise
+    except Exception:
+        return {"url": url, "title": fallback_title, "description": "", "favicon": ""}
+
+
 # Keep these named collaboration and business-action routes before the dynamic
 # note route. Older Starlette versions match the first path with the same
 # shape, so their order is part of the API contract.
@@ -266,6 +357,57 @@ def set_note_favorite(
 # Keep this dynamic route after the static Markdown import route above.
 # Older Starlette versions match the first path with the same shape and would
 # otherwise return 405 for POST /notes/import-markdown.
+@router.get("/notes/{note_id}/backlinks")
+def get_note_backlinks(note_id: str, db: DbSession, user: CurrentUser) -> list[dict[str, Any]]:
+    note = db.get(Note, note_id)
+    if note is None or note.deleted_at is not None or not note_permission_service.can_view_personal_note(db, note, user.id):
+        raise HTTPException(status_code=404, detail="Note not found")
+    return resource_relation_service.list_note_backlinks(db, note.id, user.id, target_type=ResourceType.PERSONAL_NOTE)
+
+
+@router.get("/notes/{note_id}/preview")
+def get_note_preview(note_id: str, db: DbSession, user: CurrentUser) -> dict[str, Any]:
+    note = db.get(Note, note_id)
+    if note is not None and note.deleted_at is None and note_permission_service.can_view_personal_note(db, note, user.id):
+        folder_name = note.folder.name if note.folder else "未归档"
+        excerpt = (note.plain_text or "").strip()
+        if len(excerpt) > 220:
+            excerpt = excerpt[:220].rstrip() + "…"
+        return {
+            "kind": "note",
+            "id": note.id,
+            "title": note.title or "未命名笔记",
+            "location": folder_name,
+            "excerpt": excerpt,
+            "isFavorite": bool(note.is_favorite),
+            "tags": list(note.tags or [])[:5],
+            "updatedAt": note.updated_at.isoformat() if note.updated_at else None,
+        }
+
+    team_note = db.get(TeamNote, note_id)
+    if (
+        team_note is not None
+        and team_note.status == TeamNoteStatus.PUBLISHED
+        and note_permission_service.can_view_team_note(db, team_note, user.id)
+    ):
+        category_name = team_note.category.name if team_note.category else "团队知识"
+        excerpt = (team_note.plain_text or "").strip()
+        if len(excerpt) > 220:
+            excerpt = excerpt[:220].rstrip() + "…"
+        return {
+            "kind": "knowledge",
+            "id": team_note.id,
+            "title": team_note.title or "未命名团队知识",
+            "location": category_name,
+            "excerpt": excerpt,
+            "isFavorite": False,
+            "tags": list(team_note.tags or [])[:5],
+            "updatedAt": team_note.updated_at.isoformat() if team_note.updated_at else None,
+        }
+
+    raise HTTPException(status_code=404, detail="Note not found")
+
+
 @router.get("/notes/{note_id}", response_model=NoteRead)
 def get_note(note_id: str, db: DbSession, user: CurrentUser) -> NoteRead:
     return note_service.get_note_or_404(db, note_id, user.id)

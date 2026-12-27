@@ -816,4 +816,314 @@ def test_review_pending_filter_preserves_rounds_and_paginates(client, db, review
     assert reset_issue["decided_by"] is None
     assert reset_issue["decided_at"] is None
     assert client.get("/api/reviews/topics", params=params).json()["total"] == 2
+    assert client.get("/api/reviews/topics", params={**params, "category": "正确性"}).json()["total"] == 2
+    assert client.get("/api/reviews/topics", params={**params, "category": "不存在的类别"}).json()["total"] == 0
     assert client.get("/api/reviews/stats", params={"team_id": "a", "days": 30}).json()["pending_topics"] == 2
+
+
+def test_noise_redline_stats_internal_endpoint_and_eval_dataset_export(client, review_teams, dsh_settings):
+    # Create 5 decided issues in 隐性规格 (2 FALSE_POSITIVE = 40% >= 25%, 3 ADOPTED) + 1 HUMAN_MISSED + 3 P2 规范
+    findings = [
+        dict(
+            title=f"隐性规格问题-{i}",
+            location=f"Svc{i}.java#m{i}:L{10 + i}",
+            severity="P1",
+            category="隐性规格",
+            trigger="边界输入",
+            mechanism="未显式排序",
+            impact="结果抖动",
+        )
+        for i in range(5)
+    ] + [
+        dict(
+            title=f"日志脱敏规范-{i}",
+            location=f"Log{i}.java#log{i}:L{20 + i}",
+            severity="P2",
+            category="规范",
+            trigger="打印请求参数",
+            mechanism="未脱敏手机号",
+            impact="日志规范违规",
+        )
+        for i in range(3)
+    ]
+    run_res = client.post("/api/reviews/runs", params={"team_id": "a"}, json=dict(
+        title="DEV-9001",
+        summary="发现 8 个问题",
+        review_type="CODE",
+        env_code="MASTER",
+        branch="DEV-9001",
+        base_commit="loan-core:11111111",
+        head_commit="loan-core:22222222",
+        idempotency_key="noise-redline-test-1",
+        findings=findings,
+        open_questions=[],
+    ))
+    assert run_res.status_code == 200, run_res.text
+    run_id = run_res.json()["run_id"]
+    detail = client.get(f"/api/reviews/runs/{run_id}").json()
+    spec_issues = [i for i in detail["items"] if i["category"] == "隐性规格"]
+    assert len(spec_issues) == 5
+
+    for idx, issue in enumerate(spec_issues):
+        status = "FALSE_POSITIVE" if idx < 2 else "ADOPTED"
+        reason = "FRAMEWORK_GUARD" if idx == 0 else ("AI_MISREAD" if idx == 1 else None)
+        body = {"status": status, "decision_note": "框架已统一排序" if idx == 0 else ""}
+        if reason:
+            body["decision_reason"] = reason
+        res = client.patch(f"/api/reviews/issues/{issue['id']}/decision", json=body)
+        assert res.status_code == 200, res.text
+
+    # Add 1 human missed issue
+    missed_res = client.post(f"/api/reviews/runs/{run_id}/missed", json=dict(
+        title="漏检并发扣款",
+        location="PaySvc.java#deduct:L88",
+        severity="P0",
+        category="可靠性",
+        mechanism="缺少分布式锁",
+        impact="并发重复扣款",
+    ))
+    assert missed_res.status_code == 200, missed_res.text
+
+    # 1. Stats marks 隐性规格 with noise_alert=True and exposes noise_policy
+    stats = client.get("/api/reviews/stats", params={"team_id": "a", "days": 30}).json()
+    assert stats["noise_policy"] == {"min_decided": 5, "fp_threshold": 0.25}
+    by_label = {c["label"]: c for c in stats["categories"]}
+    assert by_label["隐性规格"]["noise_alert"] is True
+    assert by_label["规范"]["noise_alert"] is False
+
+    # 2. Internal DSH endpoint requires bridge token and returns noisy_categories + recurring_mechanical
+    assert client.get("/api/dsh/reviews/noisy-categories").status_code == 401
+    noisy = client.get(
+        "/api/dsh/reviews/noisy-categories",
+        headers=HEADERS,
+        params={"team_ids": "a", "days": 30},
+    )
+    assert noisy.status_code == 200, noisy.text
+    noisy_body = noisy.json()
+    assert [n["category"] for n in noisy_body["noisy_categories"]] == ["隐性规格"]
+    assert noisy_body["noisy_categories"][0]["fp_rate"] == 0.4
+    mech_cats = {m["category"] for m in noisy_body["recurring_mechanical"]}
+    assert "规范" in mech_cats
+
+    # 3. Eval dataset export includes 3 ADOPTED + 1 HUMAN_MISSED positives and 2 FALSE_POSITIVE negatives
+    exported = client.get("/api/reviews/eval-dataset", params={"team_id": "a", "days": 30})
+    assert exported.status_code == 200, exported.text
+    ds = exported.json()
+    assert ds["positive_count"] == 4
+    assert ds["negative_count"] == 2
+    assert any(p["item_kind"] == "HUMAN_MISSED" for p in ds["positives"])
+    assert all(p["head_commit"] == "loan-core:22222222" for p in ds["positives"])
+    assert {n["decision_reason"] for n in ds["negatives"]} == {"FRAMEWORK_GUARD", "AI_MISREAD"}
+
+
+def test_targeted_review_notifications_git_identities_mine_filter_nudge_and_digest(
+    client, db, review_teams, dsh_settings, user_id,
+):
+    from datetime import datetime
+    from app.models.auth import SystemRole, User, UserStatus
+    from app.models.team import TeamMember, TeamMemberRole, TeamMemberStatus
+    from app.services.auth_service import create_session, password_hash
+    from app.services.external_notification_service import enqueue_daily_task_digests
+
+    dsh_settings.dsh_environments = ["MASTER"]
+    dsh_settings.notification_daily_digest_time = "09:00"
+
+    # Create developer Alice (matched via git_identities) and unrelated member Bob.
+    alice = User(
+        username="dev_alice",
+        password_hash=password_hash.hash("Password123!"),
+        nickname="林晓",
+        git_identities="alice.lin@corp.test, alice_git",
+        system_role=SystemRole.NORMAL,
+        status=UserStatus.ACTIVE,
+    )
+    bob = User(
+        username="dev_bob",
+        password_hash=password_hash.hash("Password123!"),
+        nickname="王磊",
+        system_role=SystemRole.NORMAL,
+        status=UserStatus.ACTIVE,
+    )
+    db.add_all([alice, bob])
+    db.flush()
+    db.add_all([
+        TeamMember(team_id="a", user_id=alice.id, role=TeamMemberRole.MEMBER, status=TeamMemberStatus.ACTIVE),
+        TeamMember(team_id="a", user_id=bob.id, role=TeamMemberRole.MEMBER, status=TeamMemberStatus.ACTIVE),
+    ])
+    db.commit()
+
+    # 1. Verify PATCH /api/auth/me updates git_identities with deduplication.
+    me_res = client.patch("/api/auth/me", json={"nickname": "管理员", "gitIdentities": "admin@corp.test，ADMIN@corp.test, admin_git"})
+    assert me_res.status_code == 200, me_res.text
+    assert me_res.json()["gitIdentities"] == "admin@corp.test, admin_git"
+
+    # 2. Verify ROOT admin can update member git_identities.
+    root_user = db.get(User, user_id)
+    root_user.system_role = SystemRole.ROOT
+    db.commit()
+    admin_res = client.patch(
+        f"/api/admin/users/{bob.id}/git-identities",
+        json={"gitIdentities": "bob@corp.test, bob_git"},
+    )
+    assert admin_res.status_code == 200, admin_res.text
+    assert admin_res.json()["gitIdentities"] == "bob@corp.test, bob_git"
+
+    # 3. Publish code review report with 2 findings authored by Alice (by email & alias).
+    finding_a1 = dict(
+        title="缺少幂等校验", location="pay/Order.java#create:L42", severity="P0", category="可靠性",
+        trigger="重试请求", mechanism="未校验幂等键", impact="重复扣款",
+        author_name="Alice Lin", author_email="alice.lin@corp.test",
+    )
+    finding_a2 = dict(
+        title="空指针风险", location="pay/Rate.java#calc:L18", severity="P1", category="正确性",
+        trigger="入参为空", mechanism="直接解引用", impact="接口异常",
+        author_name="alice_git",
+    )
+    res = client.post(REPORT, headers=HEADERS, json=dict(
+        PAYLOAD, env_code="MASTER", branch="SITA", team_ids=["a"], notify_members=True,
+        idempotency_key="targeted-notify-1", title="SITA 巡检", summary="发现 2 个问题",
+        story_reviews=[dict(
+            story_id="DEV-7788", source_branch="DEV-7788", authors=["Alice Lin"],
+            changed_files=["Order.java", "Rate.java"], findings=[finding_a1, finding_a2], open_questions=[],
+        )],
+    ))
+    assert res.status_code == 200, res.text
+
+    # Alice receives personal 【需你处理】 alert with mine=1 deep link; team owner ("root") gets summary; unrelated members get NOTHING!
+    notifs = db.scalars(select(Notification).where(Notification.type == NotificationType.CODE_REVIEW_REPORT)).all()
+    by_user = {n.user_id: n for n in notifs}
+    assert alice.id in by_user
+    assert "root" in by_user
+    assert bob.id not in by_user
+    assert user_id not in by_user
+    assert by_user[alice.id].title.startswith("【需你处理】")
+    assert "你有 2 个待处理代码评审问题" in by_user[alice.id].body
+    assert "mine=1" in by_user[alice.id].data_json["reviewPath"]
+    assert "已定向提醒责任开发：林晓(2)" in by_user["root"].body
+
+    ext_deliveries = db.scalars(select(ExternalNotificationDelivery)).all()
+    ext_usernames = {d.username for d in ext_deliveries}
+    assert alice.username in ext_usernames
+    assert bob.username not in ext_usernames
+
+    # 4. Verify mine_only & is_mine & my_pending for Alice vs Bob.
+    alice_token = create_session(db, alice, dsh_settings, commit=True)
+    bob_token = create_session(db, bob, dsh_settings, commit=True)
+
+    client.cookies.set("workfollow_session", alice_token)
+    alice_stats = client.get("/api/reviews/stats", params={"team_id": "a", "days": 30}).json()
+    assert alice_stats["my_pending"] == 2
+    assert alice_stats["my_pending_topics"] == 1
+    assert alice_stats["nudgeable_team_ids"] == []
+    alice_topics = client.get("/api/reviews/topics", params={"team_id": "a", "days": 30, "mine_only": "true"}).json()
+    assert alice_topics["total"] == 1 and alice_topics["items"][0]["is_mine"] is True
+    topic_id = alice_topics["items"][0]["topic_id"]
+    alice_issues = client.get("/api/reviews/issues", params={"team_id": "a", "days": 30, "mine_only": "true"}).json()
+    assert alice_issues["total"] == 2 and all(i["is_mine"] for i in alice_issues["items"])
+
+    # Non-admin Alice cannot nudge (403).
+    assert client.post(f"/api/reviews/topics/{topic_id}/nudge").status_code == 403
+
+    client.cookies.set("workfollow_session", bob_token)
+    bob_stats = client.get("/api/reviews/stats", params={"team_id": "a", "days": 30}).json()
+    assert bob_stats["my_pending"] == 0
+    assert client.get("/api/reviews/topics", params={"team_id": "a", "days": 30, "mine_only": "true"}).json()["total"] == 0
+
+    # 5. Admin nudges topic -> sends personal reminder to Alice, then enforces 30-min cooldown (429).
+    admin_token = create_session(db, root_user, dsh_settings, commit=True)
+    client.cookies.set("workfollow_session", admin_token)
+    nudge = client.post(f"/api/reviews/topics/{topic_id}/nudge")
+    assert nudge.status_code == 200, nudge.text
+    assert nudge.json() == {"ok": True, "notified_users": ["林晓"], "pending_count": 2}
+    assert client.post(f"/api/reviews/topics/{topic_id}/nudge").status_code == 429
+
+    # 6. Daily digest sends personal pending review reminder to Alice, not to Bob.
+    sent = enqueue_daily_task_digests(db, settings=dsh_settings, now=datetime(2026, 12, 27, 9, 30, 0))
+    assert sent >= 1
+    digests = db.scalars(
+        select(ExternalNotificationDelivery).where(
+            ExternalNotificationDelivery.notification_type == NotificationType.DAILY_TASK_DIGEST
+        )
+    ).all()
+    digest_by_user = {d.username: d for d in digests}
+    assert alice.username in digest_by_user
+    assert "【待处理评审】你还有 2 个未处理的评审问题" in digest_by_user[alice.username].message
+    assert "mine=1" in digest_by_user[alice.username].data_json["url"]
+    assert bob.username not in digest_by_user
+
+
+def test_employee_no_routes_external_user_ids_and_direct_pushes_unbound_git_emp_no(
+    client, db, review_teams, dsh_settings, user_id,
+):
+    from app.models.auth import SystemRole, User, UserStatus
+    from app.models.team import TeamMember, TeamMemberRole, TeamMemberStatus
+
+    dsh_settings.dsh_environments = ["MASTER"]
+
+    # Chinese-username member who binds employee_no "012345"
+    cn_member = User(
+        username="张三",
+        password_hash="x",
+        nickname="张三",
+        employee_no=None,
+        system_role=SystemRole.NORMAL,
+        status=UserStatus.ACTIVE,
+    )
+    db.add(cn_member)
+    db.flush()
+    db.add(TeamMember(team_id="a", user_id=cn_member.id, role=TeamMemberRole.MEMBER, status=TeamMemberStatus.ACTIVE))
+    root_user = db.get(User, user_id)
+    root_user.system_role = SystemRole.ROOT
+    db.commit()
+
+    # Admin binds employee_no for the Chinese-username user
+    bind_res = client.patch(
+        f"/api/admin/users/{cn_member.id}/git-identities",
+        json={"employeeNo": "012345"},
+    )
+    assert bind_res.status_code == 200, bind_res.text
+    assert bind_res.json()["employeeNo"] == "012345"
+
+    # Report contains 1 finding by bound employee "012345" and 1 finding by unbound Git employee "E99887"
+    f_bound = dict(
+        title="事务未回滚", location="svc/Order.java#save:L20", severity="P0", category="可靠性",
+        trigger="下游超时", mechanism="吞掉异常", impact="数据不一致",
+        author_name="012345", author_email="012345@corp.test",
+    )
+    f_direct = dict(
+        title="未校验分页上限", location="svc/Query.java#list:L15", severity="P1", category="批量风险",
+        trigger="size=100000", mechanism="未限制页大小", impact="内存溢出",
+        author_name="E99887",
+    )
+    res = client.post(REPORT, headers=HEADERS, json=dict(
+        PAYLOAD, env_code="MASTER", branch="SITA", team_ids=["a"], notify_members=True,
+        idempotency_key="emp-no-routing-1", title="SITA 工号路由巡检", summary="发现 2 个问题",
+        story_reviews=[
+            dict(story_id="DEV-8001", source_branch="DEV-8001", authors=["012345"],
+                 changed_files=["Order.java"], findings=[f_bound], open_questions=[]),
+            dict(story_id="DEV-8002", source_branch="DEV-8002", authors=["E99887"],
+                 changed_files=["Query.java"], findings=[f_direct], open_questions=[]),
+        ],
+    ))
+    assert res.status_code == 200, res.text
+
+    deliveries = db.scalars(select(ExternalNotificationDelivery)).all()
+    by_recipient = {d.username: d for d in deliveries}
+    # 1. Chinese-username member gets external notification sent to userIds="012345" (NOT "张三"!)
+    assert "012345" in by_recipient
+    assert "张三" not in by_recipient
+    assert by_recipient["012345"].user_id == cn_member.id
+    assert "事务未回滚" in by_recipient["012345"].message
+    assert "未校验分页上限" not in by_recipient["012345"].message
+
+    # 2. Unbound Git employee "E99887" gets direct external notification with user_id=None
+    assert "E99887" in by_recipient
+    assert by_recipient["E99887"].user_id is None
+    assert "未校验分页上限" in by_recipient["E99887"].message
+
+    # 3. Admin nudge also works directly for the unbound Git employee topic (DEV-8002)!
+    topics_res = client.get("/api/reviews/topics", params={"team_id": "a", "days": 30}).json()["items"]
+    t_direct = next(t for t in topics_res if t["story_id"] == "DEV-8002")
+    nudge = client.post(f"/api/reviews/topics/{t_direct['topic_id']}/nudge")
+    assert nudge.status_code == 200, nudge.text
+    assert nudge.json() == {"ok": True, "notified_users": ["工号 E99887"], "pending_count": 1}

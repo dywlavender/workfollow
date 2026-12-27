@@ -692,3 +692,82 @@ test('readSnippet resolves exact commit or branch snapshot without switching wor
     /不允许查询/,
   )
 })
+
+test('buildPrReviewPrompt delegates risk tiering to LLM, injects noise redline, and parsePrReviewResponse extracts risk_tier', async () => {
+  const { buildPrReviewPrompt, parsePrReviewResponse } = await import('../pr-watcher.mjs')
+  const item = {
+    target: { id: 'web-portal' },
+    pr: { id: 101 },
+    relativePath: 'web-portal',
+    sourceBranch: 'DEV-3001',
+    targetBranch: 'SITA',
+    commitCount: 1,
+    authors: [{ name: 'Alice' }],
+    changedFiles: ['web-portal/src/views/Home.vue'],
+    material: {
+      commits: { text: 'chore: update ui copy' },
+      stats: { text: '' },
+      files: { text: 'M\tweb-portal/src/views/Home.vue' },
+      diff: { text: '+<span>欢迎使用</span>\n-<span>你好</span>\n', truncated: false },
+    },
+  }
+
+  const prompt = buildPrReviewPrompt(
+    'MASTER',
+    { storyId: 'DEV-3001' },
+    [item],
+    20,
+    [{ id: 'loan-core', repo: 'loan-core', mode: 'default_master', ref: 'master' }],
+    {
+      noisyCategories: [{ category: '隐性规格', decided: 8, false_positive: 3, fp_rate: 0.375 }],
+    },
+  )
+  assert.match(prompt, /先自主判定风险档位/)
+  assert.match(prompt, /轻量快审（LIGHT）/)
+  assert.match(prompt, /高危深审（HIGH）/)
+  assert.match(prompt, /同系统其他关联应用（仅当判定为 HIGH/)
+  assert.match(prompt, /高频误报类别降级红线/)
+  assert.match(prompt, /隐性规格（近期误报率 38%，已裁决 8 条）/)
+
+  const parsedLight = parsePrReviewResponse([
+    '<!-- REVIEW_SUMMARY: 轻量快审通过，无缺陷 -->',
+    '<!-- HAS_ISSUES: false -->',
+    '<!-- REVIEW_JSON: {"risk_tier":"LIGHT","risk_reason":"仅调整首页提示文案","findings":[],"open_questions":[]} -->',
+    '## 结论\n\n未发现问题。',
+  ].join('\n'))
+  assert.equal(parsedLight.riskTier, 'LIGHT')
+  assert.equal(parsedLight.riskReason, '仅调整首页提示文案')
+
+  const parsedHigh = parsePrReviewResponse([
+    '<!-- REVIEW_SUMMARY: 高危深审通过 -->',
+    '<!-- HAS_ISSUES: false -->',
+    '<!-- REVIEW_JSON: {"risk_tier":"high","risk_reason":"涉及还款状态机流转","findings":[],"open_questions":[]} -->',
+    '## 结论\n\n核对通过。',
+  ].join('\n'))
+  assert.equal(parsedHigh.riskTier, 'HIGH')
+  assert.equal(parsedHigh.riskReason, '涉及还款状态机流转')
+})
+
+test('resolveBranchDbEnvironment enforces DEV->UAT, SIT*->SIT*, UAT->UAT mapping and respects workspace whitelist', async () => {
+  const { resolveBranchDbEnvironment, buildDbVerificationHint } = await import('../pr-watcher.mjs')
+
+  assert.equal(resolveBranchDbEnvironment('DEV-2026018').dbEnv, 'uat')
+  assert.equal(resolveBranchDbEnvironment('dev_hotfix', { fallbackBranch: 'SITA' }).dbEnv, 'uat')
+  assert.equal(resolveBranchDbEnvironment('SITA').dbEnv, 'sita')
+  assert.equal(resolveBranchDbEnvironment('release/SITB').dbEnv, 'sitb')
+  assert.equal(resolveBranchDbEnvironment('SIT').dbEnv, 'sit')
+  assert.equal(resolveBranchDbEnvironment('UAT').dbEnv, 'uat')
+  assert.equal(resolveBranchDbEnvironment('', { fallbackBranch: 'SITB' }).dbEnv, 'sitb')
+  assert.equal(resolveBranchDbEnvironment('master').dbEnv, 'uat')
+
+  // Matches configured environment casing and blocks unauthorized environments
+  const matched = resolveBranchDbEnvironment('DEV-1001', { allowedEnvs: ['SITA', 'UAT'] })
+  assert.equal(matched.authorized, true)
+  assert.equal(matched.dbEnv, 'UAT')
+
+  const denied = resolveBranchDbEnvironment('SITC', { allowedEnvs: ['SITA', 'UAT'] })
+  assert.equal(denied.authorized, false)
+  assert.equal(denied.dbEnv, 'sitc')
+  assert.match(buildDbVerificationHint('SITC', { allowedEnvs: ['SITA', 'UAT'] }), /请勿跨环境查库/)
+  assert.match(buildDbVerificationHint('DEV-1001', { allowedEnvs: ['UAT'] }), /environment="UAT"/)
+})

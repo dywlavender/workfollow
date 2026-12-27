@@ -2,21 +2,31 @@
 import { BubbleMenu, Editor as TiptapEditor, EditorContent } from '@tiptap/vue-3'
 import Collaboration, { isChangeOrigin } from '@tiptap/extension-collaboration'
 import type { Editor as CoreEditor } from '@tiptap/core'
+import { TextSelection } from '@tiptap/pm/state'
 import {
+  IconArrowsMinimize,
   IconBook,
   IconBookmark,
   IconChevronDown,
   IconChevronLeft,
   IconChevronRight,
+  IconCode,
   IconCopy,
   IconDots,
   IconDownload,
   IconFile,
+  IconFileCode,
+  IconFileText,
   IconFolder,
+  IconHighlight,
   IconInbox,
+  IconLink,
   IconListCheck,
+  IconMarkdown,
   IconNotebook,
   IconPlus,
+  IconPrinter,
+  IconSearch,
   IconShare,
   IconStar,
   IconStarFilled,
@@ -24,14 +34,18 @@ import {
   IconTypography,
 } from '@tabler/icons-vue'
 import * as Y from 'yjs'
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 
 import {
-  fetchNote, fetchTaskBriefs, postTodo,
-  type Attachment, type Folder, type Note, type TaskBrief, type TeamMember, type Todo, type TodoPayload,
+  fetchNote, fetchNoteBacklinks, fetchTaskBriefs, postTodo,
+  type Attachment, type Folder, type Note, type NoteBacklinkItem, type TaskBrief, type TeamMember, type Todo, type TodoPayload,
 } from '@/services/api'
-import EditorLinkDialog from '@/components/editor/EditorLinkDialog.vue'
+import EditorBlockOverlay from '@/components/editor/EditorBlockOverlay.vue'
+import EditorColorPalette from '@/components/editor/EditorColorPalette.vue'
+import EditorFindReplaceBar from '@/components/editor/EditorFindReplaceBar.vue'
+import EditorLinkPopover from '@/components/editor/EditorLinkPopover.vue'
 import EditorSheetPickerDialog from '@/components/editor/EditorSheetPickerDialog.vue'
+import EditorTableFloatingMenu from '@/components/editor/EditorTableFloatingMenu.vue'
 import DiagramConflictConfirm from '@/components/editor/DiagramConflictConfirm.vue'
 import DrawioEditorModal from '@/components/editor/DrawioEditorModal.vue'
 import EditorSlashMenu from '@/components/editor/EditorSlashMenu.vue'
@@ -39,8 +53,22 @@ import RichTextDocument from '@/components/RichTextDocument.vue'
 import RichTextToolbar from '@/components/RichTextToolbar.vue'
 import TaskSearchDialog from '@/components/notes/TaskSearchDialog.vue'
 import TodoDialog from '@/components/todo/TodoDialog.vue'
+import { EDITOR_TONES, isEditorTone, latestRecentColor, normalizeHex, type ColorChoice, type EditorToneId } from '@/modules/editor/colors'
 import { createDiagramEditorHandler } from '@/modules/editor/diagramEditor'
 import { createDiagramPresenceBridge, type DiagramPresenceBridge } from '@/modules/editor/diagramPresence'
+import {
+  countWords,
+  createImeGuard,
+  createPlainPasteTracker,
+  handleContainerKeys,
+  indentableBackspaceOrEnter,
+  leadingParagraphKey,
+  normalizePastedTableHTML,
+  noteHeadingEnter,
+  noteRuleEnter,
+  pasteMatchingStyle,
+  serializeClipboardText,
+} from '@/modules/editor/editing'
 import {
   isSpreadsheetFile,
   isSpreadsheetName,
@@ -51,13 +79,15 @@ import {
   type SpreadsheetSheetMeta,
 } from '@/modules/editor/excelImport'
 import { filterStandaloneAttachments } from '@/modules/editor/attachmentReferences'
+import { looksLikeMarkdown } from '@/modules/editor/markdownDetect'
 import { formatLastSavedAt } from '@/modules/editor/saveStatus'
 import { createNoteCollaboration, type DocumentCollaborationSession, type DocumentCollaborationStatus } from '@/modules/editor/documentCollaboration'
 import { CollaborationInitializationError, initializeCollaborativeField } from '@/modules/editor/collaborationInitialization'
-import { createWorkFollowEditorExtensions, collapseAllEmptyParagraphs, workFollowHighlightColors } from '@/modules/editor/tiptap'
+import { revealSection, setParagraphFocusMode } from '@/modules/editor/sectionFolding'
+import { createWorkFollowEditorExtensions, collapseAllEmptyParagraphs } from '@/modules/editor/tiptap'
 import { contentJsonSemanticallyEqual } from '@/modules/editor/contentProjection'
 import { importedTableTruncated, tableFromHtml, tableFromTsv, type ImportedTable } from '@/modules/editor/tablePaste'
-import { workFollowSlashCommands, type WorkFollowSlashCommand } from '@/modules/editor/slashCommands'
+import { applyCommonSlashCommand, workFollowSlashCommands, type WorkFollowSlashCommand } from '@/modules/editor/slashCommands'
 import { useSlashMenu } from '@/modules/editor/slashMenu'
 import { useClickOutside } from '@/composables/useClickOutside'
 import { useRealtimeStore } from '@/stores/realtime'
@@ -75,6 +105,7 @@ const props = defineProps<{
   taskTeamId?: string | null
   currentUserId?: string
   canAssignTasks?: boolean
+  immersive?: boolean
   focusBlockId?: string | null
 }>()
 const realtime = useRealtimeStore()
@@ -82,6 +113,8 @@ const emit = defineEmits<{
   moveFolder: [folderId: string | null]
   deleteAttachment: [attachment: Attachment]
   openTask: [taskId: string]
+  openNote: [noteId: string, blockId?: string | null, kind?: 'note' | 'knowledge']
+  toggleImmersive: []
   share: []
   publish: []
   favorite: [value: boolean]
@@ -96,9 +129,28 @@ const title = ref('')
 const folderId = ref<string | null>(null)
 const lastSavedAt = ref<string | null>(props.note?.updatedAt ?? props.note?.createdAt ?? null)
 const fileInput = ref<HTMLInputElement | null>(null)
-const linkDialog = ref<InstanceType<typeof EditorLinkDialog> | null>(null)
+const linkDialog = ref<InstanceType<typeof EditorLinkPopover> | null>(null)
+const findBar = ref<InstanceType<typeof EditorFindReplaceBar> | null>(null)
+const blockOverlay = ref<InstanceType<typeof EditorBlockOverlay> | null>(null)
+const EditorSourceMode = defineAsyncComponent(() => import('@/components/editor/EditorSourceMode.vue'))
+const sourceModeRef = ref<{ commit: () => boolean } | null>(null)
+const sourceModeApi = shallowRef<{ commit: () => boolean; loadFromEditor: () => void } | null>(null)
+
+function registerSourceModeApi(api: { commit: () => boolean; loadFromEditor: () => void } | null) {
+  sourceModeApi.value = api
+}
 const drawioModal = ref<InstanceType<typeof DrawioEditorModal> | null>(null)
 const diagramConflict = ref<InstanceType<typeof DiagramConflictConfirm> | null>(null)
+const sourceModeActive = ref(false)
+const bubbleColorMenu = ref<'ink' | 'highlight' | null>(null)
+const backlinks = ref<NoteBacklinkItem[]>([])
+const backlinksOpen = ref(false)
+const imeGuard = createImeGuard()
+const plainPaste = createPlainPasteTracker()
+let pendingImageReplace: ((next: { src: string; alt: string; attachmentId: string }) => void) | null = null
+let typewriterFrame = 0
+let outlineScrollFrame = 0
+let outlineJumpTimer: number | undefined
 // 流程图编辑存在感：bridge 写入这个响应式对象，NodeView 经 storage 读取。
 const diagramEditingPresence = reactive<Record<string, { userName: string }>>({})
 const diagramPresenceBridge = shallowRef<DiagramPresenceBridge | null>(null)
@@ -117,12 +169,14 @@ const pendingTaskContext = ref<{ from: number; to: number; position: number; blo
 const taskFeedback = ref('')
 const scrollAreaRef = ref<HTMLElement | null>(null)
 const attachmentPanelOpen = ref(false)
-const fileUploadMode = ref<'embedded' | 'standalone' | 'excel'>('embedded')
+const fileUploadMode = ref<'embedded' | 'standalone' | 'excel' | 'fileCard' | 'replaceImage'>('embedded')
 const embeddedFileAccept = '.png,.jpg,.jpeg,.webp,.pdf,.docx,.xlsx,.md,.txt'
 const standaloneFileAccept = '.pdf,.docx,.xlsx,.md,.txt'
 const excelFileAccept = '.xlsx,.xls,.csv'
+const imageOnlyAccept = '.png,.jpg,.jpeg,.webp,.gif'
 const fileAccept = computed(() => {
   if (fileUploadMode.value === 'excel') return excelFileAccept
+  if (fileUploadMode.value === 'replaceImage') return imageOnlyAccept
   return fileUploadMode.value === 'standalone' ? standaloneFileAccept : embeddedFileAccept
 })
 const sheetPickerOpen = ref(false)
@@ -180,37 +234,172 @@ let titleObserverCleanup: (() => void) | undefined
 
 const bubbleMenuOptions = {
   duration: 120,
+  maxWidth: 'none' as const,
   // Keep the interactive menu next to its reference in DOM order. This
   // avoids Tippy's keyboard-accessibility warning and makes Tab traversal
   // predictable for the selection actions.
   appendTo: 'parent' as const,
+  onHide: () => { bubbleColorMenu.value = null },
 }
 
 const editor = shallowRef<TiptapEditor | null>(null)
 
+function toggleQuickHighlight() {
+  const ed = editor.value
+  if (!ed || !ed.isEditable) return
+  if (ed.isActive('highlight')) {
+    ed.chain().focus().unsetHighlight().run()
+    return
+  }
+  const recent = latestRecentColor('highlight')
+  if (recent?.hex) ed.chain().focus().setHighlight({ color: recent.hex, tone: null } as any).run()
+  else {
+    const tone = recent?.tone ?? 'amber'
+    ed.chain().focus().setHighlight({ color: EDITOR_TONES[tone].fill, tone } as any).run()
+  }
+}
+
+function toggleSourceMode() {
+  if (!editor.value || !collaborationContentReady.value) return
+  if (sourceModeActive.value) {
+    const api = sourceModeApi.value ?? (typeof sourceModeRef.value?.commit === 'function' ? sourceModeRef.value : null)
+    if (api && !api.commit()) return
+    sourceModeActive.value = false
+    void nextTick(() => editor.value?.view.focus())
+    return
+  }
+  findBar.value?.close(false)
+  slash.close()
+  blockOverlay.value?.closeAll()
+  sourceModeActive.value = true
+}
+
+function centerTypingLine() {
+  if (!readingTypewriter.value || sourceModeActive.value || !editor.value?.isEditable) return
+  const ed = editor.value
+  const scroller = scrollAreaRef.value
+  if (!scroller || !ed.view.hasFocus() || !ed.state.selection.empty || imeGuard.isBusy(ed.view)) return
+  cancelAnimationFrame(typewriterFrame)
+  typewriterFrame = requestAnimationFrame(() => {
+    if (!ed.view.hasFocus() || imeGuard.isBusy(ed.view)) return
+    try {
+      const caret = ed.view.coordsAtPos(ed.state.selection.head)
+      const delta = caret.top - (scroller.getBoundingClientRect().top + scroller.clientHeight * 0.42)
+      if (Math.abs(delta) >= 12) {
+        scroller.scrollTo({
+          top: scroller.scrollTop + delta,
+          behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth',
+        })
+      }
+    } catch { /* ignore */ }
+  })
+}
+
+function focusBodyStart() {
+  commitCollaborativeTitle()
+  const ed = editor.value
+  if (!ed || !collaborationContentReady.value) return
+  ed.commands.focus('start')
+}
+
+function onScrollAreaMouseDown(event: MouseEvent) {
+  if (event.button !== 0 || sourceModeActive.value) return
+  const ed = editor.value
+  if (!ed || !ed.isEditable || !collaborationContentReady.value) return
+  const editorDom = ed.view.dom
+  const lastEl = editorDom.lastElementChild
+  const belowLastBlock = lastEl ? event.clientY > lastEl.getBoundingClientRect().bottom : false
+  const target = event.target as HTMLElement | null
+  const clickedEmpty = target === scrollAreaRef.value
+    || target?.classList.contains('note-native-canvas')
+    || (target === editorDom && belowLastBlock)
+  if (!clickedEmpty || !belowLastBlock) return
+  event.preventDefault()
+  const { doc } = ed.state
+  const last = doc.lastChild
+  if (last && last.type.name !== 'paragraph') {
+    const endPos = doc.content.size
+    const tr = ed.state.tr.insert(endPos, ed.state.schema.nodes.paragraph.create())
+    ed.view.dispatch(tr.setSelection(TextSelection.create(tr.doc, endPos + 1)).scrollIntoView())
+    ed.view.focus()
+  } else {
+    ed.commands.focus('end')
+  }
+}
+
 function createNoteEditor(document: Y.Doc) {
   if (editor.value || document !== collaborationSession.value?.document) return
-  const instance = new TiptapEditor({
+  const isBusy = () => imeGuard.isBusy(editor.value?.view)
+  const instance: TiptapEditor = new TiptapEditor({
     extensions: [
-      ...createWorkFollowEditorExtensions('输入内容，或输入 / 插入格式', { collaboration: true }),
+      ...createWorkFollowEditorExtensions('输入内容，或输入 / 插入格式', { collaboration: true, isBusy }),
       Collaboration.configure({ document, field: 'default' }),
     ],
     editorProps: {
       attributes: { role: 'textbox', 'aria-label': '笔记正文', 'aria-multiline': 'true' },
-      handleKeyDown: (_view, event) => {
-        if (!slash.open.value) return false
-        if (event.key === 'ArrowDown') slash.moveSelection(1)
-        else if (event.key === 'ArrowUp') slash.moveSelection(-1)
-        else if (event.key === 'Enter') insertSlashBlock(workFollowSlashCommands[slash.activeIndex.value].type)
-        else if (event.key === 'Escape') slash.close()
-        else return false
-        event.preventDefault()
-        return true
+      clipboardTextSerializer: (slice, view) => serializeClipboardText(slice, view),
+      handleKeyDown: (view, event): boolean => {
+        if (event.isComposing || event.keyCode === 229 || imeGuard.isBusy(view)) return false
+        plainPaste.onKeyDown(event)
+        if (blockOverlay.value?.handleKeyDown(event)) return true
+        if (slash.open.value) {
+          if (event.key === 'ArrowDown') { event.preventDefault(); slash.moveSelection(1); return true }
+          if (event.key === 'ArrowUp') { event.preventDefault(); slash.moveSelection(-1); return true }
+          if (event.key === 'Enter' && !event.shiftKey) {
+            event.preventDefault()
+            const cmd = slash.activeCommand()
+            if (cmd) insertSlashBlock(cmd.type)
+            return true
+          }
+          if (event.key === 'Escape') { event.preventDefault(); slash.close(true); return true }
+        }
+        if (instance.isEditable && indentableBackspaceOrEnter(view, event)) return true
+        if (instance.isEditable && leadingParagraphKey(view, event)) return true
+        if (instance.isEditable && event.key === 'Enter' && !event.metaKey && !event.ctrlKey && !event.shiftKey && noteRuleEnter(view)) return true
+        if (instance.isEditable && noteHeadingEnter(instance, event)) return true
+
+        return handleContainerKeys(instance, event, {
+          onFind: (replace) => { void findBar.value?.open(replace) },
+          onToggleSource: toggleSourceMode,
+          onDuplicateBlock: () => { blockOverlay.value?.duplicateCurrentBlock() },
+          onOpenLink: () => setLink(),
+          onToggleHighlight: toggleQuickHighlight,
+          onCreateTask: createTodoFromSelection,
+        })
       },
-      handlePaste: (_view, event) => {
+      handleDOMEvents: {
+        contextmenu: (_view, event) => {
+          void blockOverlay.value?.showContextMenu(event)
+          return false
+        },
+        beforeinput: (view, event) => imeGuard.onBeforeInput(view, event),
+        compositionstart: () => {
+          imeGuard.onCompositionStart()
+          slash.close()
+          return false
+        },
+        compositionend: (view) => {
+          imeGuard.onCompositionEnd(() => {
+            if (editor.value) {
+              slash.detect(editor.value)
+              centerTypingLine()
+            }
+          }, view)
+          return false
+        },
+      },
+      transformPastedHTML: (html) => normalizePastedTableHTML(html),
+      handlePaste: (view, event) => {
         if (!collaborationContentReady.value) return false
         const clipboard = event.clipboardData
         if (!clipboard) return false
+        if (plainPaste.consume()) {
+          const text = clipboard.getData('text/plain')
+          if (text) {
+            event.preventDefault()
+            return pasteMatchingStyle(view, text)
+          }
+        }
         const files = Array.from(clipboard.files ?? [])
         const images = files.filter((file) => file.type.startsWith('image/'))
         const spreadsheets = files.filter((file) => isSpreadsheetFile(file))
@@ -220,21 +409,37 @@ function createNoteEditor(document: Y.Doc) {
           for (const file of spreadsheets) importSpreadsheetFile(file)
           return true
         }
-        // Excel / Numbers / WPS 复制的表格：首行提升为表头；混排网页片段
-        // 仍走 Tiptap 默认解析。纯文本 TSV（复制区域为文本）同样转表。
         const html = clipboard.getData('text/html')
         if (html) {
           const table = tableFromHtml(html)
-          if (!table) return false
+          if (table) {
+            event.preventDefault()
+            insertPastedTable(table)
+            return true
+          }
+        }
+        const plainText = clipboard.getData('text/plain')
+        const textTable = tableFromTsv(plainText)
+        if (textTable) {
           event.preventDefault()
-          insertPastedTable(table)
+          insertPastedTable(textTable)
           return true
         }
-        const textTable = tableFromTsv(clipboard.getData('text/plain'))
-        if (!textTable) return false
-        event.preventDefault()
-        insertPastedTable(textTable)
-        return true
+        if (plainText && !view.state.selection.$from.parent.type.spec.code) {
+          if (/^https?:\/\/[^\s]+$/i.test(plainText.trim()) && view.state.selection.empty && view.state.selection.$from.parent.content.size === 0) {
+            event.preventDefault()
+            void blockOverlay.value?.offerBookmarkForPaste(plainText)
+            return true
+          }
+          if (looksLikeMarkdown(plainText)) {
+            event.preventDefault()
+            void import('@/modules/editor/markdownCodec').then(({ pasteMarkdownIntoView }) => {
+              if (!instance.isDestroyed && instance.isEditable) pasteMarkdownIntoView(instance.view, plainText)
+            })
+            return true
+          }
+        }
+        return false
       },
       handleDrop: (_view, event, _slice, moved) => {
         if (moved || !collaborationContentReady.value) return false
@@ -249,22 +454,50 @@ function createNoteEditor(document: Y.Doc) {
       },
       handleClick: (_view, _position, event) => {
         const target = event.target as HTMLElement | null
+        const wikiLink = target?.closest<HTMLElement>('[data-wiki-link]')
+        if (wikiLink) {
+          event.preventDefault()
+          const targetId = wikiLink.dataset.targetId
+          if (targetId) {
+            if (wikiLink.dataset.kind === 'task') emit('openTask', targetId)
+            else emit('openNote', targetId, null, wikiLink.dataset.kind === 'knowledge' ? 'knowledge' : 'note')
+          }
+          return true
+        }
+        const noteLink = target?.closest<HTMLElement>('[data-note-link]')
+        const noteId = noteLink?.dataset.noteId
+        if (noteId) {
+          emit('openNote', noteId)
+          return true
+        }
         const relation = target?.closest<HTMLElement>('[data-task-link], [data-task-reference]')
         const taskId = relation?.dataset.taskId
-        if (!taskId) return false
-        emit('openTask', taskId)
-        return true
+        if (taskId) {
+          emit('openTask', taskId)
+          return true
+        }
+        const anchor = target?.closest<HTMLAnchorElement>('a[href]:not([data-note-file]):not([data-note-bookmark])')
+        if (anchor) {
+          if (event.metaKey || event.ctrlKey || !instance.isEditable) {
+            window.open(anchor.href, '_blank', 'noopener,noreferrer')
+            return true
+          }
+          if (instance.state.selection.empty) {
+            event.preventDefault()
+            void linkDialog.value?.showBar(anchor)
+            return true
+          }
+        }
+        return false
       },
     },
     onUpdate: ({ editor: currentEditor, transaction }) => {
-      if (hydratingEditor) return
-      // Collaboration-originated transactions are remote/Yjs render updates.
-      // Only a transaction initiated by this editor should make navigation
-      // wait for the SQL projection.
+      if (hydratingEditor || imeGuard.isBusy(currentEditor.view)) return
       const userEdit = transaction.docChanged && (currentEditor.isFocused || transaction.getMeta('uiEvent') != null)
       if (collaborationContentReady.value && userEdit && !isChangeOrigin(transaction)) markLocalEdit()
       scheduleContentSnapshot(currentEditor)
       scheduleTaskHydration()
+      centerTypingLine()
       window.clearTimeout(slashDetectTimer)
       slashDetectTimer = window.setTimeout(() => slash.detect(currentEditor), 0)
     },
@@ -272,6 +505,11 @@ function createNoteEditor(document: Y.Doc) {
   instance.setEditable(collaborationContentReady.value)
   instance.storage.diagramBlock.openEditor = openDiagramEditor
   instance.storage.diagramBlock.editingPresence = diagramEditingPresence
+  instance.storage.image.replaceImage = (apply: (next: { src: string; alt: string; attachmentId: string }) => void) => {
+    pendingImageReplace = apply
+    openFilePicker('replaceImage')
+  }
+  setParagraphFocusMode(instance.view, readingFocusMode.value)
   editorMountKey.value += 1
   editor.value = instance
 }
@@ -563,7 +801,14 @@ function moveFolder() {
   emit('moveFolder', folderId.value || null)
 }
 
+function flushSourceModeIfActive() {
+  if (!sourceModeActive.value) return
+  const api = sourceModeApi.value ?? (typeof sourceModeRef.value?.commit === 'function' ? sourceModeRef.value : null)
+  api?.commit()
+}
+
 function flushCollaboration() {
+  flushSourceModeIfActive()
   collaborationSession.value?.provider.flushPendingUpdates()
 }
 
@@ -592,62 +837,59 @@ function insertSlashBlock(type: WorkFollowSlashCommand) {
   if (!currentEditor || !collaborationContentReady.value) return
   const chain = currentEditor.chain().focus()
   slash.deleteRange(chain, currentEditor.state.selection.from)
-  if (type === 'link') {
-    chain.run(); slash.close(); setLink(); return
-  }
-  if (type === 'attachment') {
-    chain.run(); slash.close(); openFilePicker('embedded'); return
-  }
-  if (type === 'importExcel') {
-    chain.run(); slash.close(); openFilePicker('excel'); return
-  }
-  if (type === 'createTask' || type === 'linkTask') {
-    chain.run()
-    slash.close()
-    if (type === 'createTask') openTaskCreateAtCursor()
-    else openTaskSearchAtCursor()
-    return
-  }
+  chain.run()
+  slash.close()
+
+  if (type === 'link') { setLink(); return }
+  if (type === 'attachment') { openFilePicker('embedded'); return }
+  if (type === 'fileCard') { openFilePicker('fileCard'); return }
+  if (type === 'importExcel') { openFilePicker('excel'); return }
+  if (type === 'createTask') { openTaskCreateAtCursor(); return }
+  if (type === 'linkTask') { openTaskSearchAtCursor(); return }
   if (type === 'diagram') {
-    chain.run()
-    slash.close()
     void openDiagramEditor(null, (payload) => {
       currentEditor.chain().focus().insertContent(payload).run()
     })
     return
   }
-  if (type === 'h1') chain.toggleHeading({ level: 1 })
-  else if (type === 'h2') chain.toggleHeading({ level: 2 })
-  else if (type === 'h3') chain.toggleHeading({ level: 3 })
-  else if (type === 'quote') chain.toggleBlockquote()
-  else if (type === 'code') chain.toggleCodeBlock()
-  else if (type === 'ul') chain.toggleBulletList()
-  else if (type === 'ol') chain.toggleOrderedList()
-  else if (type === 'check') chain.toggleTaskList()
-  else if (type === 'hr') chain.setHorizontalRule()
-  else if (type === 'table') chain.insertTable({ rows: 3, cols: 3, withHeaderRow: true })
-  else if (type === 'subtask') chain.toggleTaskList().insertContent('子代办')
-  else if (type === 'tag') chain.insertContent('#标签')
-  else chain.insertContent('关联代办 / 笔记')
-  chain.run()
-  slash.close()
+  if (applyCommonSlashCommand(currentEditor, type)) return
+
+  const tail = currentEditor.chain().focus()
+  if (type === 'subtask') tail.toggleTaskList().insertContent('子代办')
+  else if (type === 'tag') tail.insertContent('#')
+  else tail.insertContent('[[')
+  tail.run()
+}
+
+async function loadNoteBacklinks(noteId: string) {
+  try {
+    const items = await fetchNoteBacklinks(noteId)
+    if (props.note?.id === noteId) backlinks.value = items
+  } catch {
+    if (props.note?.id === noteId) backlinks.value = []
+  }
 }
 
 watch(
   () => props.note?.id,
-  (_newId, oldId) => {
+  (newId, oldId) => {
     window.clearTimeout(contentSnapshotTimer)
     contentSnapshotTimer = undefined
+    sourceModeActive.value = false
     title.value = props.note?.title ?? ''
     folderId.value = props.note?.folderId ?? null
     lastSavedAt.value = props.note?.updatedAt ?? props.note?.createdAt ?? null
     attachmentPanelOpen.value = false
+    backlinks.value = []
+    backlinksOpen.value = false
     editorContent.value = props.note?.contentJson ?? null
     taskIdsKey = ''
     taskBriefCache = new Map()
     taskBriefVersion.value += 1
     slash.close()
+    findBar.value?.close(false)
     if (scrollAreaRef.value) scrollAreaRef.value.scrollTop = 0
+    if (newId) void loadNoteBacklinks(newId)
     if (oldId !== props.note?.id) void syncNoteCollaboration(props.note)
   },
   { immediate: true },
@@ -671,17 +913,38 @@ async function focusSourceBlock(attempt = 0) {
   await nextTick()
   window.setTimeout(() => {
     const currentEditor = editor.value
-    const blocks = currentEditor?.view.dom.querySelectorAll<HTMLElement>('[data-block-id]') ?? []
+    if (!currentEditor || currentEditor.isDestroyed) return
+    let blockPosition: number | null = null
+    let isTextblock = false
+    currentEditor.state.doc.descendants((node, position) => {
+      if (node.attrs.blockId === requestedBlockId && blockPosition === null) {
+        blockPosition = position
+        isTextblock = node.isTextblock
+      }
+    })
+    if (blockPosition === null) {
+      if (attempt < 8) void focusSourceBlock(attempt + 1)
+      return
+    }
+    let tr = revealSection(currentEditor.state.tr, blockPosition).setMeta('addToHistory', false)
+    if (isTextblock) {
+      tr = tr.setSelection(TextSelection.near(tr.doc.resolve(Math.min(blockPosition + 1, tr.doc.content.size)), 1))
+    }
+    currentEditor.view.dispatch(tr)
+
+    const blocks = currentEditor.view.dom.querySelectorAll<HTMLElement>('[data-block-id]')
     const block = [...blocks].find((item) => item.dataset.blockId === requestedBlockId)
+      ?? (currentEditor.view.nodeDOM(blockPosition) as HTMLElement | null)
     if (!block) {
       if (attempt < 8) void focusSourceBlock(attempt + 1)
       return
     }
-    let blockPosition: number | null = null
-    currentEditor?.state.doc.descendants((node, position) => {
-      if (node.attrs.blockId === requestedBlockId && blockPosition === null) blockPosition = position
-    })
-    if (blockPosition !== null) currentEditor?.chain().setNodeSelection(blockPosition).scrollIntoView().run()
+    for (let parent = block.parentElement; parent && parent !== currentEditor.view.dom; parent = parent.parentElement) {
+      if (parent.classList.contains('wf-toggle-body') && parent.dataset.collapsed === 'true') {
+        parent.dataset.reveal = 'true'
+      }
+    }
+    block.scrollIntoView({ behavior: 'smooth', block: 'center' })
     block.classList.add('note-source-focus')
     window.setTimeout(() => block.classList.remove('note-source-focus'), 1800)
   }, 120)
@@ -773,6 +1036,7 @@ async function runProjectionBarrier(timeoutMs: number, lifecycle: number): Promi
 }
 
 async function flushAndWaitForProjection(timeoutMs = 6000): Promise<NoteEditorActionSnapshot> {
+  flushSourceModeIfActive()
   // No local edit has happened since the last projection barrier. Returning
   // the current Yjs snapshot avoids a GET + polling round trip on every
   // action and still gives actions (copy/export/publish) the current content.
@@ -819,6 +1083,7 @@ defineExpose({ flushCollaboration, flushAndWaitForProjection })
 
 function requestSaveAsTemplate() {
   if (!props.note) return
+  flushSourceModeIfActive()
   const snapshot = currentNoteSnapshot()
   emit('saveAsTemplate', {
     note: props.note,
@@ -844,9 +1109,60 @@ function handleEscapeKeydown(event: KeyboardEvent) {
   }
 }
 
-function setLink() {
+function setLink(anchor?: DOMRect) {
   if (!collaborationContentReady.value) return
-  linkDialog.value?.open()
+  linkDialog.value?.open(anchor)
+}
+
+function bubbleCurrentTone(mark: 'textStyle' | 'highlight'): EditorToneId | null {
+  const tone = editor.value?.getAttributes(mark)?.tone
+  return isEditorTone(tone) ? tone : null
+}
+
+function bubbleCurrentHex(mark: 'textStyle' | 'highlight'): string | null {
+  if (bubbleCurrentTone(mark)) return null
+  return normalizeHex(editor.value?.getAttributes(mark)?.color)
+}
+
+function applyBubbleInk(choice: ColorChoice | null) {
+  bubbleColorMenu.value = null
+  const ed = editor.value
+  if (!ed) return
+  if (!choice) ed.chain().focus().setMark('textStyle', { color: null, tone: null }).removeEmptyTextStyle().run()
+  else if (choice.tone) ed.chain().focus().setMark('textStyle', { color: EDITOR_TONES[choice.tone].ink, tone: choice.tone }).run()
+  else if (choice.hex) ed.chain().focus().setMark('textStyle', { color: choice.hex, tone: null }).run()
+}
+
+function applyBubbleHighlight(choice: ColorChoice | null) {
+  bubbleColorMenu.value = null
+  const ed = editor.value
+  if (!ed) return
+  if (!choice) ed.chain().focus().unsetHighlight().run()
+  else if (choice.tone) ed.chain().focus().setHighlight({ color: EDITOR_TONES[choice.tone].fill, tone: choice.tone } as any).run()
+  else if (choice.hex) ed.chain().focus().setHighlight({ color: choice.hex, tone: null } as any).run()
+}
+
+async function exportCurrentAsHtml() {
+  if (!props.note) return
+  flushSourceModeIfActive()
+  const snapshot = currentNoteSnapshot()
+  const { exportNoteToHtml } = await import('@/modules/editor/htmlExport')
+  const html = await exportNoteToHtml({ title: snapshot.title, contentJson: snapshot.contentJson }, visibleAttachments.value)
+  const url = URL.createObjectURL(new Blob([html], { type: 'text/html;charset=utf-8' }))
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `${snapshot.title.replace(/[\\/:*?"<>|]/g, '_') || '笔记'}.html`
+  a.click()
+  URL.revokeObjectURL(url)
+  showTaskFeedback('已导出独立 HTML')
+}
+
+async function printCurrentAsPdf() {
+  if (!props.note) return
+  flushSourceModeIfActive()
+  const snapshot = currentNoteSnapshot()
+  const { printNoteAsPdf } = await import('@/modules/editor/htmlExport')
+  await printNoteAsPdf({ title: snapshot.title, contentJson: snapshot.contentJson }, visibleAttachments.value)
 }
 
 function selectedText(): string {
@@ -1183,14 +1499,37 @@ async function importAttachmentAsTable(attachment: { url: string }) {
 async function handleFiles(files: FileList | null) {
   if (!files || !collaborationContentReady.value) return
   let uploadedStandaloneFile = false
-  const insertImages = fileUploadMode.value === 'embedded'
+  const mode = fileUploadMode.value
+  if (mode === 'replaceImage') {
+    const file = files[0]
+    const apply = pendingImageReplace
+    pendingImageReplace = null
+    if (file && apply && file.type.startsWith('image/')) {
+      const attachment = await props.uploadFile(file)
+      apply({ src: attachment.url, alt: attachment.originalName, attachmentId: attachment.id })
+    }
+    if (fileInput.value) fileInput.value.value = ''
+    return
+  }
+  const insertImages = mode === 'embedded'
   for (const file of Array.from(files)) {
-    if ((insertImages || fileUploadMode.value === 'excel') && isSpreadsheetFile(file)) {
+    if ((insertImages || mode === 'excel') && isSpreadsheetFile(file)) {
       importSpreadsheetFile(file)
       continue
     }
     const attachment = await props.uploadFile(file)
-    if (file.type.startsWith('image/') && insertImages) {
+    if (mode === 'fileCard') {
+      editor.value?.chain().focus().insertContent({
+        type: 'fileCard',
+        attrs: {
+          attachmentId: attachment.id,
+          url: attachment.url,
+          name: attachment.originalName,
+          size: attachment.size,
+          mimeType: attachment.mimeType,
+        },
+      }).run()
+    } else if (file.type.startsWith('image/') && insertImages) {
       editor.value?.chain().focus().insertContent({
         type: 'image',
         attrs: { src: attachment.url, alt: attachment.originalName, attachmentId: attachment.id },
@@ -1203,7 +1542,7 @@ async function handleFiles(files: FileList | null) {
   if (fileInput.value) fileInput.value.value = ''
 }
 
-function openFilePicker(mode: 'embedded' | 'standalone' | 'excel') {
+function openFilePicker(mode: 'embedded' | 'standalone' | 'excel' | 'fileCard' | 'replaceImage') {
   if (!collaborationContentReady.value) return
   fileUploadMode.value = mode
   fileInput.value?.click()
@@ -1271,11 +1610,10 @@ const livePlainText = computed(() => {
 })
 
 const noteMetaStats = computed(() => {
-  const raw = livePlainText.value.replace(/\s+/g, '')
-  const count = raw.length
-  const minutes = Math.max(1, Math.ceil(count / 350))
+  const { count, minutes } = countWords(livePlainText.value)
   const saved = formatLastSavedAt(lastSavedAt.value)
-  return `${saved} · ${count} 字数 · 约 ${minutes} 分钟`
+  if (!count) return saved
+  return `${saved} · ${count} 字词 · 约 ${minutes} 分钟`
 })
 
 const linkedTaskStats = computed(() => {
@@ -1292,10 +1630,12 @@ interface OutlineHeading {
   text: string
   level: number
   index: number
+  pos: number
 }
 
 const outlineHeadings = ref<OutlineHeading[]>([])
 const activeOutlineIndex = ref(0)
+const outlineScrollProgress = ref(0)
 
 function refreshOutline() {
   const currentEditor = editor.value
@@ -1305,12 +1645,12 @@ function refreshOutline() {
   }
   const items: OutlineHeading[] = []
   let headingIndex = 0
-  currentEditor.state.doc.descendants((node) => {
+  currentEditor.state.doc.descendants((node, pos) => {
     if (node.type.name === 'heading') {
       const text = node.textContent.trim()
       if (text) {
-        const level = Math.max(0, Math.min(2, Number(node.attrs.level ?? 1) - 1))
-        items.push({ id: `h-${headingIndex}`, text, level, index: headingIndex })
+        const level = Math.max(0, Math.min(3, Number(node.attrs.level ?? 1) - 1))
+        items.push({ id: `h-${headingIndex}`, text, level, index: headingIndex, pos })
       }
       headingIndex += 1
     }
@@ -1321,9 +1661,13 @@ function refreshOutline() {
 }
 
 function syncActiveOutlineFromScroll() {
+  if (outlineMode.value === 'off' || !outlineHeadings.value.length) return
   const container = scrollAreaRef.value
   const dom = editor.value?.view.dom
-  if (!container || !dom || !outlineHeadings.value.length) return
+  if (!container) return
+  const maxScroll = Math.max(1, container.scrollHeight - container.clientHeight)
+  outlineScrollProgress.value = Math.max(0, Math.min(1, container.scrollTop / maxScroll))
+  if (!dom) return
   const headings = dom.querySelectorAll<HTMLElement>('h1, h2, h3, h4, h5, h6')
   const focusLine = container.getBoundingClientRect().top + 96
   let active = outlineHeadings.value[0]?.index ?? 0
@@ -1336,26 +1680,54 @@ function syncActiveOutlineFromScroll() {
   activeOutlineIndex.value = active
 }
 
+function scheduleOutlineScrollSync() {
+  if (outlineMode.value === 'off' || !outlineHeadings.value.length || outlineScrollFrame) return
+  outlineScrollFrame = requestAnimationFrame(() => {
+    outlineScrollFrame = 0
+    syncActiveOutlineFromScroll()
+  })
+}
+
 function scrollToOutlineHeading(item: OutlineHeading) {
-  const dom = editor.value?.view.dom
-  if (!dom) return
+  const ed = editor.value
+  const dom = ed?.view.dom
+  if (!ed || !dom) return
+  // Auto-expand any folded section that contains this heading.
+  ed.view.dispatch(revealSection(ed.state.tr, item.pos).setMeta('addToHistory', false))
   const headings = dom.querySelectorAll<HTMLElement>('h1, h2, h3, h4, h5, h6')
   const target = headings[item.index]
   if (!target) return
   activeOutlineIndex.value = item.index
   target.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  target.classList.remove('wf-outline-jump-flash')
+  void target.offsetWidth
+  target.classList.add('wf-outline-jump-flash')
+  window.clearTimeout(outlineJumpTimer)
+  outlineJumpTimer = window.setTimeout(() => target.classList.remove('wf-outline-jump-flash'), 950)
 }
 
 type ReadingWidth = 'standard' | 'wide' | 'full'
 type ReadingSize = 'compact' | 'standard' | 'comfortable'
 type ReadingFont = 'system' | 'serif' | 'mono'
+type OutlineMode = 'off' | 'mini' | 'fixed'
 
 const READING_PREFS_KEY = 'workfollow-note-reading-prefs-v1'
 
 function loadReadingPrefs() {
   try {
     const raw = localStorage.getItem(READING_PREFS_KEY)
-    if (raw) return JSON.parse(raw) as Partial<{ width: ReadingWidth; size: ReadingSize; font: ReadingFont; showToolbar: boolean; showOutline: boolean }>
+    if (raw) {
+      return JSON.parse(raw) as Partial<{
+        width: ReadingWidth
+        size: ReadingSize
+        font: ReadingFont
+        showToolbar: boolean
+        showOutline: boolean
+        outlineMode: OutlineMode
+        focusMode: boolean
+        typewriter: boolean
+      }>
+    }
   } catch {
     // Ignore malformed localStorage state.
   }
@@ -1367,22 +1739,46 @@ const readingWidth = ref<ReadingWidth>(initialPrefs.width ?? 'standard')
 const readingSize = ref<ReadingSize>(initialPrefs.size ?? 'standard')
 const readingFont = ref<ReadingFont>(initialPrefs.font ?? 'system')
 const showFormatToolbar = ref<boolean>(initialPrefs.showToolbar ?? true)
-const showMiniOutline = ref<boolean>(initialPrefs.showOutline ?? false)
+const outlineMode = ref<OutlineMode>(initialPrefs.outlineMode ?? (initialPrefs.showOutline ? 'mini' : 'off'))
+const readingFocusMode = ref<boolean>(initialPrefs.focusMode ?? false)
+const readingTypewriter = ref<boolean>(initialPrefs.typewriter ?? false)
 const readingSettingsOpen = ref(false)
 const readingSettingsHost = ref<HTMLElement | null>(null)
 useClickOutside(readingSettingsHost, readingSettingsOpen, () => { readingSettingsOpen.value = false })
 
-watch([readingWidth, readingSize, readingFont, showFormatToolbar, showMiniOutline], ([width, size, font, showToolbar, showOutline]) => {
-  try {
-    localStorage.setItem(READING_PREFS_KEY, JSON.stringify({ width, size, font, showToolbar, showOutline }))
-  } catch {
-    // Ignore quota errors.
+watch(readingFocusMode, (enabled) => {
+  if (editor.value && !editor.value.isDestroyed) {
+    setParagraphFocusMode(editor.value.view, enabled)
   }
 })
+
+watch(
+  [readingWidth, readingSize, readingFont, showFormatToolbar, outlineMode, readingFocusMode, readingTypewriter],
+  ([width, size, font, showToolbar, outline, focusMode, typewriter]) => {
+    try {
+      localStorage.setItem(READING_PREFS_KEY, JSON.stringify({
+        width,
+        size,
+        font,
+        showToolbar,
+        showOutline: outline !== 'off',
+        outlineMode: outline,
+        focusMode,
+        typewriter,
+      }))
+    } catch {
+      // Ignore quota errors.
+    }
+  },
+)
 
 watch([editor, editorContent], () => {
   void nextTick(refreshOutline)
 }, { immediate: true })
+
+watch(outlineMode, (mode) => {
+  if (mode !== 'off') void nextTick(syncActiveOutlineFromScroll)
+})
 
 onMounted(() => {
   window.addEventListener('keydown', handleEscapeKeydown)
@@ -1390,6 +1786,11 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  imeGuard.destroy()
+  plainPaste.destroy()
+  cancelAnimationFrame(typewriterFrame)
+  cancelAnimationFrame(outlineScrollFrame)
+  window.clearTimeout(outlineJumpTimer)
   window.clearTimeout(collaborationConnectTimer)
   window.clearTimeout(contentSnapshotTimer)
   window.clearTimeout(slashDetectTimer)
@@ -1404,6 +1805,7 @@ onBeforeUnmount(() => {
   <section class="notes-column editor-column">
     <div
       class="note-editor-surface is-native-editor"
+      :class="{ 'note-editor-immersive': immersive, 'is-focus-mode': readingFocusMode && !sourceModeActive }"
       :data-reading-width="readingWidth"
       :data-reading-size="readingSize"
       :data-reading-font="readingFont"
@@ -1412,6 +1814,15 @@ onBeforeUnmount(() => {
     <template v-else>
       <header class="note-native-topbar">
         <div class="note-native-topbar-left">
+          <button
+            v-if="immersive"
+            type="button"
+            class="wf-topbar-pill"
+            title="退出沉浸写作 (⌘⇧F)"
+            @click="emit('toggleImmersive')"
+          >
+            <IconArrowsMinimize :size="13" /><span>退出沉浸</span>
+          </button>
           <div class="note-native-history-nav">
             <button type="button" class="note-native-icon-btn" aria-label="上一篇" title="返回上一页" @click="goHistory(-1)"><IconChevronLeft :size="15" /></button>
             <button type="button" class="note-native-icon-btn" aria-label="下一篇" title="前进下一页" @click="goHistory(1)"><IconChevronRight :size="15" /></button>
@@ -1454,6 +1865,25 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="note-native-topbar-right">
+          <button
+            v-if="sourceModeActive"
+            type="button"
+            class="wf-topbar-pill"
+            title="退出 Markdown 源码模式 (⌘/)"
+            @click="toggleSourceMode"
+          >
+            <IconFileText :size="13" /><span>返回编辑</span>
+          </button>
+          <button
+            type="button"
+            class="note-native-icon-btn"
+            aria-label="页内查找替换"
+            title="页内查找替换 (⌘F)"
+            :disabled="sourceModeActive"
+            @click="findBar?.open(false)"
+          >
+            <IconSearch :size="15" />
+          </button>
           <span
             v-if="linkedTaskStats.total > 0"
             class="note-native-task-pill"
@@ -1514,14 +1944,30 @@ onBeforeUnmount(() => {
                 </div>
               </div>
               <span class="note-native-popover-sep" aria-hidden="true" />
-              <div class="note-native-reading-heading">写作视图</div>
+              <div class="note-native-reading-heading">写作模式</div>
+              <div class="note-native-reading-row">
+                <span>文档大纲</span>
+                <div class="note-native-segment">
+                  <button type="button" :class="{ active: outlineMode === 'off' }" @click="outlineMode = 'off'">关闭</button>
+                  <button type="button" :class="{ active: outlineMode === 'mini' }" @click="outlineMode = 'mini'">迷你</button>
+                  <button type="button" :class="{ active: outlineMode === 'fixed' }" @click="outlineMode = 'fixed'">侧栏</button>
+                </div>
+              </div>
               <label class="note-native-reading-toggle">
                 <span>格式工具栏</span>
                 <input v-model="showFormatToolbar" type="checkbox" />
               </label>
               <label class="note-native-reading-toggle">
-                <span>文档大纲</span>
-                <input v-model="showMiniOutline" type="checkbox" />
+                <span>沉浸写作 (⌘⇧F)</span>
+                <input :checked="Boolean(immersive)" type="checkbox" @change="emit('toggleImmersive')" />
+              </label>
+              <label class="note-native-reading-toggle">
+                <span>段落聚焦</span>
+                <input v-model="readingFocusMode" type="checkbox" />
+              </label>
+              <label class="note-native-reading-toggle">
+                <span>打字机居中</span>
+                <input v-model="readingTypewriter" type="checkbox" />
               </label>
             </section>
           </div>
@@ -1529,11 +1975,18 @@ onBeforeUnmount(() => {
             <button type="button" class="note-native-icon-btn" aria-label="更多笔记操作" title="更多笔记操作" @click="moreOpen = !moreOpen; readingSettingsOpen = false"><IconDots :size="16" /></button>
             <section v-if="moreOpen" class="note-more-menu">
               <button type="button" @click="readingSettingsOpen = true; moreOpen = false"><IconTypography :size="15" />阅读排版…</button>
+              <button type="button" @click="findBar?.open(true); moreOpen = false"><IconSearch :size="15" />查找与替换 (⌘F)</button>
+              <button type="button" @click="toggleSourceMode(); moreOpen = false"><IconCode :size="15" />{{ sourceModeActive ? '返回富文本编辑' : 'Markdown 源码 (⌘/)' }}</button>
+              <span />
               <button v-if="collaboration" type="button" @click="emit('share'); moreOpen = false"><IconShare :size="15" />分享</button>
               <button type="button" @click="emit('favorite', !note?.isFavorite); moreOpen = false"><IconStar :size="15" />{{ note?.isFavorite ? '取消星标' : '设为星标' }}</button>
               <button type="button" @click="emit('duplicate', note); moreOpen = false"><IconCopy :size="15" />复制笔记</button>
+              <button type="button" @click="blockOverlay?.copyBlocksAsMarkdown(); moreOpen = false"><IconMarkdown :size="15" />复制为 Markdown</button>
               <button type="button" @click="requestSaveAsTemplate(); moreOpen = false"><IconBookmark :size="15" />保存为模板</button>
+              <span />
               <button type="button" @click="emit('export', note); moreOpen = false"><IconDownload :size="15" />导出 Markdown</button>
+              <button type="button" @click="void exportCurrentAsHtml(); moreOpen = false"><IconFileCode :size="15" />导出独立 HTML</button>
+              <button type="button" @click="void printCurrentAsPdf(); moreOpen = false"><IconPrinter :size="15" />打印 / 导出 PDF</button>
               <button v-if="collaboration" type="button" :disabled="knowledgeState === 'update-pending'" @click="emit('publish'); moreOpen = false"><IconBook :size="15" />{{ knowledgeActionLabel }}</button>
               <span />
               <button class="danger-text" type="button" @click="emit('remove'); moreOpen = false">删除笔记</button>
@@ -1542,7 +1995,7 @@ onBeforeUnmount(() => {
         </div>
       </header>
 
-      <div v-if="showFormatToolbar" class="note-native-toolbar-slot">
+      <div v-if="showFormatToolbar && !sourceModeActive" class="note-native-toolbar-slot">
         <RichTextToolbar
           :editor="editor"
           :disabled="!collaborationContentReady"
@@ -1551,13 +2004,34 @@ onBeforeUnmount(() => {
           native-style
           @link="setLink"
           @attachment="openFilePicker('embedded')"
+          @file-card="openFilePicker('fileCard')"
           @diagram="openDiagramEditor(null, (payload) => { editor?.chain().focus().insertContent(payload).run() })"
         />
       </div>
+      <EditorFindReplaceBar ref="findBar" :editor="editor" />
       <input ref="fileInput" class="sr-only" type="file" multiple :accept="fileAccept" @change="handleFiles(($event.target as HTMLInputElement).files)" />
 
-      <div class="note-native-scroll-shell">
-        <nav v-if="showMiniOutline && outlineHeadings.length > 0" class="note-native-outline" aria-label="文档大纲">
+      <EditorSourceMode
+        v-if="sourceModeActive"
+        ref="sourceModeRef"
+        :editor="editor"
+        @register="registerSourceModeApi"
+        @close="sourceModeActive = false"
+      />
+
+      <div v-show="!sourceModeActive" class="note-native-scroll-shell" :class="{ 'has-fixed-outline': outlineMode === 'fixed' && outlineHeadings.length > 0 }">
+        <nav
+          v-if="outlineMode !== 'off' && outlineHeadings.length > 0"
+          class="note-native-outline"
+          :class="{ 'is-fixed-outline': outlineMode === 'fixed' }"
+          aria-label="文档大纲"
+        >
+          <div class="wf-outline-header">
+            <span class="wf-outline-title">目录 · {{ outlineHeadings.length }}</span>
+            <div class="wf-outline-progress">
+              <div class="wf-outline-progress-fill" :style="{ transform: `scaleX(${outlineScrollProgress.toFixed(4)})` }" />
+            </div>
+          </div>
           <button
             v-for="heading in outlineHeadings"
             :key="heading.id"
@@ -1572,7 +2046,7 @@ onBeforeUnmount(() => {
           </button>
         </nav>
 
-        <div ref="scrollAreaRef" class="note-native-scroll-area" @scroll.passive="syncActiveOutlineFromScroll">
+        <div ref="scrollAreaRef" class="note-native-scroll-area" @scroll.passive="scheduleOutlineScrollSync" @mousedown="onScrollAreaMouseDown">
           <div class="note-native-canvas">
             <input
               v-model="title"
@@ -1583,6 +2057,7 @@ onBeforeUnmount(() => {
               :readonly="!collaborationContentReady"
               @input="onTitleInput"
               @blur="commitCollaborativeTitle"
+              @keydown.enter.prevent="focusBodyStart"
             />
             <div class="note-native-meta-strip">
               <span aria-live="polite">{{ noteMetaStats }}</span>
@@ -1595,8 +2070,19 @@ onBeforeUnmount(() => {
                 <button type="button" :class="{ active: editor.isActive('underline') }" title="下划线" aria-label="下划线" @mousedown.prevent @click="editor.chain().focus().toggleUnderline().run()"><u>U</u></button>
                 <button type="button" :class="{ active: editor.isActive('strike') }" title="删除线" aria-label="删除线" @mousedown.prevent @click="editor.chain().focus().toggleStrike().run()"><s>S</s></button>
                 <button type="button" :class="{ active: editor.isActive('code') }" title="行内代码" aria-label="行内代码" @mousedown.prevent @click="editor.chain().focus().toggleCode().run()"><code>&lt;/&gt;</code></button>
-                <button type="button" :class="{ active: editor.isActive('highlight') }" title="高亮" aria-label="高亮" @mousedown.prevent @click="editor.chain().focus().toggleHighlight({ color: workFollowHighlightColors[4].value }).run()">高亮</button>
-                <button type="button" :class="{ active: editor.isActive('link') }" title="链接" aria-label="链接" @mousedown.prevent @click="setLink">链接</button>
+                <div class="wf-bubble-color-host">
+                  <button type="button" :class="{ active: Boolean(bubbleCurrentTone('textStyle') || bubbleCurrentHex('textStyle')) }" title="文字颜色" aria-label="文字颜色" @mousedown.prevent @click="bubbleColorMenu = bubbleColorMenu === 'ink' ? null : 'ink'"><strong>A</strong></button>
+                  <div v-if="bubbleColorMenu === 'ink'" class="wf-bubble-palette-pop">
+                    <EditorColorPalette axis="ink" label="文字颜色" allow-hex recent-actions :current-tone="bubbleCurrentTone('textStyle')" :current-hex="bubbleCurrentHex('textStyle')" @select="applyBubbleInk" />
+                  </div>
+                </div>
+                <div class="wf-bubble-color-host">
+                  <button type="button" :class="{ active: editor.isActive('highlight') }" title="背景高亮" aria-label="背景高亮" @mousedown.prevent @click="bubbleColorMenu = bubbleColorMenu === 'highlight' ? null : 'highlight'"><IconHighlight :size="14" /></button>
+                  <div v-if="bubbleColorMenu === 'highlight'" class="wf-bubble-palette-pop">
+                    <EditorColorPalette axis="highlight" label="背景高亮" allow-hex recent-actions :current-tone="bubbleCurrentTone('highlight')" :current-hex="bubbleCurrentHex('highlight')" @select="applyBubbleHighlight" />
+                  </div>
+                </div>
+                <button type="button" :class="{ active: editor.isActive('link') }" title="链接" aria-label="链接" @mousedown.prevent @click="setLink(($event.currentTarget as HTMLElement).getBoundingClientRect())"><IconLink :size="14" /></button>
                 <span class="selection-menu-sep" aria-hidden="true" />
                 <button type="button" @mousedown.prevent @click="createTodoFromSelection">创建代办</button>
                 <button type="button" @mousedown.prevent @click="copySelection">复制</button>
@@ -1610,6 +2096,29 @@ onBeforeUnmount(() => {
               :editable="false"
             />
             <EditorContent v-else :key="`editor-${editorMountKey}`" class="tiptap-editor" :editor="editor" />
+
+            <section v-if="backlinks.length > 0" class="note-native-bottom-section wf-backlinks-section">
+              <div class="note-native-bottom-header">
+                <button type="button" class="note-native-bottom-toggle" :class="{ open: backlinksOpen }" :aria-expanded="backlinksOpen" @click="backlinksOpen = !backlinksOpen">
+                  <IconChevronRight :size="13" />
+                  <span>被引用（{{ backlinks.length }}）</span>
+                </button>
+              </div>
+              <div v-if="backlinksOpen" class="wf-backlinks-list">
+                <button
+                  v-for="item in backlinks"
+                  :key="`${item.kind}-${item.id}`"
+                  type="button"
+                  class="wf-backlink-row"
+                  @click="item.kind === 'task' ? emit('openTask', item.id) : emit('openNote', item.id, item.blockId, item.kind === 'knowledge' ? 'knowledge' : 'note')"
+                >
+                  <IconListCheck v-if="item.kind === 'task'" :size="14" />
+                  <IconFileText v-else :size="14" />
+                  <span class="wf-backlink-title">{{ item.title }}</span>
+                  <small class="wf-backlink-loc">{{ item.location }}</small>
+                </button>
+              </div>
+            </section>
 
             <section v-if="visibleAttachments.length > 0" class="note-native-bottom-section">
               <div class="note-native-bottom-header">
@@ -1636,8 +2145,21 @@ onBeforeUnmount(() => {
       </div>
 
       <span v-if="taskFeedback" class="note-task-feedback" role="status">{{ taskFeedback }}</span>
-      <EditorSlashMenu :commands="workFollowSlashCommands" :active-index="slash.activeIndex.value" :position="slash.position.value" :open="slash.open.value" id-prefix="note-slash-command" @select="insertSlashBlock" @hover="slash.activeIndex.value = $event" />
-      <EditorLinkDialog ref="linkDialog" :editor="() => editor" />
+      <EditorSlashMenu :commands="slash.filteredCommands.value" :active-index="slash.activeIndex.value" :position="slash.position.value" :open="slash.open.value" :query="slash.query.value" id-prefix="note-slash-command" @select="insertSlashBlock" @hover="slash.activeIndex.value = $event" />
+      <EditorLinkPopover ref="linkDialog" :editor="() => editor" />
+      <EditorTableFloatingMenu :editor="editor" :scroll-container="scrollAreaRef" />
+      <EditorBlockOverlay
+        ref="blockOverlay"
+        :editor="editor"
+        :scroll-container="scrollAreaRef"
+        :note-id="note?.id ?? null"
+        :allow-create-task="true"
+        @open-note="(id, blockId, kind) => emit('openNote', id, blockId, kind)"
+        @open-task="(id) => emit('openTask', id)"
+        @open-link="(anchor) => setLink(anchor as DOMRect | undefined)"
+        @create-task-from-selection="createTodoFromSelection"
+        @feedback="showTaskFeedback"
+      />
       <EditorSheetPickerDialog :open="sheetPickerOpen" :sheets="sheetPickerSheets" @select="resolveSheetPicker($event)" @close="resolveSheetPicker(null)" />
       <DrawioEditorModal ref="drawioModal" />
       <DiagramConflictConfirm ref="diagramConflict" />

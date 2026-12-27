@@ -24,6 +24,8 @@ import {
 import { deliverPendingReport, loadPendingReport, mergeTeamIds, noChangeReport, queueReport, reviewReportMetadata,
   reviewRunPath, reviewStatePath, saveReviewEntries, standaloneReportMetadata } from './report-delivery.mjs'
 import { git, syncRepos, withSyncLock } from './sync-repos.mjs'
+import { buildDbVerificationHint, buildNoiseRedlineBlock, fetchNoisyCategories } from './pr-watcher.mjs'
+import { syncKbMirror } from './sync-kb-mirror.mjs'
 
 const ENVIRONMENT_ID = /^[a-zA-Z0-9_-]{1,32}$/
 const SHANGHAI_DAY = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai', dateStyle: 'short' })
@@ -125,6 +127,11 @@ export async function syncAndDiff(config, args, session, signal) {
         } catch { /* Never block sync on optional kb_check */ }
       }
     }
+    if (config.kbMirror?.enabled) {
+      try {
+        await syncKbMirror(config, { signal, log: logger(config, 'kb-mirror', false) })
+      } catch { /* Never block repo sync or review on optional KB mirror push */ }
+    }
     if (syncOnly) {
       return {
         ok: failed.length === 0, synced_count: synced.size - failed.length,
@@ -204,10 +211,19 @@ export async function syncAndDiff(config, args, session, signal) {
         + siblingRepos.map((s) => `- ${s.repo}（ref="${s.ref}"）`).join('\n')
         + '\n\n'
       : ''
+    const noisyCategories = await fetchNoisyCategories(config, credentials.internalToken, selected.teams, signal)
+    const noisyHint = noisyCategories.length ? `${buildNoiseRedlineBlock(noisyCategories)}\n\n` : ''
+    const bridgeDiag = credentials.bridge?.diagnostics ?? {}
+    const dbHintText = buildDbVerificationHint(branch || items[0]?.target?.branch || null, {
+      allowedEnvs: bridgeDiag.database_environments_by_env?.[env] ?? null,
+      diagnosticsEnabled: bridgeDiag.enabled !== false,
+    })
+    const dbHint = dbHintText ? `${dbHintText}\n\n` : ''
     return {
       ok: true, has_changes: true, run_id: runId, env_code: env, branch,
       changed_services: changedServices,
       ...(siblingRepos.length ? { sibling_repos: siblingRepos } : {}),
+      ...(noisyCategories.length ? { noisy_categories: noisyCategories } : {}),
       total_commits: collected.reduce((total, item) => total + item.range.count, 0),
       ...(attribution.stories.length ? {
         stories: attribution.stories.map((s) => ({
@@ -218,7 +234,7 @@ export async function syncAndDiff(config, args, session, signal) {
           commit_count: s.commit_count,
         })),
       } : {}),
-      material_text: siblingHint + environmentReviewEvidence(collected, config.review.commitLimit),
+      material_text: noisyHint + dbHint + siblingHint + environmentReviewEvidence(collected, config.review.commitLimit),
     }
   }, { signal })
 }

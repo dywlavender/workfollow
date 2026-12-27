@@ -1,14 +1,26 @@
 <script setup lang="ts">
-import { IconPhotoOff, IconRefresh } from '@tabler/icons-vue'
+import {
+  IconAlignCenter,
+  IconAlignLeft,
+  IconAlignRight,
+  IconArrowsHorizontal,
+  IconMaximize,
+  IconPhotoOff,
+  IconRefresh,
+  IconReplace,
+  IconTrash,
+} from '@tabler/icons-vue'
 import { NodeViewWrapper, nodeViewProps } from '@tiptap/vue-3'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 
+import { useEditorEditable } from '@/modules/editor/editorEditable'
 import {
   MAX_IMAGE_WIDTH_PERCENT,
   MIN_IMAGE_WIDTH_PERCENT,
   normalizeImageWidth,
 } from '@/modules/editor/imageSizing'
-import { useEditorEditable } from '@/modules/editor/editorEditable'
+import { showEditorLightbox } from '@/modules/editor/lightbox'
+import type { WorkFollowImageAlign } from '@/modules/editor/tiptap'
 
 const props = defineProps(nodeViewProps)
 
@@ -23,7 +35,6 @@ const retryCount = ref(0)
 function normalizeAttachmentSrc(raw: string, attachmentId: string | null): string {
   const trimmed = raw.trim()
   if (trimmed) {
-    // Normalize absolute same-app attachment URLs (e.g. saved from another dev port like 5173 vs 8123)
     const attachmentPathMatch = trimmed.match(/^https?:\/\/[^/]+(\/api\/attachments\/.+)$/i)
     if (attachmentPathMatch) return attachmentPathMatch[1]
     return trimmed
@@ -35,13 +46,65 @@ const resolvedSrc = computed(() => {
   const raw = String(props.node.attrs.src ?? '')
   const attachmentId = props.node.attrs.attachmentId ? String(props.node.attrs.attachmentId) : null
   const primary = normalizeAttachmentSrc(raw, attachmentId)
-  // On first retry, if an attachmentId exists, try the canonical attachment URL directly
   const base = retryCount.value >= 1 && attachmentId ? `/api/attachments/${attachmentId}` : primary
   if (!base) return ''
   if (retryCount.value === 0) return base
   const sep = base.includes('?') ? '&' : '?'
   return `${base}${sep}retry=${retryCount.value}`
 })
+
+const align = computed<WorkFollowImageAlign>(() => {
+  const raw = props.node.attrs.align as WorkFollowImageAlign | undefined
+  return raw === 'left' || raw === 'right' || raw === 'full' ? raw : 'center'
+})
+
+function patchImageAttrs(attrs: Record<string, unknown>) {
+  const pos = typeof props.getPos === 'function' ? props.getPos() : undefined
+  if (typeof pos === 'number' && props.editor.view) {
+    const node = props.editor.state.doc.nodeAt(pos)
+    if (node) {
+      props.editor.view.dispatch(
+        props.editor.state.tr
+          .setNodeMarkup(pos, undefined, { ...node.attrs, ...attrs })
+          .setMeta('uiEvent', 'nodeView'),
+      )
+      return
+    }
+  }
+  props.updateAttributes(attrs)
+}
+
+const caption = computed({
+  get: () => String(props.node.attrs.caption ?? ''),
+  set: (value: string) => {
+    patchImageAttrs({ caption: value.trim() || null })
+  },
+})
+
+const canReplace = computed(() => Boolean(editable.value && (props.editor.storage.image as { replaceImage?: unknown } | undefined)?.replaceImage))
+
+function setAlign(next: WorkFollowImageAlign) {
+  if (!editable.value) return
+  patchImageAttrs({ align: next === 'center' ? null : next })
+}
+
+function openZoom() {
+  if (imageElement.value && loadState.value !== 'error') {
+    showEditorLightbox(imageElement.value)
+  }
+}
+
+function triggerReplace() {
+  const storage = props.editor.storage.image as { replaceImage?: (cb: (next: { src: string; alt: string; attachmentId: string }) => void) => void } | undefined
+  storage?.replaceImage?.((next) => {
+    patchImageAttrs(next)
+  })
+}
+
+function removeImage() {
+  if (!editable.value) return
+  props.deleteNode()
+}
 
 function handleImageLoad() {
   loadState.value = 'loaded'
@@ -67,16 +130,18 @@ watch(() => [props.node.attrs.src, props.node.attrs.attachmentId], () => {
 })
 
 let pointerId: number | null = null
+let dragSide: 'left' | 'right' = 'right'
 let startX = 0
 let startWidth = MIN_IMAGE_WIDTH_PERCENT
 let resizeContentWidth = 1
 let latestClientX = 0
 let resizeFrame: number | undefined
 
-const canResize = computed(() => editable.value && props.selected)
-const activeWidth = computed(() => (
-  dragging.value ? previewWidth.value : normalizeImageWidth(props.node.attrs.width)
-))
+const canResize = computed(() => editable.value && align.value !== 'full')
+const activeWidth = computed(() => {
+  if (align.value === 'full') return 100
+  return dragging.value ? previewWidth.value : normalizeImageWidth(props.node.attrs.width)
+})
 const stageStyle = computed(() => (
   activeWidth.value === null ? undefined : { width: `${activeWidth.value}%` }
 ))
@@ -87,7 +152,6 @@ const imageStyle = computed(() => (
 function editorContentWidth() {
   const parent = rootElement.value?.parentElement
   if (!parent) return 1
-
   const styles = window.getComputedStyle(parent)
   const horizontalPadding = Number.parseFloat(styles.paddingLeft) + Number.parseFloat(styles.paddingRight)
   return Math.max(1, parent.clientWidth - (Number.isFinite(horizontalPadding) ? horizontalPadding : 0))
@@ -100,7 +164,9 @@ function displayedWidthPercent(contentWidth = editorContentWidth()) {
 }
 
 function applyPointerPosition(clientX: number) {
-  const deltaPercent = ((clientX - startX) / resizeContentWidth) * 100
+  const direction = dragSide === 'left' ? -1 : 1
+  const multiplier = align.value === 'center' ? 2 : 1
+  const deltaPercent = ((clientX - startX) * direction * multiplier / resizeContentWidth) * 100
   previewWidth.value = normalizeImageWidth(startWidth + deltaPercent)
 }
 
@@ -119,11 +185,11 @@ function removePointerListeners() {
   pointerId = null
 }
 
-function startResize(event: PointerEvent) {
+function startResize(side: 'left' | 'right', event: PointerEvent) {
   if (!canResize.value) return
-
   event.preventDefault()
   event.stopPropagation()
+  dragSide = side
   pointerId = event.pointerId
   startX = event.clientX
   resizeContentWidth = editorContentWidth()
@@ -139,10 +205,8 @@ function startResize(event: PointerEvent) {
 
 function handlePointerMove(event: PointerEvent) {
   if (!dragging.value || (pointerId !== null && event.pointerId !== pointerId)) return
-
   latestClientX = event.clientX
   if (resizeFrame !== undefined) return
-
   resizeFrame = window.requestAnimationFrame(() => {
     resizeFrame = undefined
     if (dragging.value) applyPointerPosition(latestClientX)
@@ -151,7 +215,6 @@ function handlePointerMove(event: PointerEvent) {
 
 function finishResize(event: PointerEvent) {
   if (!dragging.value || (pointerId !== null && event.pointerId !== pointerId)) return
-
   latestClientX = event.clientX
   flushResizeFrame()
   applyPointerPosition(latestClientX)
@@ -161,13 +224,12 @@ function finishResize(event: PointerEvent) {
   removePointerListeners()
 
   if (nextWidth !== null && nextWidth !== previousWidth) {
-    props.updateAttributes({ width: nextWidth })
+    patchImageAttrs({ width: nextWidth })
   }
 }
 
 function cancelResize(event: PointerEvent) {
   if (!dragging.value || (pointerId !== null && event.pointerId !== pointerId)) return
-
   dragging.value = false
   previewWidth.value = normalizeImageWidth(props.node.attrs.width)
   removePointerListeners()
@@ -183,69 +245,78 @@ onBeforeUnmount(() => removePointerListeners())
 <template>
   <NodeViewWrapper
     ref="rootElement"
-    class="resizable-image-node"
+    class="resizable-image-node wf-image-node"
     :class="{ 'is-selected': selected, 'is-resizing': dragging }"
+    :data-align="align"
   >
-    <div class="resizable-image-stage" :style="stageStyle">
-      <div v-if="!resolvedSrc || loadState === 'error'" class="resizable-image-fallback" role="img" :aria-label="String(node.attrs.alt || '图片加载失败')">
-        <IconPhotoOff :size="18" aria-hidden="true" />
-        <span>{{ node.attrs.alt ? `图片无法显示：${node.attrs.alt}` : '图片暂时无法显示' }}</span>
-        <button v-if="resolvedSrc" type="button" class="resizable-image-retry" @click.stop="manualReload">
-          <IconRefresh :size="13" />
-          <span>重试</span>
-        </button>
+    <figure class="wf-image-figure">
+      <div class="resizable-image-stage wf-image-stage" :style="stageStyle">
+        <div v-if="!resolvedSrc || loadState === 'error'" class="resizable-image-fallback" role="img" :aria-label="String(node.attrs.alt || '图片加载失败')">
+          <IconPhotoOff :size="18" aria-hidden="true" />
+          <span>{{ node.attrs.alt ? `图片无法显示：${node.attrs.alt}` : '图片暂时无法显示' }}</span>
+          <button v-if="resolvedSrc" type="button" class="resizable-image-retry" @click.stop="manualReload">
+            <IconRefresh :size="13" />
+            <span>重试</span>
+          </button>
+        </div>
+        <img
+          v-else
+          ref="imageElement"
+          :src="resolvedSrc"
+          :alt="String(node.attrs.alt ?? '')"
+          :title="node.attrs.title ? String(node.attrs.title) : '点击放大预览'"
+          :style="imageStyle"
+          draggable="false"
+          @load="handleImageLoad"
+          @error="handleImageError"
+          @click.stop="openZoom"
+        />
+
+        <div v-if="loadState !== 'error' && resolvedSrc" class="wf-image-toolbar" contenteditable="false" @mousedown.prevent>
+          <template v-if="editable">
+            <button type="button" :class="{ active: align === 'left' }" title="左对齐" aria-label="左对齐" @click.stop="setAlign('left')"><IconAlignLeft :size="14" /></button>
+            <button type="button" :class="{ active: align === 'center' }" title="居中" aria-label="居中" @click.stop="setAlign('center')"><IconAlignCenter :size="14" /></button>
+            <button type="button" :class="{ active: align === 'right' }" title="右对齐" aria-label="右对齐" @click.stop="setAlign('right')"><IconAlignRight :size="14" /></button>
+            <button type="button" :class="{ active: align === 'full' }" title="撑满宽度" aria-label="撑满宽度" @click.stop="setAlign('full')"><IconArrowsHorizontal :size="14" /></button>
+            <span class="wf-floating-sep" aria-hidden="true" />
+          </template>
+          <button type="button" title="放大预览" aria-label="放大预览" @click.stop="openZoom"><IconMaximize :size="14" /></button>
+          <button v-if="canReplace" type="button" title="替换图片" aria-label="替换图片" @click.stop="triggerReplace"><IconReplace :size="14" /></button>
+          <button v-if="editable" type="button" class="is-danger" title="删除图片" aria-label="删除图片" @click.stop="removeImage"><IconTrash :size="14" /></button>
+        </div>
+
+        <output v-if="dragging && activeWidth !== null" class="wf-image-width-badge">{{ activeWidth }}%</output>
+
+        <template v-if="canResize && loadState !== 'error'">
+          <button
+            type="button"
+            class="wf-image-resize-handle is-left"
+            aria-label="从左侧调整图片大小"
+            :title="`拖拽调整图片大小（${MIN_IMAGE_WIDTH_PERCENT}%–${MAX_IMAGE_WIDTH_PERCENT}%）`"
+            @pointerdown="startResize('left', $event)"
+          />
+          <button
+            type="button"
+            class="wf-image-resize-handle is-right image-resize-handle"
+            aria-label="从右侧调整图片大小"
+            :title="`拖拽调整图片大小（${MIN_IMAGE_WIDTH_PERCENT}%–${MAX_IMAGE_WIDTH_PERCENT}%）`"
+            @pointerdown="startResize('right', $event)"
+          />
+        </template>
       </div>
-      <img
-        v-else
-        ref="imageElement"
-        :src="resolvedSrc"
-        :alt="String(node.attrs.alt ?? '')"
-        :title="node.attrs.title ? String(node.attrs.title) : undefined"
-        :style="imageStyle"
-        draggable="false"
-        @load="handleImageLoad"
-        @error="handleImageError"
-      />
-      <button
-        v-if="canResize && loadState !== 'error'"
-        type="button"
-        class="image-resize-handle"
-        aria-label="拖拽调整图片大小"
-        :title="`拖拽调整图片大小（${MIN_IMAGE_WIDTH_PERCENT}%–${MAX_IMAGE_WIDTH_PERCENT}%）`"
-        @pointerdown="startResize"
-      />
-    </div>
+
+      <figcaption v-if="editable || caption" class="wf-image-caption" contenteditable="false">
+        <input
+          v-if="editable"
+          v-model="caption"
+          type="text"
+          class="wf-image-caption-input"
+          placeholder="添加图注…"
+          aria-label="图片图注"
+          @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
+        />
+        <span v-else>{{ caption }}</span>
+      </figcaption>
+    </figure>
   </NodeViewWrapper>
 </template>
-
-<style scoped>
-.resizable-image-fallback {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  padding: 12px 16px;
-  border: 1px dashed var(--color-border);
-  border-radius: var(--radius-md);
-  background: var(--color-bg-subtle);
-  color: var(--color-text-tertiary);
-  font-size: var(--font-size-caption);
-  line-height: var(--line-height-normal);
-}
-.resizable-image-retry {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  height: 24px;
-  padding: 0 8px;
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-sm);
-  background: var(--color-bg-surface);
-  color: var(--color-text-secondary);
-  font-size: var(--font-size-caption);
-  cursor: pointer;
-}
-.resizable-image-retry:hover {
-  color: var(--color-text-primary);
-  background: var(--color-bg-hover);
-}
-</style>

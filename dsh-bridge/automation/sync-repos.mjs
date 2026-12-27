@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { isMain, loadConfig, logger, parseOptions, readJson, sameDirectory, validateGitBranch, writeJson } from './config.mjs'
 import { withGitCredentials } from './git-auth-helper.mjs'
+import { syncKbMirror } from './sync-kb-mirror.mjs'
 
 export const GIT_OPTIONS = [
   '-c', 'core.hooksPath=/dev/null',
@@ -232,8 +233,18 @@ if (isMain(import.meta.url)) {
     } else {
       const config = loadConfig(options.configPath)
       const log = logger(config, 'sync', options.dryRun)
-      const run = () => syncRepos(config, selectTargets(config, options.env), { ...options, log })
-      const results = options.dryRun ? run() : await withSyncLock(config, run)
+      const run = async () => {
+        const results = syncRepos(config, selectTargets(config, options.env), { ...options, log })
+        if (config.kbMirror?.enabled) {
+          try {
+            await syncKbMirror(config, { dryRun: options.dryRun, log })
+          } catch (mirrorErr) {
+            log(`知识底座镜像同步失败（不影响 Git 同步）：${mirrorErr.message}`)
+          }
+        }
+        return results
+      }
+      const results = options.dryRun ? await run() : await withSyncLock(config, run)
       if ([...results.values()].some((result) => result.status !== 'ok')) process.exitCode = 1
     }
   } catch (error) {

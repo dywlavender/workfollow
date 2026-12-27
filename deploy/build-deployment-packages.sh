@@ -241,11 +241,11 @@ copy_dsh_bridge() {
     README.md UPGRADE-NOTES.md bridge.example.json start-dsh.sh start-dsh.ps1 start-dsh.bat stop-dsh.ps1 stop-dsh.bat install-dsh-task.ps1 \
     workfollow-bridge.mjs workfollow-authz.mjs workfollow-dsh-privacy.mjs workfollow-user-files.mjs workfollow-schedule-history.mjs \
     workfollow-concurrency.mjs workfollow-task-control.mjs workfollow-git-branch.mjs workfollow-diagnostics.mjs \
-    workfollow-kb-eval.mjs workfollow-kb-signals.mjs workfollow-usage-audit.mjs workfollow-patrol-tools.mjs workfollow-team-reports.mjs workfollow-dsh.patch.yml \
+    workfollow-kb-eval.mjs workfollow-kb-signals.mjs workfollow-usage-audit.mjs workfollow-patrol-tools.mjs workfollow-team-reports.mjs workfollow-notes-tools.mjs workfollow-dsh.patch.yml \
     automation/README.md automation/automation.example.json \
     automation/config.mjs automation/git-auth-helper.mjs automation/sync-repos.mjs \
     automation/review-material.mjs automation/dsh-client.mjs automation/nightly-review.mjs \
-    automation/patrol.mjs automation/pr-watcher.mjs automation/report-delivery.mjs \
+    automation/patrol.mjs automation/pr-watcher.mjs automation/report-delivery.mjs automation/sync-kb-mirror.mjs \
     automation/run-sync.bat automation/run-nightly-review.bat automation/run-pr-watch.bat automation/install-tasks.ps1 \
     | tar -C "$target" -xf -
 }

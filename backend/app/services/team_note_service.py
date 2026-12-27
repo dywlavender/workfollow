@@ -872,6 +872,8 @@ def submit_note(
     base_hash: str | None = None
     if payload.submission_type == TeamNoteSubmissionType.UPDATE:
         target = get_team_note_or_404(db, team_id, payload.target_team_note_id or "", include_archived=False)
+        if target.source_type == TeamNoteSourceType.KNOWLEDGE_MIRROR:
+            raise HTTPException(status_code=403, detail="该文档为 Git 知识底座只读镜像，请维护对应 Git 仓库或在普通分类新建团队笔记供周度吸收")
         if source.is_knowledge_update_draft:
             if source.copied_from_team_note_id != target.id:
                 raise HTTPException(status_code=409, detail="更新草稿的目标知识已改变")

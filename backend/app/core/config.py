@@ -1,5 +1,6 @@
 from functools import lru_cache
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -50,6 +51,7 @@ class Settings(BaseSettings):
     dsh_report_public_url: str = ""
     dsh_internal_token: str = ""
     dsh_environments: list[str] = ["SITA", "SITB", "SITC", "UAT"]
+    sql_validator_url: str = ""
 
     model_config = SettingsConfigDict(
         env_file=(PROJECT_DIR / ".env", BACKEND_DIR / ".env"),
@@ -60,6 +62,16 @@ class Settings(BaseSettings):
     @property
     def dsh_enabled(self) -> bool:
         return bool(self.dsh_web_url.strip())
+
+    @field_validator("sql_validator_url")
+    @classmethod
+    def validate_sql_validator_url(cls, value: str) -> str:
+        value = value.strip().rstrip("/")
+        if value:
+            url = urlsplit(value)
+            if not url.hostname or url.scheme not in ("http", "https") or url.username or url.password or url.query or url.fragment:
+                raise ValueError("SQL 校验服务地址应为不含认证信息的 HTTP(S) 地址")
+        return value
 
     @field_validator("cors_origins", "dsh_environments", mode="before")
     @classmethod

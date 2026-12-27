@@ -11,7 +11,7 @@ from app.core.dependencies import CurrentSettings, CurrentUser, DbSession
 from app.models.auth import User, UserStatus
 from app.models.notification import NotificationType
 from app.models.team import TeamMember, TeamMemberRole, TeamMemberStatus
-from app.models.team_note import TeamNote, TeamNoteStatus, TeamNoteSubmission, TeamNoteSubmissionStatus
+from app.models.team_note import TeamNote, TeamNoteSourceType, TeamNoteStatus, TeamNoteSubmission, TeamNoteSubmissionStatus
 from app.schemas.note import NoteRead
 from app.schemas.team import (
     NoteSubmissionRequest,
@@ -68,13 +68,22 @@ def _current_team(db, user_id: str, requested_team_id: str | None = None) -> _Te
     return _TeamContext(member.team_id, member)
 
 
+MIRROR_READONLY_DETAIL = "该文档为 Git 知识底座只读镜像，请维护对应 Git 仓库或在普通分类新建团队笔记供周度吸收"
+
+
+def _forbid_mirror_mutation(note: TeamNote) -> None:
+    if note.source_type == TeamNoteSourceType.KNOWLEDGE_MIRROR:
+        raise HTTPException(status_code=403, detail=MIRROR_READONLY_DETAIL)
+
+
 def _team_note_list_read(note, can_edit: bool) -> TeamNoteListItem:  # noqa: ANN001
+    editable = can_edit and note.source_type != TeamNoteSourceType.KNOWLEDGE_MIRROR
     return TeamNoteListItem.model_validate(note).model_copy(update={
         "permissions": TeamNotePermissions(
-            can_edit=can_edit,
+            can_edit=editable,
             can_copy=True,
-            can_archive=can_edit,
-            can_delete=can_edit and note.status == TeamNoteStatus.ARCHIVED,
+            can_archive=editable,
+            can_delete=editable and note.status == TeamNoteStatus.ARCHIVED,
         )
     })
 
@@ -93,7 +102,10 @@ def _note_read(
         [attachments_by_id[item] for item in (note.attachment_ids or []) if item in attachments_by_id]
         if attachments_by_id is not None else team_note_service.attachment_reads(db, list(note.attachment_ids or []))
     )
-    editable = note_permission_service.can_edit_team_note(db, note, user_id) if editable is None else editable
+    is_mirror = note.source_type == TeamNoteSourceType.KNOWLEDGE_MIRROR
+    editable = False if is_mirror else (
+        note_permission_service.can_edit_team_note(db, note, user_id) if editable is None else editable
+    )
     resolved_version_no = version_no
     if resolved_version_no is None:
         resolved_version_no, _snapshot_hash = team_note_service.team_note_version_info(db, note)
@@ -392,6 +404,7 @@ def commit_knowledge(
     context = _current_team(db, user.id, team_id)
     team_service.require_role(db, context.team_id, user.id, TeamMemberRole.OWNER, TeamMemberRole.ADMIN)
     note = team_note_service.get_team_note_or_404(db, context.team_id, note_id)
+    _forbid_mirror_mutation(note)
     return _note_read(db, team_note_service.update_team_note(db, note, user.id, payload), user.id)
 
 
@@ -405,6 +418,7 @@ def archive_knowledge(
     context = _current_team(db, user.id, team_id)
     team_service.require_role(db, context.team_id, user.id, TeamMemberRole.OWNER, TeamMemberRole.ADMIN)
     note = team_note_service.get_team_note_or_404(db, context.team_id, note_id)
+    _forbid_mirror_mutation(note)
     return _note_read(db, team_note_service.set_team_note_archived(db, note, user.id, True), user.id)
 
 
@@ -418,6 +432,7 @@ def restore_knowledge(
     context = _current_team(db, user.id, team_id)
     team_service.require_role(db, context.team_id, user.id, TeamMemberRole.OWNER, TeamMemberRole.ADMIN)
     note = team_note_service.get_team_note_or_404(db, context.team_id, note_id)
+    _forbid_mirror_mutation(note)
     return _note_read(db, team_note_service.set_team_note_archived(db, note, user.id, False), user.id)
 
 
@@ -432,6 +447,7 @@ def delete_archived_knowledge(
     context = _current_team(db, user.id, team_id)
     team_service.require_role(db, context.team_id, user.id, TeamMemberRole.OWNER, TeamMemberRole.ADMIN)
     note = team_note_service.get_team_note_or_404(db, context.team_id, note_id)
+    _forbid_mirror_mutation(note)
     note_title = note.title
     team_note_service.delete_archived_team_note(db, note, settings)
     audit_service.record_audit(
@@ -481,6 +497,7 @@ def update_knowledge_draft(
 ) -> NoteRead:
     context = _current_team(db, user.id, team_id)
     source = team_note_service.get_team_note_or_404(db, context.team_id, note_id, include_archived=False)
+    _forbid_mirror_mutation(source)
     return team_note_service.get_or_create_update_draft(db, source, user.id, settings)
 
 

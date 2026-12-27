@@ -24,7 +24,8 @@ from app.models.team_note import TeamNoteCategory, TeamNoteSourceType
 from app.schemas.note import NoteCreate
 from app.schemas.team import TeamNoteCreate
 from app.services.review_ledger_service import Run, StructuredReview, ingest_report
-from app.services import notification_dispatcher, team_note_service
+from app.services import external_notification_service, notification_dispatcher, team_note_service
+from app.services.review_author_service import extract_employee_no, match_user_for_author
 from app.services.external_notification_service import public_route_url
 from app.services.note_service import create_note
 from app.services.markdown_import_service import MarkdownImportError, parse_markdown
@@ -187,17 +188,25 @@ def _short_location(location: str) -> str:
     return f"{app_prefix}/{base}{line_suffix}" if app_prefix else f"{base}{line_suffix}"
 
 
-def _collect_notification_findings(payload: CodeReviewReport) -> list[tuple[str | None, object]]:
-    items: list[tuple[str | None, object]] = []
+def _collect_notification_findings_with_authors(
+    payload: CodeReviewReport,
+) -> list[tuple[str | None, object, list[str]]]:
+    items: list[tuple[str | None, object, list[str]]] = []
     if payload.story_reviews:
         for batch in payload.story_reviews:
+            fallback = list(batch.authors or payload.authors or [])
             for f in batch.findings or []:
-                items.append((batch.story_id, f))
+                items.append((batch.story_id, f, fallback))
     elif payload.findings:
+        fallback = list(payload.authors or [])
         for f in payload.findings:
-            items.append((payload.story_id, f))
-    items.sort(key=lambda pair: _SEVERITY_ORDER.get(pair[1].severity, 9))
+            items.append((payload.story_id, f, fallback))
+    items.sort(key=lambda triple: _SEVERITY_ORDER.get(triple[1].severity, 9))
     return items
+
+
+def _collect_notification_findings(payload: CodeReviewReport) -> list[tuple[str | None, object]]:
+    return [(story_id, f) for story_id, f, _ in _collect_notification_findings_with_authors(payload)]
 
 
 def _format_finding_line(idx: int, story_id: str | None, finding: object, *, include_impact: bool) -> str:
@@ -216,14 +225,17 @@ def _format_finding_line(idx: int, story_id: str | None, finding: object, *, inc
     return line
 
 
-def _build_review_notification_texts(payload: CodeReviewReport, label: str) -> tuple[str, str]:
-    findings = _collect_notification_findings(payload)
+def _build_findings_notification_texts(
+    findings: list[tuple[str | None, object]],
+    summary: str,
+    label: str,
+) -> tuple[str, str]:
     if not findings:
-        return payload.summary, f"【{label}】{payload.summary}"
+        return summary, f"【{label}】{summary}"
 
     total = len(findings)
-    in_app_lines = [payload.summary]
-    in_app_len = len(payload.summary)
+    in_app_lines = [summary]
+    in_app_len = len(summary)
     shown_in_app = 0
     for idx, (story_id, f) in enumerate(findings[:8], start=1):
         line = _format_finding_line(idx, story_id, f, include_impact=True)
@@ -235,7 +247,7 @@ def _build_review_notification_texts(payload: CodeReviewReport, label: str) -> t
     if total > shown_in_app:
         in_app_lines.append(f"…等共 {total} 个问题，详见完整报告")
 
-    ext_head = f"【{label}】{payload.summary}"
+    ext_head = f"【{label}】{summary}"
     ext_lines = [ext_head]
     ext_len = len(ext_head)
     shown_ext = 0
@@ -254,10 +266,22 @@ def _build_review_notification_texts(payload: CodeReviewReport, label: str) -> t
     return "\n".join(in_app_lines), "\n".join(ext_lines)
 
 
-def _review_pending_path(team_id: str, payload: CodeReviewReport, runs: list[Run]) -> str | None:
+def _build_review_notification_texts(payload: CodeReviewReport, label: str) -> tuple[str, str]:
+    return _build_findings_notification_texts(_collect_notification_findings(payload), payload.summary, label)
+
+
+def _review_pending_path(
+    team_id: str,
+    payload: CodeReviewReport,
+    runs: list[Run],
+    *,
+    mine: bool = False,
+) -> str | None:
     if not runs:
         return None
     params: dict[str, str] = {"tab": "issues", "status": "PENDING", "team_id": team_id}
+    if mine:
+        params["mine"] = "1"
     has_findings = any(r.new_issue_count or r.persisted_issue_count for r in runs)
     has_questions = any(r.open_question_count for r in runs)
     if not has_findings and has_questions:
@@ -326,14 +350,14 @@ def _publish(db: Session, settings: Settings, payload: CodeReviewReport | ChatRe
         ingested_runs: list[Run] = []
         if note_id is None:
             active_members = db.execute(
-                select(TeamMember.user_id, TeamMember.role).join(User, User.id == TeamMember.user_id).where(
+                select(User, TeamMember.role).join(TeamMember, TeamMember.user_id == User.id).where(
                     TeamMember.team_id == team.id,
                     TeamMember.status == TeamMemberStatus.ACTIVE,
                     User.status == UserStatus.ACTIVE,
                 )
             ).all()
             actor_id = publisher_id or next(
-                (user_id for user_id, role in active_members if role == TeamMemberRole.OWNER), None
+                (member.id for member, role in active_members if role == TeamMemberRole.OWNER), None
             )
             if actor_id is None:
                 raise HTTPException(status_code=409, detail=f"团队「{team.name}」没有可用的报告发布者")
@@ -366,10 +390,6 @@ def _publish(db: Session, settings: Settings, payload: CodeReviewReport | ChatRe
             event_key = f"{payload.idempotency_key}:{team.id}"
             label = (f"代码评审｜{team.name}｜{environment_label}" if environment_label
                      else f"团队报告｜{team.name}｜{payload.title}")
-            if isinstance(payload, CodeReviewReport):
-                notif_body, ext_msg = _build_review_notification_texts(payload, label)
-            else:
-                notif_body, ext_msg = payload.summary, f"【{label}】{payload.summary}"
             notif_data = {
                 "eventType": event.value, "eventKey": event_key, "teamId": team.id, "teamName": team.name,
                 **extra_data,
@@ -379,23 +399,167 @@ def _publish(db: Session, settings: Settings, payload: CodeReviewReport | ChatRe
             if review_url and review_path:
                 notif_data["reviewUrl"] = review_url
                 notif_data["reviewPath"] = review_path
-            dispatched = notification_dispatcher.dispatch_event(
-                db,
-                event=event.value,
-                participant_ids=[user_id for user_id, _ in active_members],
-                actor_user_id=actor_id,
-                include_actor=True,
-                in_app_type=event,
-                external_type=event,
-                title=payload.title,
-                body=notif_body,
-                external_message=ext_msg,
-                data_json=notif_data,
-                event_key=event_key,
-                settings=settings,
-                commit=False,
-            )
-            in_app_count, external_count = dispatched.in_app_count, dispatched.external_count
+
+            # For code review reports, route targeted personal alerts to matched
+            # responsible developers (or directly via Git employee ID) + team admins
+            # instead of broadcasting to unrelated members. Fall back to all members
+            # when no owner or employee ID can be identified.
+            owner_findings: dict[str, list[tuple[str | None, object]]] = {}
+            direct_emp_findings: dict[str, list[tuple[str | None, object]]] = {}
+            team_users = [member for member, _ in active_members]
+            user_by_id = {member.id: member for member in team_users}
+            if isinstance(payload, CodeReviewReport):
+                for story_id, finding, fallback_authors in _collect_notification_findings_with_authors(payload):
+                    f_name = getattr(finding, "author_name", None)
+                    f_email = getattr(finding, "author_email", None)
+                    matched = match_user_for_author(team_users, f_name, f_email)
+                    if matched is None and len(fallback_authors) == 1:
+                        matched = match_user_for_author(team_users, fallback_authors[0], None)
+                    if matched is not None:
+                        owner_findings.setdefault(matched.id, []).append((story_id, finding))
+                    else:
+                        emp_no = extract_employee_no(f_name, f_email)
+                        if emp_no is None and len(fallback_authors) == 1:
+                            emp_no = extract_employee_no(fallback_authors[0], None)
+                        if emp_no is not None:
+                            direct_emp_findings.setdefault(emp_no, []).append((story_id, finding))
+
+            if isinstance(payload, CodeReviewReport) and (owner_findings or direct_emp_findings):
+                for owner_id, my_findings in owner_findings.items():
+                    personal_path = _review_pending_path(team.id, payload, ingested_runs, mine=True)
+                    personal_url = (
+                        f"{base}{personal_path}" if base else public_route_url(personal_path, settings)
+                    ) if personal_path else notification_url
+                    personal_title = f"【需你处理】{payload.title}（{len(my_findings)} 个问题）"
+                    personal_summary = f"你有 {len(my_findings)} 个待处理代码评审问题，请尽快确认或处理："
+                    personal_body, personal_ext = _build_findings_notification_texts(
+                        my_findings,
+                        personal_summary,
+                        f"需你处理｜{label}",
+                    )
+                    personal_data = {
+                        **notif_data,
+                        "eventKey": f"{event_key}:owner:{owner_id}",
+                        "url": personal_url,
+                        "targeted": True,
+                        "myPendingCount": len(my_findings),
+                    }
+                    if personal_path:
+                        personal_data["reviewUrl"] = personal_url
+                        personal_data["reviewPath"] = personal_path
+                    dispatched = notification_dispatcher.dispatch_event(
+                        db,
+                        event=event.value,
+                        participant_ids=[owner_id],
+                        actor_user_id=actor_id,
+                        include_actor=True,
+                        in_app_type=event,
+                        external_type=event,
+                        title=personal_title,
+                        body=personal_body,
+                        external_message=personal_ext,
+                        data_json=personal_data,
+                        event_key=f"{event_key}:owner:{owner_id}",
+                        settings=settings,
+                        commit=False,
+                    )
+                    in_app_count += dispatched.in_app_count
+                    external_count += dispatched.external_count
+
+                for emp_no, emp_findings in direct_emp_findings.items():
+                    direct_params = urlencode({
+                        "tab": "issues", "status": "PENDING", "team_id": team.id, "q": emp_no,
+                    })
+                    direct_path = f"/reviews?{direct_params}"
+                    direct_url = f"{base}{direct_path}" if base else public_route_url(direct_path, settings)
+                    direct_summary = f"你有 {len(emp_findings)} 个待处理代码评审问题，请尽快确认或处理："
+                    _, direct_ext = _build_findings_notification_texts(
+                        emp_findings,
+                        direct_summary,
+                        f"需你处理｜{label}",
+                    )
+                    delivery = external_notification_service.add_direct_external_notification(
+                        db,
+                        emp_no,
+                        event,
+                        f"{direct_ext}；查看详情：{direct_url}",
+                        delivery_key=f"{event_key}:emp:{emp_no}",
+                        data_json={
+                            **notif_data,
+                            "eventKey": f"{event_key}:emp:{emp_no}",
+                            "url": direct_url,
+                            "reviewUrl": direct_url,
+                            "reviewPath": direct_path,
+                            "targeted": True,
+                            "directEmployeeNo": emp_no,
+                            "myPendingCount": len(emp_findings),
+                        },
+                        settings=settings,
+                    )
+                    if delivery is not None:
+                        external_count += 1
+
+                admin_ids = [
+                    member.id
+                    for member, role in active_members
+                    if role in (TeamMemberRole.OWNER, TeamMemberRole.ADMIN) and member.id not in owner_findings
+                ]
+                if admin_ids:
+                    summary_parts = [
+                        f"{user_by_id[uid].nickname}({len(items)})"
+                        for uid, items in owner_findings.items()
+                        if uid in user_by_id
+                    ] + [
+                        f"工号 {emp_no}({len(items)})"
+                        for emp_no, items in direct_emp_findings.items()
+                    ]
+                    owner_summary = "、".join(summary_parts)
+                    admin_intro = f"{payload.summary}（已定向提醒责任开发：{owner_summary}）"
+                    admin_body, admin_ext = _build_findings_notification_texts(
+                        _collect_notification_findings(payload),
+                        admin_intro,
+                        label,
+                    )
+                    dispatched = notification_dispatcher.dispatch_event(
+                        db,
+                        event=event.value,
+                        participant_ids=admin_ids,
+                        actor_user_id=actor_id,
+                        include_actor=True,
+                        in_app_type=event,
+                        external_type=event,
+                        title=payload.title,
+                        body=admin_body,
+                        external_message=admin_ext,
+                        data_json={**notif_data, "eventKey": f"{event_key}:admin"},
+                        event_key=f"{event_key}:admin",
+                        settings=settings,
+                        commit=False,
+                    )
+                    in_app_count += dispatched.in_app_count
+                    external_count += dispatched.external_count
+            else:
+                if isinstance(payload, CodeReviewReport):
+                    notif_body, ext_msg = _build_review_notification_texts(payload, label)
+                else:
+                    notif_body, ext_msg = payload.summary, f"【{label}】{payload.summary}"
+                dispatched = notification_dispatcher.dispatch_event(
+                    db,
+                    event=event.value,
+                    participant_ids=[member.id for member, _ in active_members],
+                    actor_user_id=actor_id,
+                    include_actor=True,
+                    in_app_type=event,
+                    external_type=event,
+                    title=payload.title,
+                    body=notif_body,
+                    external_message=ext_msg,
+                    data_json=notif_data,
+                    event_key=event_key,
+                    settings=settings,
+                    commit=False,
+                )
+                in_app_count, external_count = dispatched.in_app_count, dispatched.external_count
 
         published_item = {
             "team_id": team.id, "team_name": team.name, "note_id": note_id,

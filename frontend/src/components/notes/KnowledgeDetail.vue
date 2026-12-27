@@ -58,8 +58,11 @@ const visibleAttachments = computed(() => filterStandaloneAttachments(
   props.note?.attachments ?? [],
   contentJson.value,
 ))
+const isKnowledgeMirror = computed(() => props.note?.sourceType === 'KNOWLEDGE_MIRROR')
 const knowledgeProvenance = computed(() =>
-  `${props.note?.category?.name ?? '未分类'} · ${props.note?.sourceAuthor?.nickname ?? '管理员'}贡献`,
+  isKnowledgeMirror.value
+    ? `${props.note?.category?.name ?? '知识底座'} · Git 知识底座只读镜像`
+    : `${props.note?.category?.name ?? '未分类'} · ${props.note?.sourceAuthor?.nickname ?? '管理员'}贡献`,
 )
 
 const collaborationStatusLabel = computed(() => {
@@ -450,13 +453,14 @@ watch(() => props.note?.versionNo, (versionNo) => {
         <div class="note-native-topbar-left">
           <span class="collab-native-crumb" :title="knowledgeProvenance">{{ note.category?.name ?? '未分类' }}</span>
           <span class="note-native-collab-pill">V{{ note.versionNo }}</span>
-          <span v-if="!note.permissions.canEdit" class="note-native-collab-pill"><IconEye :size="12" />只读</span>
-          <span v-if="!note.permissions.canEdit && updateState === 'pending'" class="note-native-collab-pill editable">更新审核中</span>
-          <span v-else-if="!note.permissions.canEdit && updateState === 'needs-revision'" class="note-native-collab-pill">更新需修改</span>
+          <span v-if="isKnowledgeMirror" class="note-native-collab-pill"><IconEye :size="12" />Git 知识底座 · 只读镜像</span>
+          <span v-else-if="!note.permissions.canEdit" class="note-native-collab-pill"><IconEye :size="12" />只读</span>
+          <span v-if="!note.permissions.canEdit && !isKnowledgeMirror && updateState === 'pending'" class="note-native-collab-pill editable">更新审核中</span>
+          <span v-else-if="!note.permissions.canEdit && !isKnowledgeMirror && updateState === 'needs-revision'" class="note-native-collab-pill">更新需修改</span>
           <span v-if="staleDraftVersion" class="note-native-collab-pill">草稿基于旧版本，请刷新</span>
         </div>
         <div class="note-native-topbar-right">
-          <button v-if="!note.permissions.canEdit" class="collab-native-ghost-btn" type="button" :disabled="updateState === 'pending'" @click="emit('updateRequest', note)">
+          <button v-if="!note.permissions.canEdit && !isKnowledgeMirror" class="collab-native-ghost-btn" type="button" :disabled="updateState === 'pending'" @click="emit('updateRequest', note)">
             <span>{{ updateState === 'draft' ? '继续编辑更新' : updateState === 'needs-revision' ? '继续修改更新' : updateState === 'pending' ? '更新审核中' : '复制并编辑更新' }}</span>
           </button>
           <button class="note-native-icon-btn" :class="{ active: linkCopied }" type="button" :title="linkCopied ? '已复制链接' : '复制链接'" :aria-label="linkCopied ? '已复制链接' : '复制链接'" @click="copyStableLink">

@@ -3,13 +3,17 @@ import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { clearInfraAlert, isInfraAlertMessage, recordInfraAlert } from './workfollow-kb-signals.mjs';
 
+export const DIAGNOSTIC_DB_TOOLS = Object.freeze([
+  'wf_diag_describe_db',
+  'wf_diag_query_db',
+]);
+
 export const DIAGNOSTIC_TOOLS = Object.freeze([
   'wf_diag_list_log_sources',
   'wf_diag_list_log_files',
   'wf_diag_search_logs',
   'wf_diag_read_log_lines',
-  'wf_diag_describe_db',
-  'wf_diag_query_db',
+  ...DIAGNOSTIC_DB_TOOLS,
 ]);
 
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$/u;

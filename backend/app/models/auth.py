@@ -27,6 +27,8 @@ class User(Base):
     username: Mapped[str] = mapped_column(String(80), nullable=False, unique=True)
     password_hash: Mapped[str] = mapped_column(Text, nullable=False)
     nickname: Mapped[str] = mapped_column(String(120), nullable=False)
+    employee_no: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    git_identities: Mapped[str | None] = mapped_column(String(500), nullable=True)
     avatar_url: Mapped[str | None] = mapped_column(String(1000), nullable=True)
     system_role: Mapped[SystemRole] = mapped_column(
         SqlEnum(SystemRole, native_enum=False, length=16), default=SystemRole.NORMAL, nullable=False

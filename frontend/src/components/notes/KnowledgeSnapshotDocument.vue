@@ -15,6 +15,8 @@ const markTags: Record<string, string> = {
 }
 const embeddedLabels: Record<string, string> = {
   image: '图片', diagramBlock: '流程图', taskReference: '任务引用',
+  fileCard: '文件', bookmark: '书签', mathBlock: '公式', mathInline: '公式',
+  dateChip: '日期', wikiLink: '链接', inlineTag: '标签',
 }
 
 function renderNode(node: SnapshotNode): VNodeChild {
@@ -34,9 +36,30 @@ function renderNode(node: SnapshotNode): VNodeChild {
   }
   const embedded = Object.hasOwn(embeddedLabels, node.type) ? embeddedLabels[node.type] : undefined
   if (embedded) {
-    const label = attrs.alt || attrs.title
-    return h(node.type === 'taskReference' ? 'span' : 'p', { class: 'snapshot-embedded' },
-      typeof label === 'string' ? `[${embedded}] ${label}` : `[${embedded}]`)
+    const label = attrs.alt || attrs.title || attrs.name || attrs.latex || attrs.date || attrs.href
+    const inline = ['taskReference', 'mathInline', 'dateChip', 'wikiLink', 'inlineTag'].includes(node.type)
+    return h(inline ? 'span' : 'p', { class: 'snapshot-embedded' },
+      typeof label === 'string' && label ? `[${embedded}] ${label}` : `[${embedded}]`)
+  }
+  if (node.type === 'callout') {
+    const title = typeof attrs.title === 'string' && attrs.title ? attrs.title : String(attrs.kind ?? 'note').toUpperCase()
+    return h('blockquote', { class: 'snapshot-callout' }, [
+      h('p', [h('strong', title)]),
+      ...snapshotNodes(node.content).map(renderNode),
+    ])
+  }
+  if (node.type === 'toggle') {
+    const label = typeof attrs.label === 'string' && attrs.label ? attrs.label : '折叠内容'
+    return h('details', { open: true }, [
+      h('summary', label),
+      ...snapshotNodes(node.content).map(renderNode),
+    ])
+  }
+  if (node.type === 'columns') {
+    return h('div', { class: 'snapshot-columns' }, snapshotNodes(node.content).map(renderNode))
+  }
+  if (node.type === 'column') {
+    return h('div', { class: 'snapshot-column' }, snapshotNodes(node.content).map(renderNode))
   }
   if (node.type === 'codeBlock') return h('pre', [h('code', snapshotText(node))])
   const children = snapshotNodes(node.content).map(renderNode)

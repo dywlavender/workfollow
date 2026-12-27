@@ -70,7 +70,7 @@ def _resolve_team_id(db: Session, user: User, team_name: str | None) -> tuple[st
 
 
 def _is_ai_report_note(note: TeamNote) -> bool:
-    if note.source_type == TeamNoteSourceType.ASSISTANT_REPORT:
+    if note.source_type in (TeamNoteSourceType.ASSISTANT_REPORT, TeamNoteSourceType.KNOWLEDGE_MIRROR):
         return True
     cat_name = note.category.name if note.category else ""
     return cat_name in DEFAULT_EXCLUDED_REPORT_CATEGORIES
@@ -512,7 +512,7 @@ def team_updates(
         .where(
             TeamNote.team_id.in_(active_teams.keys()),
             TeamNote.status == TeamNoteStatus.PUBLISHED,
-            TeamNote.source_type != TeamNoteSourceType.ASSISTANT_REPORT,
+            TeamNote.source_type.notin_((TeamNoteSourceType.ASSISTANT_REPORT, TeamNoteSourceType.KNOWLEDGE_MIRROR)),
             TeamNote.updated_at >= since_dt,
         )
         .order_by(TeamNote.updated_at.asc(), TeamNote.id.asc())

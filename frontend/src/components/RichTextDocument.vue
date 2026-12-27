@@ -5,23 +5,43 @@ import type { Editor as CoreEditor } from '@tiptap/core'
 import * as Y from 'yjs'
 import { computed, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue'
 
-import EditorLinkDialog from '@/components/editor/EditorLinkDialog.vue'
+import EditorBlockOverlay from '@/components/editor/EditorBlockOverlay.vue'
+import EditorFindReplaceBar from '@/components/editor/EditorFindReplaceBar.vue'
+import EditorLinkPopover from '@/components/editor/EditorLinkPopover.vue'
 import EditorSlashMenu from '@/components/editor/EditorSlashMenu.vue'
+import EditorTableFloatingMenu from '@/components/editor/EditorTableFloatingMenu.vue'
 import DiagramConflictConfirm from '@/components/editor/DiagramConflictConfirm.vue'
 import DrawioEditorModal from '@/components/editor/DrawioEditorModal.vue'
 import RichTextToolbar from '@/components/RichTextToolbar.vue'
-import { workFollowSlashCommands, type WorkFollowSlashCommand } from '@/modules/editor/slashCommands'
-import { useSlashMenu } from '@/modules/editor/slashMenu'
+import { EDITOR_TONES, latestRecentColor } from '@/modules/editor/colors'
+import { CollaborationInitializationError, initializeCollaborativeField } from '@/modules/editor/collaborationInitialization'
 import { createDiagramEditorHandler } from '@/modules/editor/diagramEditor'
 import { createDiagramPresenceBridge, type AwarenessLike, type DiagramPresenceBridge } from '@/modules/editor/diagramPresence'
-import { CollaborationInitializationError, initializeCollaborativeField } from '@/modules/editor/collaborationInitialization'
-import { createWorkFollowEditorExtensions, collapseAllEmptyParagraphs } from '@/modules/editor/tiptap'
+import {
+  createImeGuard,
+  createPlainPasteTracker,
+  handleContainerKeys,
+  indentableBackspaceOrEnter,
+  leadingParagraphKey,
+  normalizePastedTableHTML,
+  noteHeadingEnter,
+  noteRuleEnter,
+  pasteMatchingStyle,
+  serializeClipboardText,
+} from '@/modules/editor/editing'
+import { looksLikeMarkdown } from '@/modules/editor/markdownDetect'
+import {
+  applyCommonSlashCommand,
+  workFollowSlashCommands,
+  type WorkFollowSlashCommand,
+} from '@/modules/editor/slashCommands'
+import { useSlashMenu } from '@/modules/editor/slashMenu'
+import { collapseAllEmptyParagraphs, createWorkFollowEditorExtensions } from '@/modules/editor/tiptap'
+import { tableFromHtml, tableFromTsv } from '@/modules/editor/tablePaste'
 
 const props = withDefaults(defineProps<{
-  /** 传入 Y.Doc 即协作模式（正文以协同文档为准）；不传则为纯 JSON v-model 模式。 */
   document?: Y.Doc | null
   modelValue?: Record<string, unknown> | null
-  /** 协作模式的种子内容（协同文档为空且服务端要求初始化时写入）。 */
   initialContent?: Record<string, unknown> | null
   editable?: boolean
   placeholder?: string
@@ -29,22 +49,17 @@ const props = withDefaults(defineProps<{
   seedReady?: boolean
   seedDocument?: boolean
   collaborationDocumentName?: string | null
-  /** 粘贴/拖入图片时的上传钩子；未提供则不拦截图片粘贴。 */
   uploadImage?: ((file: File) => Promise<{ url: string; originalName: string; id: string }>) | null
-  /** 流程图新建上传钩子（可编辑分享传入）；未提供时只能编辑已有图、不能新建。 */
   uploadFile?: ((file: File) => Promise<{ id: string }>) | null
-  /** 协同服务的 awareness（可编辑分享传入）；用于流程图编辑存在感。 */
   diagramAwareness?: AwarenessLike | null
-  /** 使用笔记原生单行居中格式栏风格。 */
   nativeToolbar?: boolean
-  /** 将格式栏固定在顶部、正文与前后插槽置于内部滚动画布中（与个人笔记编辑栏一致）。 */
   dockedToolbar?: boolean
 }>(), {
   document: null,
   modelValue: null,
   initialContent: null,
   editable: false,
-  placeholder: '输入内容…',
+  placeholder: '输入内容，或输入 / 插入格式…',
   slashMenu: false,
   seedReady: false,
   seedDocument: true,
@@ -65,11 +80,15 @@ const emit = defineEmits<{
 
 const emptyDocument = { type: 'doc', content: [{ type: 'paragraph' }] }
 const collaborative = computed(() => props.document != null)
-// 防抖节奏保持与合并前一致：协同文档变更走 Yjs 投影，稍快；纯 JSON 模式沿用 250ms。
 const snapshotDelay = computed(() => (collaborative.value ? 150 : 250))
 
 const editor = shallowRef<TiptapEditor | null>(null)
 const bodyReady = ref(!props.collaborationDocumentName || !props.seedDocument)
+const scrollContainerRef = ref<HTMLElement | null>(null)
+const rootContainerRef = ref<HTMLElement | null>(null)
+const imeGuard = createImeGuard()
+const plainPaste = createPlainPasteTracker()
+
 let snapshotTimer: number | undefined
 let slashDetectTimer: number | undefined
 let applyingExternalDocument = false
@@ -78,9 +97,7 @@ let initializationPromise: Promise<boolean> = Promise.resolve(bodyReady.value)
 let initializationGeneration = 0
 
 const slashCommands = computed(() => workFollowSlashCommands.filter((command) => {
-  // 模板正文没有笔记附件和代办弹窗上下文，因此只提供可直接写入正文的命令。
-  if (command.noteOnly || command.type === 'attachment') return false
-  // 流程图新建需要上传通道；无通道的视图不再列出，避免插入后无法成对保存。
+  if (command.noteOnly || command.type === 'attachment' || command.type === 'fileCard' || command.type === 'importExcel') return false
   if (command.type === 'diagram' && !props.uploadFile && !props.uploadImage) return false
   return true
 }))
@@ -91,7 +108,9 @@ const slash = useSlashMenu({
   enabled: () => Boolean(props.slashMenu && props.editable),
 })
 
-const linkDialog = ref<InstanceType<typeof EditorLinkDialog> | null>(null)
+const linkPopover = ref<InstanceType<typeof EditorLinkPopover> | null>(null)
+const findBar = ref<InstanceType<typeof EditorFindReplaceBar> | null>(null)
+const blockOverlay = ref<InstanceType<typeof EditorBlockOverlay> | null>(null)
 const drawioModal = ref<InstanceType<typeof DrawioEditorModal> | null>(null)
 const diagramConflict = ref<InstanceType<typeof DiagramConflictConfirm> | null>(null)
 const diagramEditingPresence = reactive<Record<string, { userName: string }>>({})
@@ -120,8 +139,23 @@ function openDiagramEditor(attrs: Record<string, unknown>, applyUpdate: (next: R
   })(attrs, applyUpdate)
 }
 
-function setLink() {
-  linkDialog.value?.open()
+function setLink(anchor?: DOMRect) {
+  linkPopover.value?.open(anchor)
+}
+
+function toggleQuickHighlight() {
+  const ed = editor.value
+  if (!ed || !ed.isEditable) return
+  if (ed.isActive('highlight')) {
+    ed.chain().focus().unsetHighlight().run()
+    return
+  }
+  const recent = latestRecentColor('highlight')
+  if (recent?.hex) ed.chain().focus().setHighlight({ color: recent.hex, tone: null } as any).run()
+  else {
+    const tone = recent?.tone ?? 'amber'
+    ed.chain().focus().setHighlight({ color: EDITOR_TONES[tone].fill, tone } as any).run()
+  }
 }
 
 function emitSnapshot(currentEditor: CoreEditor | null = editor.value) {
@@ -146,39 +180,26 @@ function insertSlashBlock(type: WorkFollowSlashCommand) {
 
   const chain = currentEditor.chain().focus()
   slash.deleteRange(chain, currentEditor.state.selection.from)
+  chain.run()
+  slash.close()
 
   if (type === 'link') {
-    chain.run()
-    slash.close()
     setLink()
     return
   }
-
   if (type === 'diagram') {
-    chain.run()
-    slash.close()
     openDiagramEditor({}, (payload) => {
       currentEditor.chain().focus().insertContent(payload).run()
     })
     return
   }
+  if (applyCommonSlashCommand(currentEditor, type)) return
 
-  if (type === 'h1') chain.toggleHeading({ level: 1 })
-  else if (type === 'h2') chain.toggleHeading({ level: 2 })
-  else if (type === 'h3') chain.toggleHeading({ level: 3 })
-  else if (type === 'ul') chain.toggleBulletList()
-  else if (type === 'ol') chain.toggleOrderedList()
-  else if (type === 'check') chain.toggleTaskList()
-  else if (type === 'quote') chain.toggleBlockquote()
-  else if (type === 'code') chain.toggleCodeBlock()
-  else if (type === 'hr') chain.setHorizontalRule()
-  else if (type === 'table') chain.insertTable({ rows: 3, cols: 3, withHeaderRow: true })
-  else if (type === 'subtask') chain.toggleTaskList().insertContent('子代办')
-  else if (type === 'tag') chain.insertContent('#标签')
-  else if (type === 'relation') chain.insertContent('关联代办 / 笔记')
-
-  chain.run()
-  slash.close()
+  const tailChain = currentEditor.chain().focus()
+  if (type === 'subtask') tailChain.toggleTaskList().insertContent('子代办')
+  else if (type === 'tag') tailChain.insertContent('#')
+  else if (type === 'relation') tailChain.insertContent('[[')
+  tailChain.run()
 }
 
 function fieldInitialized(document: Y.Doc) {
@@ -191,14 +212,10 @@ function seedInitialContent(instance: TiptapEditor, document: Y.Doc, initial?: R
   if (!props.seedReady || !props.seedDocument || fieldInitialized(document)) return
   const fragment = document.getXmlFragment('default')
   const config = document.getMap('config')
-  // 与 NoteEditor 同因：编辑器挂载写入的默认空段落要先清掉再写种子，
-  // 否则合并出两个空段落，占位符永远渲染不出来。
   const doc = instance.state.doc
   const onlyEmptyParagraphs = doc.childCount > 0
     && Array.from(doc.children).every((node) => node.type.name === 'paragraph' && node.content.size === 0)
   if (fragment.length > 0) {
-    // An existing collaborative fragment is authoritative when it holds real
-    // content; only the editor's own default empty paragraph may be replaced.
     if (!onlyEmptyParagraphs) return
     fragment.delete(0, fragment.length)
   }
@@ -226,8 +243,6 @@ async function initializeDocument(instance: TiptapEditor, document: Y.Doc, gener
           if (generation === initializationGeneration) seedInitialContent(instance, document, initial)
         },
       )
-      // The server response is authoritative. A readonly/waiting response
-      // must never trigger a second local seed on top of the Y.Doc.
       bodyReady.value = true
     } catch (error) {
       bodyReady.value = false
@@ -260,8 +275,6 @@ function insertUploadedImages(instance: TiptapEditor, files: File[]) {
   if (!upload) return
   for (const file of files) {
     void upload(file).then((attachment) => {
-      // The editor can be recreated while an upload is in flight; never
-      // insert into a stale instance.
       if (editor.value !== instance) return
       instance.chain().focus().insertContent({
         type: 'image',
@@ -278,23 +291,68 @@ function imageFilesFrom(event: ClipboardEvent | DragEvent): File[] {
 
 function createEditor() {
   const document = props.document
-  const instance = new TiptapEditor({
+  const isBusy = () => imeGuard.isBusy(editor.value?.view)
+  const instance: TiptapEditor = new TiptapEditor({
     content: document ? undefined : (props.modelValue ?? emptyDocument),
     editable: document ? Boolean(props.editable && bodyReady.value) : props.editable,
     extensions: document
       ? [
-          ...createWorkFollowEditorExtensions(props.placeholder, { collaboration: true }),
+          ...createWorkFollowEditorExtensions(props.placeholder, { collaboration: true, isBusy }),
           Collaboration.configure({ document, field: 'default' }),
         ]
-      : createWorkFollowEditorExtensions(props.placeholder),
+      : createWorkFollowEditorExtensions(props.placeholder, { isBusy }),
     editorProps: {
-      handlePaste: (_view, event) => {
-        if (!props.uploadImage || !props.editable || !bodyReady.value) return false
-        const files = imageFilesFrom(event)
-        if (!files.length) return false
-        event.preventDefault()
-        insertUploadedImages(instance, files)
-        return true
+      clipboardTextSerializer: (slice, view) => serializeClipboardText(slice, view),
+      handlePaste: (view, event) => {
+        if (!props.editable || !bodyReady.value) return false
+        const clipboard = event.clipboardData
+        if (!clipboard) return false
+        if (plainPaste.consume()) {
+          const text = clipboard.getData('text/plain')
+          if (text) {
+            event.preventDefault()
+            return pasteMatchingStyle(view, text)
+          }
+        }
+        if (props.uploadImage) {
+          const files = imageFilesFrom(event)
+          if (files.length) {
+            event.preventDefault()
+            insertUploadedImages(instance, files)
+            return true
+          }
+        }
+        const plainText = clipboard.getData('text/plain') || ''
+        const html = clipboard.getData('text/html') || ''
+        if (html) {
+          const table = tableFromHtml(html)
+          if (table) {
+            event.preventDefault()
+            instance.chain().focus().insertContent(table.json).run()
+            return true
+          }
+        }
+        const tsv = tableFromTsv(plainText)
+        if (tsv) {
+          event.preventDefault()
+          instance.chain().focus().insertContent(tsv.json).run()
+          return true
+        }
+        if (plainText && !view.state.selection.$from.parent.type.spec.code) {
+          if (/^https?:\/\/[^\s]+$/i.test(plainText.trim()) && view.state.selection.empty && view.state.selection.$from.parent.content.size === 0) {
+            event.preventDefault()
+            void blockOverlay.value?.offerBookmarkForPaste(plainText)
+            return true
+          }
+          if (looksLikeMarkdown(plainText)) {
+            event.preventDefault()
+            void import('@/modules/editor/markdownCodec').then(({ pasteMarkdownIntoView }) => {
+              if (!instance.isDestroyed && instance.isEditable) pasteMarkdownIntoView(instance.view, plainText)
+            })
+            return true
+          }
+        }
+        return false
       },
       handleDrop: (_view, event, _slice, moved) => {
         if (moved || !props.uploadImage || !props.editable || !bodyReady.value) return false
@@ -304,37 +362,74 @@ function createEditor() {
         insertUploadedImages(instance, files)
         return true
       },
-      handleKeyDown: (_view, event) => {
-        if (!props.slashMenu || !props.editable || !slash.open.value) return false
-
-        if (event.key === 'ArrowDown') {
-          event.preventDefault()
-          slash.moveSelection(1)
-          return true
+      handleClick: (_view, _pos, event) => {
+        const target = event.target as HTMLElement | null
+        const link = target?.closest<HTMLAnchorElement>('a[href]:not([data-wiki-link]):not([data-note-file]):not([data-note-bookmark])')
+        if (link) {
+          if (event.metaKey || event.ctrlKey || !instance.isEditable) {
+            window.open(link.href, '_blank', 'noopener,noreferrer')
+            return true
+          }
+          if (instance.state.selection.empty) {
+            event.preventDefault()
+            void linkPopover.value?.showBar(link)
+            return true
+          }
         }
-        if (event.key === 'ArrowUp') {
-          event.preventDefault()
-          slash.moveSelection(-1)
-          return true
-        }
-        if (event.key === 'Enter') {
-          event.preventDefault()
-          const command = slashCommands.value[slash.activeIndex.value]
-          if (command) insertSlashBlock(command.type)
-          return true
-        }
-        if (event.key === 'Escape') {
-          event.preventDefault()
-          slash.close()
-          return true
-        }
-
         return false
       },
+      handleKeyDown: (view, event): boolean => {
+        if (event.isComposing || event.keyCode === 229 || imeGuard.isBusy(view)) return false
+        plainPaste.onKeyDown(event)
+        if (blockOverlay.value?.handleKeyDown(event)) return true
+
+        if (props.slashMenu && props.editable && slash.open.value) {
+          if (event.key === 'ArrowDown') { event.preventDefault(); slash.moveSelection(1); return true }
+          if (event.key === 'ArrowUp') { event.preventDefault(); slash.moveSelection(-1); return true }
+          if (event.key === 'Enter' && !event.shiftKey) {
+            event.preventDefault()
+            const command = slash.activeCommand()
+            if (command) insertSlashBlock(command.type)
+            return true
+          }
+          if (event.key === 'Escape') { event.preventDefault(); slash.close(true); return true }
+        }
+
+        if (instance.isEditable && indentableBackspaceOrEnter(view, event)) return true
+        if (instance.isEditable && leadingParagraphKey(view, event)) return true
+        if (instance.isEditable && event.key === 'Enter' && !event.metaKey && !event.ctrlKey && !event.shiftKey && noteRuleEnter(view)) return true
+        if (instance.isEditable && noteHeadingEnter(instance, event)) return true
+
+        return handleContainerKeys(instance, event, {
+          onFind: (replace) => { void findBar.value?.open(replace) },
+          onDuplicateBlock: () => { blockOverlay.value?.duplicateCurrentBlock() },
+          onOpenLink: () => setLink(),
+          onToggleHighlight: toggleQuickHighlight,
+        })
+      },
+      handleDOMEvents: {
+        contextmenu: (_view, event) => {
+          void blockOverlay.value?.showContextMenu(event)
+          return false
+        },
+        beforeinput: (view, event) => imeGuard.onBeforeInput(view, event),
+        compositionstart: () => {
+          imeGuard.onCompositionStart()
+          slash.close()
+          return false
+        },
+        compositionend: (view) => {
+          imeGuard.onCompositionEnd(() => {
+            if (props.slashMenu && props.editable && editor.value) slash.detect(editor.value)
+          }, view)
+          return false
+        },
+      },
+      transformPastedHTML: (html) => normalizePastedTableHTML(html),
     },
     onUpdate: ({ editor: current }) => {
-      if (!applyingExternalDocument) scheduleSnapshot(current)
-      if (props.slashMenu && props.editable) {
+      if (!applyingExternalDocument && !imeGuard.isBusy(current.view)) scheduleSnapshot(current)
+      if (props.slashMenu && props.editable && !imeGuard.isBusy(current.view)) {
         if (slashDetectTimer !== undefined) window.clearTimeout(slashDetectTimer)
         slashDetectTimer = window.setTimeout(() => slash.detect(current), 0)
       }
@@ -393,8 +488,6 @@ watch(() => props.slashMenu, (value) => {
 })
 watch(() => props.modelValue, (value) => {
   if (collaborative.value) {
-    // A collaborative document is the source of truth. External model updates
-    // are accepted only before a Y.Doc has been attached.
     if (props.document || !editor.value || !value) return
     applyingExternalDocument = true
     editor.value.commands.setContent(value, false)
@@ -411,6 +504,8 @@ watch(() => props.modelValue, (value) => {
 })
 
 onBeforeUnmount(() => {
+  imeGuard.destroy()
+  plainPaste.destroy()
   if (slashDetectTimer !== undefined) window.clearTimeout(slashDetectTimer)
   if (snapshotTimer !== undefined) window.clearTimeout(snapshotTimer)
   if (diagramNoticeTimer !== undefined) window.clearTimeout(diagramNoticeTimer)
@@ -422,12 +517,13 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div v-bind="$attrs" class="rich-text-document" :class="{ readonly: !editable, 'is-docked-toolbar': dockedToolbar }">
+  <div ref="rootContainerRef" v-bind="$attrs" class="rich-text-document" :class="{ readonly: !editable, 'is-docked-toolbar': dockedToolbar }">
     <div v-if="editable && dockedToolbar" class="note-native-toolbar-slot">
       <RichTextToolbar :editor="editor" :native-style="nativeToolbar" :diagram="Boolean(uploadFile || uploadImage)" @link="setLink" @diagram="openDiagramEditor({}, (payload) => { editor?.chain().focus().insertContent(payload).run() })" />
     </div>
     <RichTextToolbar v-else-if="editable && editor" :editor="editor" :native-style="nativeToolbar" :diagram="Boolean(uploadFile || uploadImage)" @link="setLink" @diagram="openDiagramEditor({}, (payload) => { editor?.chain().focus().insertContent(payload).run() })" />
-    <div v-if="dockedToolbar" class="collab-native-scroll">
+    <EditorFindReplaceBar ref="findBar" :editor="editor" />
+    <div v-if="dockedToolbar" ref="scrollContainerRef" class="collab-native-scroll">
       <div class="collab-native-canvas">
         <slot name="before-editor" />
         <EditorContent :editor="editor ?? undefined" />
@@ -436,10 +532,27 @@ onBeforeUnmount(() => {
     </div>
     <EditorContent v-else :editor="editor ?? undefined" />
     <span v-if="diagramNotice" class="rich-text-diagram-notice" role="status">{{ diagramNotice }}</span>
-    <EditorLinkDialog ref="linkDialog" :editor="() => editor" />
+    <EditorLinkPopover ref="linkPopover" :editor="() => editor" />
+    <EditorTableFloatingMenu :editor="editor" :scroll-container="scrollContainerRef ?? rootContainerRef" />
+    <EditorBlockOverlay
+      ref="blockOverlay"
+      :editor="editor"
+      :scroll-container="scrollContainerRef ?? rootContainerRef"
+      @open-link="setLink($event as DOMRect | undefined)"
+      @feedback="showDiagramNotice"
+    />
     <DrawioEditorModal ref="drawioModal" />
     <DiagramConflictConfirm ref="diagramConflict" />
   </div>
 
-  <EditorSlashMenu :commands="slashCommands" :active-index="slash.activeIndex.value" :position="slash.position.value" :open="slash.open.value" id-prefix="rich-text-slash-command" @select="insertSlashBlock" @hover="slash.activeIndex.value = $event" />
+  <EditorSlashMenu
+    :commands="slash.filteredCommands.value"
+    :active-index="slash.activeIndex.value"
+    :position="slash.position.value"
+    :open="slash.open.value"
+    :query="slash.query.value"
+    id-prefix="rich-text-slash-command"
+    @select="insertSlashBlock"
+    @hover="slash.activeIndex.value = $event"
+  />
 </template>

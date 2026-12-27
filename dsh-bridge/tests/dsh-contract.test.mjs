@@ -67,6 +67,7 @@ test('installed native tools never expand the member or patrol policy implicitly
   assert.deepEqual([...MEMBER_CHAT_TOOLS].filter(tool => !tool.startsWith('wf_')).sort(), safe.sort());
   assert.deepEqual([...PATROL_ALLOWED_TOOLS].filter(tool => !tool.startsWith('wf_')).sort(), ['read', 'skill', 'todo_write']);
   assert.equal([...MEMBER_CHAT_TOOLS].filter(x => x.startsWith('wf_diag_')).length, 6);
+  assert.deepEqual([...PATROL_ALLOWED_TOOLS].filter(x => x.startsWith('wf_diag_')).sort(), ['wf_diag_describe_db', 'wf_diag_query_db']);
   assert.equal([...MEMBER_CHAT_TOOLS].filter(x => x.startsWith('wf_git_')).length, 6);
   assert(!PATROL_ALLOWED_TOOLS.has('wf_git_use_branch'));
   const patchYml = readFileSync(resolve(import.meta.dirname, '../workfollow-dsh.patch.yml'), 'utf8');

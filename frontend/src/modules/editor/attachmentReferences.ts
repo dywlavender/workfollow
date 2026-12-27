@@ -32,7 +32,16 @@ function attachmentIdsFromDiagram(node: Record<string, unknown>): string[] {
   return ids
 }
 
-/** Collect attachment ids used by embedded content: images and diagram blocks. */
+function attachmentIdFromFileCard(node: Record<string, unknown>): string | null {
+  const attrs = isRecord(node.attrs) ? node.attrs : {}
+  for (const key of ['attachmentId', 'fileId', 'attachment_id', 'file_id']) {
+    const id = typeof attrs[key] === 'string' && attrs[key].trim() ? attrs[key].trim() : null
+    if (id) return id
+  }
+  return attachmentIdFromUrl(attrs.url)
+}
+
+/** Collect attachment ids used by embedded content: images, diagram blocks, and file cards. */
 export function collectEmbeddedImageAttachmentIds(document: unknown): Set<string> {
   const ids = new Set<string>()
 
@@ -44,6 +53,10 @@ export function collectEmbeddedImageAttachmentIds(document: unknown): Set<string
     }
     if (node.type === 'diagramBlock') {
       attachmentIdsFromDiagram(node).forEach((id) => ids.add(id))
+    }
+    if (node.type === 'fileCard') {
+      const id = attachmentIdFromFileCard(node)
+      if (id) ids.add(id)
     }
     if (Array.isArray(node.content)) {
       node.content.forEach(visit)

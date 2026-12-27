@@ -84,6 +84,12 @@ npm start
 未配置时仍会生成相对地址（任务为 `/todos?...`，知识投稿为 `/notes?...`），仅适合与 WorkFollow 同源的通知接收端。
 访问深链时如果没有登录，前端会先进入登录页，登录成功后自动回到原业务地址。
 
+## SQL 校验
+
+单独启动 MyBatis SQL Validator，在其中配置 Git 仓库、Oracle 数据源和 Mapper 路径路由。将 WorkFollow 的 `WORKFOLLOW_SQL_VALIDATOR_URL` 指向校验服务的内网地址，同机可用 `http://127.0.0.1:8080`。
+
+系统管理员从左侧「SQL 校验」把仓库绑定到团队。团队成员可手动发起扫描并查看结果，团队所有者、团队管理员和系统管理员可设置每日时间与收件人。计划扫描结束后，日报进入团队知识库的「SQL 校验日报」分类。配置 `WORKFOLLOW_NOTIFICATION_HTTP_URL` 和 `WORKFOLLOW_SERVER_URL` 后，指定收件人还会通过现有外部接口收到带扫描链接的通知。
+
 ## 验证
 
 ```bash

@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.models.note import Note
 from app.models.resource_relation import RelationType, ResourceRelation, ResourceType
-from app.models.team_note import TeamNote
+from app.models.team_note import TeamNote, TeamNoteStatus
 from app.models.todo import Todo, local_now
 from app.schemas.resource_relation import ResourceRelationCreate, TaskSourceCreate, TaskSourceRead
 from app.services import note_permission_service, todo_service
@@ -188,6 +188,16 @@ def resource_references_in_document(content_json: Mapping[str, Any] | None) -> s
                 task_id = string_value(attrs.get("taskId"))
                 if task_id:
                     references.add((ResourceType.TASK, task_id, block_id))
+            elif node_type == "wikiLink" and isinstance(attrs, Mapping):
+                target_id = string_value(attrs.get("targetId"))
+                kind = string_value(attrs.get("kind"))
+                if target_id:
+                    if kind == "task":
+                        references.add((ResourceType.TASK, target_id, block_id))
+                    elif kind == "knowledge":
+                        references.add((ResourceType.TEAM_NOTE, target_id, block_id))
+                    else:
+                        references.add((ResourceType.PERSONAL_NOTE, target_id, block_id))
             marks = value.get("marks")
             if isinstance(marks, list):
                 for mark in marks:
@@ -388,3 +398,66 @@ def sync_task_relations(
         actor_id=user_id,
         references=references,
     )
+
+
+def list_note_backlinks(
+    db: Session,
+    note_id: str,
+    user_id: str,
+    *,
+    target_type: ResourceType = ResourceType.PERSONAL_NOTE,
+) -> list[dict[str, Any]]:
+    """Return accessible notes and tasks that reference this note."""
+    relations = list(db.scalars(select(ResourceRelation).where(
+        ResourceRelation.target_type == target_type,
+        ResourceRelation.target_id == note_id,
+        ResourceRelation.deleted_at.is_(None),
+    ).order_by(ResourceRelation.created_at.desc())))
+
+    seen: set[tuple[ResourceType, str]] = set()
+    items: list[dict[str, Any]] = []
+    for rel in relations:
+        key = (rel.source_type, rel.source_id)
+        if key in seen or (rel.source_type == target_type and rel.source_id == note_id):
+            continue
+        if not can_view_resource(db, rel.source_type, rel.source_id, user_id):
+            continue
+        seen.add(key)
+        if rel.source_type == ResourceType.PERSONAL_NOTE:
+            src = _personal_note(db, rel.source_id)
+            if src is None or src.deleted_at is not None:
+                continue
+            folder_name = src.folder.name if src.folder else "未归档"
+            items.append({
+                "kind": "note",
+                "id": src.id,
+                "blockId": rel.source_block_id,
+                "title": src.title or "未命名笔记",
+                "location": folder_name,
+                "updatedAt": src.updated_at.isoformat() if src.updated_at else None,
+            })
+        elif rel.source_type == ResourceType.TEAM_NOTE:
+            src = _team_note(db, rel.source_id)
+            if src is None or src.status != TeamNoteStatus.PUBLISHED:
+                continue
+            items.append({
+                "kind": "knowledge",
+                "id": src.id,
+                "blockId": rel.source_block_id,
+                "title": src.title or "未命名知识",
+                "location": src.category.name if src.category else "团队知识库",
+                "updatedAt": src.updated_at.isoformat() if src.updated_at else None,
+            })
+        elif rel.source_type == ResourceType.TASK:
+            src = db.get(Todo, rel.source_id)
+            if src is None or src.deleted_at is not None:
+                continue
+            items.append({
+                "kind": "task",
+                "id": src.id,
+                "blockId": rel.source_block_id,
+                "title": src.title or "未命名待办",
+                "location": "待办任务",
+                "updatedAt": src.updated_at.isoformat() if src.updated_at else None,
+            })
+    return items

@@ -39,5 +39,19 @@
     "category_name": "PR代码评审",
     "target_branches": [],
     "envs": []
+  },
+  "kb_mirror": {
+    "enabled": false,
+    "business_category_name": "知识底座 · 业务文档",
+    "skill_category_name": "知识底座 · 通用 Skill",
+    "include_generic_skills": true,
+    "generic_skills_team_ids": [],
+    "teams": [
+      {
+        "team_id": "替换为目标团队ID",
+        "business_skills": ["loan-knowledge"],
+        "include_generic_skills": true
+      }
+    ]
   }
 }

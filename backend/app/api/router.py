@@ -1,6 +1,7 @@
 from fastapi import APIRouter
 
-from app.api.routes import reviews, admin, agent, attachments, audit, auth, dsh_notes, dsh_proxy, dsh_reports, events, folders, health, note_shares, note_templates, notes, notifications, quick_links, resource_relations, search, team_notes, team_tasks, teams, todos
+from app.api.routes import sql_validation
+from app.api.routes import reviews, admin, agent, attachments, audit, auth, dsh_kb_mirror, dsh_notes, dsh_proxy, dsh_reports, events, folders, health, note_shares, note_templates, notes, notifications, quick_links, resource_relations, search, team_notes, team_tasks, teams, todos
 
 
 api_router = APIRouter()
@@ -29,5 +30,7 @@ api_router.include_router(attachments.router)
 api_router.include_router(dsh_proxy.api_router)
 api_router.include_router(dsh_reports.router)
 api_router.include_router(dsh_notes.router)
+api_router.include_router(dsh_kb_mirror.router)
 
 api_router.include_router(reviews.router)
+api_router.include_router(sql_validation.router)

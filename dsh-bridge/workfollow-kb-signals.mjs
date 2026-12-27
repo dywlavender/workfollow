@@ -140,6 +140,7 @@ export function runKbAnchorCheck({ stateDir, envCode, appsRoot, bridge = {}, con
   const results = []
   let totalIssues = 0
   let totalUnverified = 0
+  let totalBloatWarnings = 0
   let errors = 0
 
   for (const { name, dir } of businessSkills) {
@@ -169,8 +170,10 @@ export function runKbAnchorCheck({ stateDir, envCode, appsRoot, bridge = {}, con
       continue
     }
     const rawIssues = Array.isArray(parsed.issues) ? parsed.issues : []
+    const rawBloat = Array.isArray(parsed.bloat_warnings) ? parsed.bloat_warnings : []
     totalIssues += rawIssues.length
     totalUnverified += Number(parsed.unverified_count ?? 0)
+    totalBloatWarnings += rawBloat.length
     results.push({
       skill: name,
       status: rawIssues.length ? 'issues' : 'ok',
@@ -179,6 +182,13 @@ export function runKbAnchorCheck({ stateDir, envCode, appsRoot, bridge = {}, con
       checked_anchors: Number(parsed.checked_anchors ?? 0),
       unverified_count: Number(parsed.unverified_count ?? 0),
       unanchored_business_docs: Array.isArray(parsed.unanchored_business_docs) ? parsed.unanchored_business_docs.slice(0, 20) : [],
+      bloat_warnings_count: rawBloat.length,
+      bloat_warnings: rawBloat.slice(0, MAX_ISSUES_PER_SKILL).map((item) => ({
+        doc: String(item.doc ?? ''),
+        line: Number(item.line ?? 0),
+        kind: String(item.kind ?? ''),
+        detail: cleanText(item.detail).slice(0, 240),
+      })),
       issues_count: rawIssues.length,
       issues: rawIssues.slice(0, MAX_ISSUES_PER_SKILL).map((item) => ({
         doc: String(item.doc ?? ''),
@@ -195,6 +205,7 @@ export function runKbAnchorCheck({ stateDir, envCode, appsRoot, bridge = {}, con
     env_code: envCode ?? null,
     total_issues: totalIssues,
     total_unverified: totalUnverified,
+    total_bloat_warnings: totalBloatWarnings,
     skills: results,
   }
   if (stateDir) writePrivateJson(kbAnchorStatePath(stateDir), snapshot)

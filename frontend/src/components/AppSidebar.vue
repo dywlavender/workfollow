@@ -5,6 +5,7 @@ import {
   IconCalendar,
   IconChecklist,
   IconClipboardCheck,
+  IconDatabase,
   IconFileText,
   IconHome,
   IconLink,
@@ -87,6 +88,7 @@ const railNavigation = computed((): RailItem[] => {
     { label: '代办', shortLabel: '代办', icon: IconChecklist, to: '/todos' },
     { label: '日历', shortLabel: '日历', icon: IconCalendar, to: '/calendar' },
     { label: '全部笔记', shortLabel: '笔记', icon: IconFileText, to: '/notes' },
+    ...(showReviewsNav.value ? [{ label: 'SQL 校验', shortLabel: 'SQL 校验', icon: IconDatabase, to: '/sql-validation' }] : []),
     { label: '常用', shortLabel: '常用', icon: IconLink, to: '/common' },
     { label: '通知', shortLabel: '通知', icon: IconBell, to: '/notifications', badge: 'unread' },
   ]
@@ -105,7 +107,7 @@ function isActive(target: string | { path: string; query?: Record<string, string
     if (route.path !== path) return false
     // A task view is represented by the query string; the rail entry should
     // stay active for today/week/inbox/month/completed alike.
-    if (path === '/todos' || path === '/reviews') return true
+    if (path === '/todos' || path === '/reviews' || path === '/sql-validation') return true
     if (hash) return route.hash === `#${hash}`
     return Object.keys(route.query).length === 0 && !route.hash
   }
@@ -122,6 +124,7 @@ function preloadTarget(target: string | { path: string; query?: Record<string, s
     : path === '/todos' ? 'todos'
     : path === '/calendar' ? 'calendar'
     : path === '/notes' ? 'notes'
+    : path === '/sql-validation' ? 'sqlValidation'
     : path === '/reviews' ? 'reviews'
     : path === '/common' ? 'common'
     : path === '/notifications' ? 'notifications'

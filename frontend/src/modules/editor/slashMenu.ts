@@ -1,38 +1,47 @@
 import type { Editor as CoreEditor } from '@tiptap/core'
-import { nextTick, ref } from 'vue'
+import { computed, nextTick, ref } from 'vue'
 
-import type { WorkFollowSlashCommand, WorkFollowSlashCommandItem } from './slashCommands'
+import { filterSlashCommands, type WorkFollowSlashCommandItem } from './slashCommands'
 
 /**
- * 斜杠命令菜单的共享状态机：检测"/"、定位弹层、键盘导航。
- * 各宿主（笔记/任务/模板）的插入逻辑保留在宿主内——它们的特殊命令与
- * 权限门槛不同；这里只负责"菜单出现在哪、高亮哪一项、何时开关"。
+ * 斜杠命令菜单状态机：支持 `/` 与中文 `／` 触发，输入后续关键词实时模糊筛选，
+ * 按 Esc 记忆当前位置不再重复弹出。
  */
 export function useSlashMenu(options: {
   commands: () => WorkFollowSlashCommandItem[]
-  /** 菜单 DOM id 前缀，用于滚动到当前高亮项。 */
   idPrefix: string
-  /** 是否允许菜单出现（如 editable && 协同就绪）。 */
   enabled?: () => boolean
 }) {
   const open = ref(false)
   const activeIndex = ref(0)
+  const query = ref('')
   const position = ref({ left: 8, top: 8 })
   const range = ref<{ from: number; to: number } | null>(null)
+  let dismissedKey: string | null = null
+  let currentKey: string | null = null
 
-  function close() {
+  const filteredCommands = computed(() => filterSlashCommands(options.commands(), query.value))
+
+  function close(remember = false) {
+    if (remember && currentKey) dismissedKey = currentKey
     open.value = false
     range.value = null
+    query.value = ''
+    currentKey = null
   }
 
   function placeAtCaret(currentEditor: CoreEditor) {
     try {
       const coords = currentEditor.view.coordsAtPos(currentEditor.state.selection.from)
-      const menuWidth = 260
-      const menuHeight = 430
+      const menuWidth = 264
+      const menuHeight = Math.min(390, Math.max(120, filteredCommands.value.length * 34 + 32))
+      const spaceBelow = window.innerHeight - coords.bottom - 10
+      const top = spaceBelow >= menuHeight || spaceBelow >= coords.top - 10
+        ? Math.min(coords.bottom + 6, window.innerHeight - menuHeight - 8)
+        : Math.max(8, coords.top - menuHeight - 6)
       position.value = {
         left: Math.max(8, Math.min(coords.left, window.innerWidth - menuWidth - 8)),
-        top: Math.max(8, Math.min(coords.bottom + 8, window.innerHeight - menuHeight - 8)),
+        top: Math.max(8, top),
       }
     } catch {
       close()
@@ -44,25 +53,48 @@ export function useSlashMenu(options: {
       close()
       return
     }
+    if (!currentEditor.isEditable || !currentEditor.view?.hasFocus?.()) {
+      close()
+      return
+    }
     const { selection } = currentEditor.state
-    if (!selection.empty) {
+    if (!selection.empty || !selection.$from.parent.isTextblock || selection.$from.parent.type.spec.code) {
       close()
       return
     }
     const parent = selection.$from.parent
-    const textBeforeCursor = parent.textBetween(0, selection.$from.parentOffset, '\n', '\n')
-    if (!textBeforeCursor.endsWith('/')) {
+    const textBeforeCursor = parent.textBetween(0, selection.$from.parentOffset, '\n', '\ufffc')
+    // Match "/" or fullwidth "／" at start of paragraph or right after whitespace, followed by 0-36 query chars.
+    const match = textBeforeCursor.match(/(?:^|\s)([/／][^\s/／]{0,36})$/u)
+    if (!match) {
+      dismissedKey = null
       close()
       return
     }
-    range.value = { from: Math.max(0, selection.from - 1), to: selection.from }
+    const token = match[1]
+    const nextQuery = token.slice(1)
+    const key = `${selection.from}|${token}`
+    if (dismissedKey === key) {
+      open.value = false
+      return
+    }
+    currentKey = key
+    query.value = nextQuery
+    range.value = { from: Math.max(0, selection.from - token.length), to: selection.from }
+
+    const matches = filterSlashCommands(options.commands(), nextQuery)
+    if (!matches.length) {
+      open.value = false
+      return
+    }
+    activeIndex.value = Math.min(activeIndex.value, matches.length - 1)
+    if (activeIndex.value < 0) activeIndex.value = 0
     placeAtCaret(currentEditor)
-    activeIndex.value = 0
     open.value = true
   }
 
   function moveSelection(delta: number) {
-    const commands = options.commands()
+    const commands = filteredCommands.value
     if (!commands.length) return
     activeIndex.value = (activeIndex.value + delta + commands.length) % commands.length
     void nextTick(() => {
@@ -70,10 +102,25 @@ export function useSlashMenu(options: {
     })
   }
 
-  /** 插入前删掉已输入的 "/"；宿主在自己的 chain 上调用。 */
+  function activeCommand(): WorkFollowSlashCommandItem | null {
+    return filteredCommands.value[activeIndex.value] ?? null
+  }
+
   function deleteRange(chain: { deleteRange: (r: { from: number; to: number }) => unknown }, selectionFrom: number) {
     if (range.value) chain.deleteRange({ from: range.value.from, to: selectionFrom })
   }
 
-  return { open, activeIndex, position, range, detect, close, moveSelection, deleteRange }
+  return {
+    open,
+    activeIndex,
+    query,
+    filteredCommands,
+    position,
+    range,
+    detect,
+    close,
+    moveSelection,
+    activeCommand,
+    deleteRange,
+  }
 }

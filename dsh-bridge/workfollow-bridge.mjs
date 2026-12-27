@@ -26,7 +26,7 @@ import { createDiagnosticsService, registerDiagnosticsTools } from "./workfollow
 
 export const name = "workfollow-dsh-bridge";
 export const inject = ["webServer", "connection", "remoteAccess", "workspaceRegistry", "sessions", "agents"];
-const BRIDGE_VERSION = "0.1.39";
+const BRIDGE_VERSION = "0.1.41";
 const ADMIN_PERMISSION_VERSION = 2;
 
 const WORKFOLLOW_PRINCIPAL_KIND = "workfollow-user";
@@ -665,13 +665,20 @@ export async function apply(ctx) {
       const environment = cfg.environments[owner?.envCode];
       const actor = actors.get(owner?.userId);
       const root = environment?.path ?? (actor?.isOwner && !owner?.isScheduled ? exec.agent?.session?.header?.cwd : undefined);
-      if (!root || owner.isScheduled || !canAccessSession(actor, owner, "session/prompt")) return;
+      const isDbTool = name.endsWith("_db");
+      if (!root) return;
+      if (owner?.isScheduled) {
+        if (!isDbTool) return;
+      } else if (!canAccessSession(actor, owner, "session/prompt")) {
+        return;
+      }
       if (!isToolAllowedForAgent(exec.agent, name)) return;
-      if (!actor.isOwner && name.endsWith("_db")) {
+      if (usageAudit.restricted.has(sessionId) && !usageAudit.restricted.get(sessionId).has(name)) return;
+      if ((!actor?.isOwner || owner?.isScheduled) && isDbTool) {
         const allowed = cfg.diagnostics.database_environments_by_env?.[owner.envCode];
         if (Array.isArray(allowed) && allowed.length && !allowed.some(code => String(code).toLowerCase() === args.environment?.toLowerCase())) {
           usageAudit.deny(sessionId, "database-environment");
-          logAuthzDeny({ ...actor, layer: "tool", action: name, reason: "database-environment" });
+          logAuthzDeny({ ...(actor ?? owner), layer: "tool", action: name, reason: "database-environment" });
           throw new Error("数据库环境未授权，请联系管理员核对当前工作区的数据库映射。");
         }
       }

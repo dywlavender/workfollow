@@ -4,6 +4,24 @@
 
 ---
 
+## 0.1.41 Git 知识文档与通用 Skill 单向只读镜像到团队知识库
+
+同时更新 WorkFollow 与 DSH 桥接（**无数据库迁移**）。
+
+- **团队知识库直接展示业务知识文档与通用 Skill**：后端新增内部同步接口 `POST /api/dsh/kb-mirror/sync`（[dsh_kb_mirror.py](../backend/app/api/routes/dsh_kb_mirror.py)）与 `TeamNoteSourceType.KNOWLEDGE_MIRROR`，默认分两类展示：`知识底座 · 业务文档`（`<系统>-knowledge/`）与 `知识底座 · 通用 Skill`（`knowledge-*`）。同步时自动剥离 YAML Frontmatter、将 Markdown 相对 `.md` 链接改写为 WorkFollow 站内知识库跳转链接、按内容幂等原地更新（链接不变）、Git 删档自动归档。
+- **真正只读锁定与防回环**：[note_permission_service.py](../backend/app/services/note_permission_service.py)、[team_notes.py](../backend/app/api/routes/team_notes.py)、[team_note_service.py](../backend/app/services/team_note_service.py) 与 [KnowledgeDetail.vue](../frontend/src/components/notes/KnowledgeDetail.vue) 对 `KNOWLEDGE_MIRROR` 笔记隐藏编辑/更新投稿/归档/删除入口并在后端返回 403（仍允许浏览、全文搜索、复制链接与复制到个人笔记）；[dsh_notes.py](../backend/app/api/routes/dsh_notes.py) 自动排除 `KNOWLEDGE_MIRROR`，避免 `wf_search_notes` 重复查镜像或周度 `【知识吸收】` 死循环。
+- **多团队按需映射与自动/手动同步**：新增 [sync-kb-mirror.mjs](automation/sync-kb-mirror.mjs)，在 `automation.json` 配置 `kb_mirror`（支持按团队指定 `business_skills` 与 `include_generic_skills`）后，挂在 `sync-repos.mjs` 与巡检同步后按内容哈希自动增量推送，也可随时执行 `node automation/sync-kb-mirror.mjs --force` 手动同步。
+
+## 0.1.40 误报红线自动降级、PR 风险分层评审、回归题集导出与知识减法体检
+
+同时更新 WorkFollow 与 DSH 桥接（无数据库迁移；建议同步更新知识底座 `kb_check.py`、`evals/import_workfollow_cases.py` 与评审/知识维护 Skill）。
+
+- **高频误报类别红线自动降级**：`GET /api/reviews/stats` 为「已裁决 ≥ 5 条且误报率 ≥ 25%」的类别自动标出 `noise_alert`，评审台账「统计分析 → 按类别拆解」直接展示 `误报超线·已降级` 标签；后端新增内部接口 `/api/dsh/reviews/noisy-categories`，PR 监测与巡检评审前自动拉取超线类别并在提示词里强制降级（未 100% 实证破坏契约或业务规则时一律归入 `open_questions` 待确认项，禁止报缺陷）。
+- **PR 变更由大模型自主风险分层（`LIGHT` / `HIGH`）**：[pr-watcher.mjs](automation/pr-watcher.mjs) 不依赖硬编码关键词，由评审大模型在通读 diff 后先按真实业务语义判档并在 `REVIEW_JSON` 中回传 `risk_tier` / `risk_reason`——纯文案/样式/无状态 CRUD 等 **轻量快审（`LIGHT`）** 直接基于当前 diff 一轮速审完结，不翻知识库、不查兄弟应用；涉及资金/账务/权限/并发锁/状态机/批处理/SQL/跨应用契约的 **高危深审（`HIGH`）** 再按需查知识库并按兄弟仓分支表核对上下游源码，报告标签自动记录 `高危深审` 或 `轻量快审`。可在 `automation.json` 的 `pr_review.noise_policy` 按需覆写误报红线阈值。
+- **评审台账一键导出本业务回归题集**：新增 `/api/reviews/eval-dataset`，在「统计分析」页点击「导出回归题集」下载包含正例（`ADOPTED` + `HUMAN_MISSED`）和反例（`FALSE_POSITIVE` + 背景归因 `REJECTED`）的 JSON；配合知识底座 `evals/import_workfollow_cases.py` 可结合本地 Git 仓提取脱敏 diff，生成标准 `cases.jsonl` 并执行正例召回 / 反例误报评分。
+- **生产高危评审专项与分支→只读库映射实证**：[workfollow-authz.mjs](workfollow-authz.mjs) 与 [workfollow-bridge.mjs](workfollow-bridge.mjs) 为代码评审巡检放行受控只读查库工具 `wf_diag_describe_db` / `wf_diag_query_db`（仍禁止 SSH 查日志、仍受 `database_environments_by_env` 白名单与 SQL 只读护栏约束，审计/评估/吸收专用任务保持隔离）；[pr-watcher.mjs](automation/pr-watcher.mjs) 与 [patrol.mjs](automation/patrol.mjs) 按「`DEV*` 开头分支默认查 `UAT`、`SIT*` 查对应 `SIT`、`UAT` 查 `UAT`」自动向评审会话注入目标只读库环境路由，配合新版 `knowledge-code-review`（含调用方爆炸半径、SQL 三值逻辑与历史 `NULL`/配置表码值、Apollo/MQ/滚动发布兼容与 3 问自证反驳关）核验真实库表结构与小配置表码值分布。
+- **知识文档“做减法”体检与静态规则下沉提示**：`kb_check.py check` 新增非阻断 `bloat_warnings`（检出 `SKILL.md` 超 30 行/2200 字节、单篇 `business/*.md` >200 行、零代码锚点水文及 `db/migration`/`test/` 等高频追加目录锚点）；周度 `【知识评估】`（[workfollow-kb-eval.mjs](workfollow-kb-eval.mjs)）自动汇总「建议删减/瘦身文档清单（`subtraction_candidates`）」与「建议下沉为 Lint / CI / 单测的机械规范清单（`static_rule_candidates`）」。
+
 ## 0.1.39 个人/团队笔记实时检索与团队知识库定时吸收提案
 
 同时更新 WorkFollow 与 DSH 桥接（无数据库迁移；建议同步更新知识底座 `knowledge-build` Skill）。

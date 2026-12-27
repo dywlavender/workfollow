@@ -2,7 +2,10 @@ import { Extension, Mark, Node, mergeAttributes, type JSONContent } from '@tipta
 import { Node as ProseMirrorNode } from '@tiptap/pm/model'
 import { Plugin, PluginKey, type Transaction } from '@tiptap/pm/state'
 
-const blockTypes = ['paragraph', 'heading', 'blockquote', 'listItem', 'taskItem']
+const blockTypes = [
+  'paragraph', 'heading', 'blockquote', 'listItem', 'taskItem',
+  'callout', 'toggle', 'codeBlock', 'table', 'columns',
+]
 
 function newBlockId(): string {
   return globalThis.crypto?.randomUUID?.() ?? `block-${Date.now()}-${Math.random().toString(16).slice(2)}`

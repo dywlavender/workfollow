@@ -486,6 +486,87 @@
   --note-folder-teal: #1d8a86;
   --note-folder-green: #2d8a5b;
   --note-folder-pink: #c24b85;
+
+  /* Editor adaptive semantic tones (11 light-mode tones for text ink, highlight, block bg, cell bg). */
+  --editor-tone-gray: #e6e9ee;
+  --editor-tone-brown: #efe2d6;
+  --editor-tone-orange: #f8e2d2;
+  --editor-tone-amber: #f4e8bd;
+  --editor-tone-green: #d5eadc;
+  --editor-tone-teal: #d2ecec;
+  --editor-tone-blue: #dbe9f8;
+  --editor-tone-indigo: #dfe3fa;
+  --editor-tone-purple: #e9def6;
+  --editor-tone-pink: #f7dceb;
+  --editor-tone-red: #f4dce3;
+  --editor-ink-gray: #5c6470;
+  --editor-ink-brown: #8a5636;
+  --editor-ink-orange: #b8561e;
+  --editor-ink-amber: #956528;
+  --editor-ink-green: #28714c;
+  --editor-ink-teal: #1d7074;
+  --editor-ink-blue: #2d6ba9;
+  --editor-ink-indigo: #4952ad;
+  --editor-ink-purple: #754caa;
+  --editor-ink-pink: #ad3c75;
+  --editor-ink-red: #b34050;
+  --editor-highlight-default: #f2df97;
+  --editor-highlight-dark-ink: #1f242c;
+  --editor-highlight-light-ink: #f8fafc;
+
+  /* Callout semantic accents. */
+  --callout-note-bg: #eef4fc;
+  --callout-note-border: #3b6fd8;
+  --callout-note-fg: #2653b0;
+  --callout-tip-bg: #eaf6ef;
+  --callout-tip-border: #28714c;
+  --callout-tip-fg: #1f5c3d;
+  --callout-important-bg: #f3ecfc;
+  --callout-important-border: #754caa;
+  --callout-important-fg: #5e3891;
+  --callout-warning-bg: #fdf5e3;
+  --callout-warning-border: #b86e14;
+  --callout-warning-fg: #8c520a;
+  --callout-caution-bg: #fdecef;
+  --callout-caution-border: #c23d50;
+  --callout-caution-fg: #9c2b3c;
+
+  /* Code syntax highlighting tokens (GitHub Light inspired). */
+  --hl-keyword: #cf222e;
+  --hl-string: #0a3069;
+  --hl-number: #0550ae;
+  --hl-comment: #6e7781;
+  --hl-title: #8250df;
+  --hl-attr: #116329;
+  --hl-built-in: #953800;
+  --hl-meta: #0550ae;
+  --hl-literal: #0550ae;
+  --hl-symbol: #953800;
+  --hl-addition: #116329;
+  --hl-addition-bg: #dafbe1;
+  --hl-deletion: #82071e;
+  --hl-deletion-bg: #ffebe9;
+
+  /* Editor overlays: find/replace, marquee multi-select, lightbox, floating panel. */
+  --editor-find-bg: #fde68a;
+  --editor-find-current-bg: #f59e0b;
+  --editor-find-current-fg: #111827;
+  --editor-multi-bg: rgb(56 100 189 / .10);
+  --editor-multi-border: rgb(56 100 189 / .38);
+  --editor-marquee-bg: rgb(56 100 189 / .12);
+  --editor-marquee-border: rgb(56 100 189 / .55);
+  --editor-reveal-bg: rgb(56 100 189 / .14);
+  --editor-date-bg: #f1f3f7;
+  --editor-date-fg: #3b4452;
+  --editor-date-past-bg: #fdecef;
+  --editor-date-past-fg: #b34050;
+  --editor-panel-bg: rgb(255 255 255 / .97);
+  --editor-panel-border: rgb(15 23 42 / .11);
+  --editor-panel-shadow: 0 14px 36px rgb(15 23 42 / .12), 0 3px 10px rgb(15 23 42 / .06);
+  --lightbox-backdrop: rgb(12 16 24 / .84);
+  --lightbox-bar-bg: rgb(28 32 42 / .9);
+  --lightbox-bar-fg: #f3f5f8;
+  --lightbox-bar-border: rgb(255 255 255 / .14);
 }
 
 html[data-atmosphere="on"] {
@@ -557,4 +638,81 @@ html[data-atmosphere="on"] {
   --note-folder-teal: #69c9c5;
   --note-folder-green: #75cf9f;
   --note-folder-pink: #ee92be;
+
+  /* Editor adaptive semantic tones (dark mode). */
+  --editor-tone-gray: #343842;
+  --editor-tone-brown: #463529;
+  --editor-tone-orange: #4e3322;
+  --editor-tone-amber: #4a3d1c;
+  --editor-tone-green: #1f3b2c;
+  --editor-tone-teal: #1c3a3d;
+  --editor-tone-blue: #1f334d;
+  --editor-tone-indigo: #2b2f52;
+  --editor-tone-purple: #382c4d;
+  --editor-tone-pink: #4a293c;
+  --editor-tone-red: #482e39;
+  --editor-ink-gray: #b9bec9;
+  --editor-ink-brown: #d8ab8e;
+  --editor-ink-orange: #f2aa7a;
+  --editor-ink-amber: #e8c381;
+  --editor-ink-green: #9bd5b2;
+  --editor-ink-teal: #8cd6d8;
+  --editor-ink-blue: #a3c8f4;
+  --editor-ink-indigo: #b0b8f8;
+  --editor-ink-purple: #d4b8f7;
+  --editor-ink-pink: #f2a8ce;
+  --editor-ink-red: #f2a2af;
+  --editor-highlight-default: #5b491c;
+  --editor-highlight-dark-ink: #1b1f27;
+  --editor-highlight-light-ink: #f3f5f8;
+
+  /* Callout semantic accents (dark mode). */
+  --callout-note-bg: #1d2a40;
+  --callout-note-border: #6b9eff;
+  --callout-note-fg: #a3c8f4;
+  --callout-tip-bg: #1b3127;
+  --callout-tip-border: #69d3a3;
+  --callout-tip-fg: #9bd5b2;
+  --callout-important-bg: #2e2440;
+  --callout-important-border: #be97f7;
+  --callout-important-fg: #d4b8f7;
+  --callout-warning-bg: #3b2f19;
+  --callout-warning-border: #f0b95b;
+  --callout-warning-fg: #f2ca7e;
+  --callout-caution-bg: #3d222a;
+  --callout-caution-border: #f08b98;
+  --callout-caution-fg: #f5adb7;
+
+  /* Code syntax highlighting tokens (GitHub Dark inspired). */
+  --hl-keyword: #ff7b72;
+  --hl-string: #a5d6ff;
+  --hl-number: #79c0ff;
+  --hl-comment: #8b949e;
+  --hl-title: #d2a8ff;
+  --hl-attr: #7ee787;
+  --hl-built-in: #ffa657;
+  --hl-meta: #79c0ff;
+  --hl-literal: #79c0ff;
+  --hl-symbol: #ffa657;
+  --hl-addition: #aff5b4;
+  --hl-addition-bg: #033a16;
+  --hl-deletion: #ffdcd7;
+  --hl-deletion-bg: #67060c;
+
+  /* Editor overlays (dark mode). */
+  --editor-find-bg: #614d1a;
+  --editor-find-current-bg: #d97706;
+  --editor-find-current-fg: #ffffff;
+  --editor-multi-bg: rgb(160 188 255 / .14);
+  --editor-multi-border: rgb(160 188 255 / .42);
+  --editor-marquee-bg: rgb(160 188 255 / .16);
+  --editor-marquee-border: rgb(160 188 255 / .62);
+  --editor-reveal-bg: rgb(160 188 255 / .18);
+  --editor-date-bg: #272c38;
+  --editor-date-fg: #cbd2df;
+  --editor-date-past-bg: #45242d;
+  --editor-date-past-fg: #f2a2af;
+  --editor-panel-bg: rgb(38 42 51 / .97);
+  --editor-panel-border: rgb(255 255 255 / .14);
+  --editor-panel-shadow: 0 18px 44px rgb(0 0 0 / .48), 0 4px 12px rgb(0 0 0 / .28);
 }

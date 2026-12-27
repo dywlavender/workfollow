@@ -68,6 +68,8 @@ const pageSizeOptions = [10, 20, 50, 100]
 const tab = ref<'runs' | 'issues' | 'analytics'>('runs')
 const runsView = ref<'grouped' | 'flat'>(savedPrefs.runsView === 'flat' ? 'flat' : 'grouped')
 const pendingOnly = ref(true)
+const mineOnly = ref(false)
+const nudgingTopicId = ref('')
 const expandedTopics = ref<Record<string, boolean>>({})
 const stats = ref<Stats>()
 const reviewList = shallowRef<ReviewList>()
@@ -235,7 +237,7 @@ function toggleTopicRounds(topicId: string) {
 }
 
 async function fetchReviewPage(pageNumber: number) {
-  const params = { ...filters, page: pageNumber, size: pageSize.value }
+  const params = { ...filters, mine_only: mineOnly.value, page: pageNumber, size: pageSize.value }
   const pagination = { page: params.page, pageSize: params.size }
   if (tab.value === 'issues') {
     return { ...await ledger.issues({ ...params, ...query }), ...pagination, mode: 'issues' as const }
@@ -243,6 +245,25 @@ async function fetchReviewPage(pageNumber: number) {
   const runParams = { ...params, pending_only: pendingOnly.value }
   if (runsView.value === 'grouped') return { ...await ledger.topics(runParams), ...pagination, mode: 'topics' as const }
   return { ...await ledger.runs(runParams), ...pagination, mode: 'runs' as const }
+}
+
+function canNudgeTeam(teamId: string): boolean {
+  return Boolean(stats.value?.nudgeable_team_ids?.includes(teamId))
+}
+
+async function nudgeTopic(topicId: string, title: string) {
+  if (nudgingTopicId.value) return
+  nudgingTopicId.value = topicId
+  try {
+    const res = await ledger.nudgeTopic(topicId)
+    const names = res.notified_users.join('、')
+    message.success(`已提醒 ${names} 处理「${title}」的 ${res.pending_count} 个待处理问题`)
+  } catch (err: any) {
+    const detailMsg = err?.response?.data?.detail
+    message.warning(typeof detailMsg === 'string' && detailMsg ? detailMsg : '发送催办失败，请稍后重试')
+  } finally {
+    nudgingTopicId.value = ''
+  }
 }
 
 type ReviewList = Awaited<ReturnType<typeof fetchReviewPage>>
@@ -322,14 +343,17 @@ function applyRouteQuery() {
   const topicId = singleQuery(route.query.topic_id)
   const branchVal = singleQuery(route.query.branch)
   const itemKind = singleQuery(route.query.item_kind)
+  const mineVal = singleQuery(route.query.mine)
   const hasAny = Boolean(
-    nextTab || teamId || reviewType || daysRaw || qVal || hasStatus || categoryVal || topicId || branchVal || itemKind,
+    nextTab || teamId || reviewType || daysRaw || qVal || hasStatus || categoryVal || topicId || branchVal || itemKind || mineVal,
   )
   if (!hasAny) return
 
   syncingRoute = true
   try {
     if (teamId || topicId) pendingSavedTeamId = null
+    if (mineVal === '1' || mineVal === 'true') mineOnly.value = true
+    else if (mineVal === '0' || mineVal === 'false') mineOnly.value = false
     filters.team_id = teamId
     filters.review_type = reviewType === 'CODE' || reviewType === 'DESIGN' ? reviewType : ''
     if (daysRaw && [0, 7, 30, 90].includes(Number(daysRaw))) {
@@ -372,6 +396,7 @@ const filterRouteKey = computed(() =>
     singleQuery(route.query.topic_id),
     singleQuery(route.query.branch),
     singleQuery(route.query.item_kind),
+    singleQuery(route.query.mine),
   ]),
 )
 
@@ -398,7 +423,7 @@ watch(
   },
 )
 watch(
-  [filters, tab, runsView, pendingOnly, query, pageSize],
+  [filters, tab, runsView, pendingOnly, mineOnly, query, pageSize],
   () => {
     removedReviewOffset.value = undefined
     void refresh(1)
@@ -754,8 +779,16 @@ async function publishConventionsToTeam() {
   }
 }
 
+function combineProblemText(i: Issue): string {
+  const parts = [i.mechanism_text?.trim(), i.impact_text?.trim()].filter(Boolean) as string[]
+  if (!parts.length) return ''
+  if (parts.length === 1) return parts[0]
+  const first = parts[0]
+  const sep = /[。！？；.!?;]$/.test(first) ? '' : '；'
+  return `${first}${sep}${parts[1]}`
+}
 function hasCoreSummary(i: Issue): boolean {
-  return Boolean(i.mechanism_text?.trim() || i.impact_text?.trim() || i.suggestion_text?.trim())
+  return Boolean(combineProblemText(i) || i.suggestion_text?.trim())
 }
 function shouldCollapseTrigger(i: Issue): boolean {
   const trigger = i.trigger_text?.trim() ?? ''
@@ -947,6 +980,32 @@ function clearBranch() {
   query.branch = ''
 }
 
+const exportingEval = ref(false)
+async function exportEvalDataset() {
+  if (exportingEval.value) return
+  exportingEval.value = true
+  try {
+    const data = await ledger.evalDataset({ ...filters })
+    if (!data.positive_count && !data.negative_count) {
+      message.warning('当前筛选范围内暂无可导出的已裁决正例或反例')
+      return
+    }
+    const day = new Date().toISOString().slice(0, 10).replaceAll('-', '')
+    const a = document.createElement('a')
+    a.href = URL.createObjectURL(
+      new Blob([JSON.stringify(data, null, 2) + '\n'], { type: 'application/json;charset=utf-8' }),
+    )
+    a.download = `review-eval-dataset-${day}.json`
+    a.click()
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000)
+    message.success(`已导出回归题集：正例 ${data.positive_count} 题，反例 ${data.negative_count} 题`)
+  } catch {
+    message.error('导出回归题集失败，请重试')
+  } finally {
+    exportingEval.value = false
+  }
+}
+
 function exportStats(s: Stats) {
   const rows = [
     [
@@ -1004,41 +1063,15 @@ function exportStats(s: Stats) {
 
 <template>
   <main class="ledger">
-    <header class="ledger-header">
-      <h1>评审台账</h1>
-      <nav class="review-tabs" aria-label="评审视图">
-        <button type="button" :aria-pressed="tab === 'runs'" @click="switchTab('runs')">评审记录</button>
-        <button type="button" :aria-pressed="tab === 'issues'" @click="switchTab('issues')">
-          待处理问题 <span v-if="stats?.pending" class="tab-count">{{ stats.pending }}</span>
-        </button>
-        <button type="button" :aria-pressed="tab === 'analytics'" @click="switchTab('analytics')">统计分析</button>
-      </nav>
-      <div class="row header-actions">
-        <NButton
-          quaternary circle size="small"
-          :loading="loading"
-          title="刷新评审数据"
-          aria-label="刷新评审数据"
-          @click="manualRefresh"
-        >
-          <template #icon><IconRefresh :size="17" /></template>
-        </NButton>
-        <NButton quaternary size="small" :disabled="!stats || loading || !!error" @click="stats && exportStats(stats)">
-          导出
-        </NButton>
-      </div>
-    </header>
-
-    <div v-if="error" class="alert" role="alert">{{ error }} <NButton size="small" @click="refresh()">重试</NButton></div>
-
-    <template v-else-if="stats">
-      <div class="filter-strip">
+    <header class="row header">
+      <div class="row header-left">
+        <h1>评审台账</h1>
         <div class="row scope-filters">
           <NSelect
             v-model:value="filters.team_id"
             size="small"
             aria-label="团队"
-            :options="choices({ '': '全部团队', ...stats.teams })"
+            :options="choices({ '': '全部团队', ...stats?.teams })"
           />
           <NSelect
             v-model:value="filters.review_type"
@@ -1048,49 +1081,133 @@ function exportStats(s: Stats) {
           />
           <NSelect v-model:value="filters.days" size="small" aria-label="时间范围" :options="dates" />
         </div>
-        <div v-if="tab !== 'analytics'" class="row list-filters">
-          <template v-if="tab === 'runs'">
-            <div class="view-toggle" role="group" aria-label="处理状态">
-              <button type="button" :aria-pressed="!pendingOnly" @click="showRuns(false)">全部</button>
-              <button type="button" :aria-pressed="pendingOnly" @click="showRuns(true)">仅待处理</button>
-            </div>
-            <div class="view-toggle" role="group" aria-label="记录视图">
-              <button type="button" :aria-pressed="runsView === 'grouped'" @click="runsView = 'grouped'">按分支</button>
-              <button type="button" :aria-pressed="runsView === 'flat'" @click="runsView = 'flat'">全轮次</button>
-            </div>
-          </template>
-          <template v-else>
-            <NSelect v-model:value="query.status" size="small" aria-label="问题状态" :options="choices({ '': '全部状态', ...statuses })" />
-            <NSelect v-model:value="query.item_kind" size="small" aria-label="问题类型" :options="choices(kinds)" />
-            <NSelect v-model:value="query.category" size="small" aria-label="问题类别" :options="categoryOptions" />
-            <NButton v-if="query.topic_id" text size="small" @click="clearTopic">{{ topicName || '当前分支' }} ×</NButton>
-            <NButton v-if="query.branch" text size="small" @click="clearBranch">{{ query.branch }} ×</NButton>
-          </template>
-        </div>
-        <NInput
-          v-model:value="searchInput"
+      </div>
+      <div class="row header-actions">
+        <NButton size="small" :loading="loading" title="刷新评审数据" @click="manualRefresh">
+          <template #icon><IconRefresh :size="15" /></template>
+          刷新
+        </NButton>
+        <NButton
+          v-if="tab === 'analytics'"
           size="small"
-          clearable
-          class="search-input"
-          aria-label="搜索评审"
-          placeholder="搜主题、开发人或问题"
+          :loading="exportingEval"
+          :disabled="!stats || loading || !!error"
+          title="导出已裁决正例（已采纳/漏检）与反例（误报/背景约定）用于离线回归评测"
+          @click="exportEvalDataset"
         >
-          <template #prefix><IconSearch :size="15" /></template>
-        </NInput>
+          导出回归题集
+        </NButton>
+        <NButton size="small" :disabled="!stats || loading || !!error" @click="stats && exportStats(stats)">
+          导出
+        </NButton>
+      </div>
+    </header>
+
+    <div v-if="error" class="alert" role="alert">{{ error }} <NButton size="small" @click="refresh()">重试</NButton></div>
+
+    <template v-else-if="stats">
+      <div class="summary-bar">
+        <button
+          type="button"
+          class="metric metric--action"
+          :class="{ 'is-warn': stats.pending_topics > 0 }"
+          title="点击查看待处理评审"
+          @click="showRuns(true)"
+        >
+          <span class="metric-label">
+            <span v-if="stats.pending_topics > 0" class="status-dot" aria-hidden="true"></span>
+            待处理评审
+          </span>
+          <strong class="metric-val" :class="{ warn: stats.pending_topics > 0 }">
+            {{ stats.pending_topics }} <span>个主题</span>
+          </strong>
+          <small>
+            待处理 {{ stats.pending }} 个问题<template v-if="stats.my_pending">（含我的 {{ stats.my_pending }}）</template>
+          </small>
+        </button>
+        <div class="metric">
+          <span class="metric-label">评审次数</span>
+          <strong class="metric-val">{{ stats.runs }} <span>次</span></strong>
+          <small>{{ stats.topics }} 个主题</small>
+        </div>
+        <div class="metric" :title="`有效采纳率（含自动追踪已修）；全量采纳率 ${pct(stats.all_rate)}`">
+          <span class="metric-label">有效采纳率</span>
+          <strong class="metric-val accent">{{ pct(stats.effective_rate) }}</strong>
+          <small>已采纳 {{ stats.adopted_total }} / {{ stats.decided_total }}</small>
+        </div>
+        <div class="metric" :title="`复核覆盖率 ${pct(stats.coverage)}`">
+          <span class="metric-label">误报率</span>
+          <strong class="metric-val">{{ pct(stats.false_rate) }}</strong>
+          <small>复核覆盖 {{ pct(stats.coverage) }}</small>
+        </div>
       </div>
 
-      <section class="ledger-content" :aria-busy="loading">
+      <section class="panel" :aria-busy="loading">
+        <div class="row toolbar">
+          <div class="tabs" role="tablist" aria-label="评审视图">
+            <NButton size="small" :type="tab === 'runs' ? 'primary' : 'default'" @click="switchTab('runs')">
+              评审记录
+            </NButton>
+            <NButton size="small" :type="tab === 'issues' ? 'primary' : 'default'" @click="switchTab('issues')">
+              待处理问题
+              <span v-if="stats.pending" class="badge">{{ stats.pending }}</span>
+            </NButton>
+            <NButton size="small" :type="tab === 'analytics' ? 'primary' : 'default'" @click="switchTab('analytics')">
+              统计分析
+            </NButton>
+          </div>
+          <div v-if="tab !== 'analytics'" class="row subfilters">
+            <button
+              type="button"
+              class="mine-toggle"
+              :aria-pressed="mineOnly"
+              title="只显示与我相关的评审和问题"
+              @click="mineOnly = !mineOnly"
+            >
+              只看我的
+              <span v-if="stats.my_pending" class="mine-toggle-count">{{ stats.my_pending }}</span>
+            </button>
+            <template v-if="tab === 'runs'">
+              <div class="segmented" role="group" aria-label="处理状态">
+                <button type="button" :aria-pressed="!pendingOnly" @click="showRuns(false)">全部</button>
+                <button type="button" :aria-pressed="pendingOnly" @click="showRuns(true)">仅待处理</button>
+              </div>
+              <div class="segmented" role="group" aria-label="记录视图">
+                <button type="button" :aria-pressed="runsView === 'grouped'" @click="runsView = 'grouped'">按分支</button>
+                <button type="button" :aria-pressed="runsView === 'flat'" @click="runsView = 'flat'">全轮次</button>
+              </div>
+            </template>
+            <template v-else>
+              <NSelect v-model:value="query.status" size="small" aria-label="问题状态" :options="choices({ '': '全部状态', ...statuses })" />
+              <NSelect v-model:value="query.item_kind" size="small" aria-label="问题类型" :options="choices(kinds)" />
+              <NSelect v-model:value="query.category" size="small" aria-label="问题类别" :options="categoryOptions" />
+              <NButton v-if="query.topic_id" size="small" @click="clearTopic">{{ topicName || '当前分支' }} ×</NButton>
+              <NButton v-if="query.branch" size="small" @click="clearBranch">分支：{{ query.branch }} ×</NButton>
+            </template>
+            <NInput
+              v-model:value="searchInput"
+              size="small"
+              clearable
+              class="search-input"
+              aria-label="搜索评审"
+              placeholder="搜故事号 / 开发人"
+            >
+              <template #prefix><IconSearch :size="14" /></template>
+            </NInput>
+          </div>
+        </div>
+
         <template v-if="tab === 'runs'">
           <div class="scroll">
             <table v-if="runsView === 'grouped'" class="review-table">
               <thead>
                 <tr>
-                  <th class="time-column">时间</th>
-                  <th class="theme-column">主题</th>
-                  <th class="author-column">开发</th>
+                  <th class="time-column">最新评审</th>
+                  <th class="team-column">团队 / 类型</th>
+                  <th class="theme-column">评审主题</th>
+                  <th class="author-column">责任开发</th>
                   <th class="round-column">轮次</th>
-                  <th class="status-column">状态</th>
-                  <th class="row-cue"></th>
+                  <th class="status-column">当前状态</th>
                 </tr>
               </thead>
               <tbody>
@@ -1101,13 +1218,14 @@ function exportStats(s: Stats) {
                         {{ reviewTimestamp(t.latest_created_at).short }}
                       </time>
                     </td>
-                    <td>
+                    <td class="team-column muted">
+                      {{ stats.teams[t.team_id] }} · {{ t.review_type === 'CODE' ? '代码' : '设计' }}
+                    </td>
+                    <td class="theme-column">
                       <div class="topic-cell">
+                        <span v-if="t.is_mine" class="mine-tag" title="涉及你的代码提交">我</span>
                         <NButton text class="topic-link" :title="t.title" @click.stop="open(t.latest_run_id)">{{ t.title }}</NButton>
-                        <span class="topic-context" :title="t.branch || undefined">
-                          {{ stats.teams[t.team_id] }} · {{ t.review_type === 'CODE' ? '代码' : '设计' }}
-                          <template v-if="showBranchTag(t.title, t.branch)"> · {{ t.branch }}</template>
-                        </span>
+                        <span v-if="showBranchTag(t.title, t.branch)" class="pill" :title="t.branch || undefined">{{ t.branch }}</span>
                       </div>
                     </td>
                     <td class="author-column" :title="t.authors?.join('、') || ''">{{ formatAuthors(t.authors) }}</td>
@@ -1115,6 +1233,7 @@ function exportStats(s: Stats) {
                       <NButton
                         v-if="t.rounds.length > 1"
                         text
+                        type="primary"
                         :aria-expanded="!!expandedTopics[t.topic_id]"
                         :aria-label="`${expandedTopics[t.topic_id] ? '收起' : '展开'} ${t.title} 的轮次`"
                         @click.stop="toggleTopicRounds(t.topic_id)"
@@ -1122,19 +1241,30 @@ function exportStats(s: Stats) {
                         {{ t.round_count }} 轮
                         <IconChevronRight :size="13" class="round-chevron" :class="{ 'is-open': expandedTopics[t.topic_id] }" aria-hidden="true" />
                       </NButton>
-                      <span v-else>#{{ t.latest_round_no }}</span>
+                      <span v-else class="muted">#{{ t.latest_round_no }}</span>
                     </td>
                     <td class="status-column">
                       <div class="review-status">
                         <template v-if="t.pending">
-                          <span class="status-pending"><span class="status-dot" aria-hidden="true"></span>{{ t.pending }} 待处理</span>
+                          <span class="pill pill-warn">{{ t.pending }} 待处理</span>
                           <small v-if="processedSummary(t)" class="progress-detail">{{ processedSummary(t) }}</small>
+                          <NButton
+                            v-if="canNudgeTeam(t.team_id)"
+                            text
+                            size="tiny"
+                            class="nudge-btn"
+                            :loading="nudgingTopicId === t.topic_id"
+                            title="点名给责任开发发送个人提醒"
+                            @click.stop="nudgeTopic(t.topic_id, t.title)"
+                          >催一下</NButton>
                         </template>
-                        <span v-else-if="t.all_total > 0" class="status-done"><IconCheck :size="14" aria-hidden="true" />已闭环</span>
+                        <span v-else-if="t.all_total > 0" class="pill pill-ok">
+                          <IconCheck :size="13" aria-hidden="true" />
+                          已闭环
+                        </span>
                         <span v-else class="muted">无问题</span>
                       </div>
                     </td>
-                    <td class="row-cue"><IconChevronRight :size="16" aria-hidden="true" /></td>
                   </tr>
                   <tr
                     v-for="r in expandedTopics[t.topic_id] ? t.rounds : []"
@@ -1147,16 +1277,17 @@ function exportStats(s: Stats) {
                         {{ reviewTimestamp(r.created_at).short }}
                       </time>
                     </td>
-                    <td colspan="2">
+                    <td class="muted">第 {{ r.round_no }} 轮</td>
+                    <td class="theme-column">
                       <div class="round-summary">
-                        <span>第 {{ r.round_no }} 轮</span>
-                        <span v-if="showBranchTag(t.title, r.branch) && r.branch !== t.branch" class="muted">{{ r.branch }}</span>
+                        <span v-if="showBranchTag(t.title, r.branch) && r.branch !== t.branch" class="pill">{{ r.branch }}</span>
                         <span v-if="r.summary" class="subrow-summary" :title="r.summary">{{ r.summary }}</span>
                       </div>
                     </td>
+                    <td class="author-column muted" :title="r.authors?.join('、') || ''">{{ formatAuthors(r.authors) }}</td>
                     <td class="round-column muted" :title="runIssueSummary(r)">{{ runIssueSummary(r, true) }}</td>
-                    <td colspan="2" class="round-action">
-                      <NButton text type="primary" :aria-label="`查看 ${t.title} 第 ${r.round_no} 轮`" @click.stop="open(r.id)">查看该轮 ›</NButton>
+                    <td class="status-column">
+                      <NButton text type="primary" :aria-label="`查看 ${t.title} 第 ${r.round_no} 轮`" @click.stop="open(r.id)">查看该轮</NButton>
                     </td>
                   </tr>
                 </template>
@@ -1166,12 +1297,12 @@ function exportStats(s: Stats) {
               <thead>
                 <tr>
                   <th class="time-column">时间</th>
-                  <th class="theme-column">主题</th>
-                  <th class="author-column">开发</th>
+                  <th class="team-column">团队 / 类型</th>
+                  <th class="theme-column">评审主题</th>
+                  <th class="author-column">责任开发</th>
                   <th class="round-column">轮次</th>
                   <th class="summary-column">本轮问题</th>
-                  <th class="status-column">状态</th>
-                  <th class="row-cue"></th>
+                  <th class="status-column">当前状态</th>
                 </tr>
               </thead>
               <tbody>
@@ -1181,36 +1312,39 @@ function exportStats(s: Stats) {
                       {{ reviewTimestamp(r.created_at).short }}
                     </time>
                   </td>
-                  <td>
+                  <td class="team-column muted">
+                    {{ stats.teams[r.team_id] }} · {{ r.review_type === 'CODE' ? '代码' : '设计' }}
+                  </td>
+                  <td class="theme-column">
                     <div class="topic-cell">
+                      <span v-if="r.is_mine" class="mine-tag" title="涉及你的代码提交">我</span>
                       <NButton text class="topic-link" :title="r.title" @click.stop="open(r.id)">{{ r.title }}</NButton>
-                      <span class="topic-context" :title="r.branch || undefined">
-                        {{ stats.teams[r.team_id] }} · {{ r.review_type === 'CODE' ? '代码' : '设计' }}
-                        <template v-if="showBranchTag(r.title, r.branch)"> · {{ r.branch }}</template>
-                      </span>
+                      <span v-if="showBranchTag(r.title, r.branch)" class="pill" :title="r.branch || undefined">{{ r.branch }}</span>
                     </div>
                   </td>
                   <td class="author-column" :title="r.authors?.join('、') || ''">{{ formatAuthors(r.authors) }}</td>
-                  <td class="round-column">#{{ r.round_no }}</td>
+                  <td class="round-column muted">#{{ r.round_no }}</td>
                   <td class="summary-column muted" :title="runIssueSummary(r)">{{ runIssueSummary(r) }}</td>
                   <td class="status-column">
                     <div class="review-status">
                       <template v-if="r.pending">
-                        <span class="status-pending"><span class="status-dot" aria-hidden="true"></span>{{ r.pending }} 待处理</span>
+                        <span class="pill pill-warn">{{ r.pending }} 待处理</span>
                         <small v-if="processedSummary(r)" class="progress-detail">{{ processedSummary(r) }}</small>
                       </template>
-                      <span v-else-if="r.all_total > 0" class="status-done"><IconCheck :size="14" aria-hidden="true" />已闭环</span>
+                      <span v-else-if="r.all_total > 0" class="pill pill-ok">
+                        <IconCheck :size="13" aria-hidden="true" />
+                        已闭环
+                      </span>
                       <span v-else class="muted">无问题</span>
                     </div>
                   </td>
-                  <td class="row-cue"><IconChevronRight :size="16" aria-hidden="true" /></td>
                 </tr>
               </tbody>
             </table>
           </div>
           <p v-if="!total" class="empty">{{ loading ? '加载中…' : pendingOnly ? '当前范围没有待处理评审' : '当前范围暂无评审记录' }}</p>
           <div v-else class="pager-bar">
-            <span class="pager-summary">共 {{ total }} {{ runsView === 'grouped' ? '个主题' : '轮' }}，第 {{ rangeStart }}–{{ rangeEnd }} 条</span>
+            <span class="pager-summary">共 {{ total }} {{ runsView === 'grouped' ? '个主题' : '轮' }}，当前第 {{ rangeStart }}–{{ rangeEnd }} 条</span>
             <NPagination
               :page="page"
               v-model:page-size="pageSize"
@@ -1226,7 +1360,7 @@ function exportStats(s: Stats) {
 
         <template v-else-if="tab === 'issues'">
           <div class="scroll">
-            <table>
+            <table class="issues-table">
               <thead>
                 <tr>
                   <th>团队 / 主题</th>
@@ -1244,6 +1378,7 @@ function exportStats(s: Stats) {
                   <td class="author-column" :title="i.author_email || i.author_name || ''">{{ i.author_name || '—' }}</td>
                   <td class="issue-title">
                     <div class="issue-table-title">
+                      <span v-if="i.is_mine" class="mine-tag" title="责任开发为当前账号">我</span>
                       <span class="sev-badge" :class="`sev-${i.severity.toLowerCase()}`">{{ i.severity }}</span>
                       <span>{{ i.title }}</span>
                     </div>
@@ -1255,15 +1390,13 @@ function exportStats(s: Stats) {
                   <td>{{ i.seen_rounds }}</td>
                   <td>
                     <span
-                      class="issue-status"
+                      class="pill"
                       :class="{
-                        'status-done': i.status === 'ADOPTED' || i.status === 'AUTO_FIXED',
-                        'status-pending': i.status === 'PENDING',
+                        'pill-ok': i.status === 'ADOPTED' || i.status === 'AUTO_FIXED',
+                        'pill-danger': i.status === 'FALSE_POSITIVE',
+                        'pill-warn': i.status === 'PENDING',
                       }"
-                    >
-                      <span v-if="i.status === 'PENDING'" class="status-dot" aria-hidden="true"></span>
-                      {{ statuses[i.status] }}
-                    </span>
+                    >{{ statuses[i.status] }}</span>
                   </td>
                   <td>
                     <div class="issue-row-actions">
@@ -1275,7 +1408,7 @@ function exportStats(s: Stats) {
                         :disabled="busy && savingIssueId !== i.id"
                         @click="save(i, 'ADOPTED', null, true)"
                       >采纳</NButton>
-                      <NButton text :aria-label="`查看 ${i.title} 的详情`" @click="open(i.last_seen_run_id, i.item_kind, i.id)">详情</NButton>
+                      <NButton text type="primary" :aria-label="`查看 ${i.title} 的详情`" @click="open(i.last_seen_run_id, i.item_kind, i.id)">详情</NButton>
                     </div>
                   </td>
                 </tr>
@@ -1299,49 +1432,25 @@ function exportStats(s: Stats) {
         </template>
 
         <template v-else>
-          <div class="section-heading">
-            <h2>统计概览</h2>
+          <div class="analytics-meta">
+            <span>全量采纳率：<b>{{ pct(stats.all_rate) }}</b></span>
+            <span>复核覆盖率：<b>{{ pct(stats.coverage) }}</b></span>
+            <span>待确认闭环：<b>{{ stats.closed }} / {{ stats.questions }}</b>（{{ pct(stats.question_rate) }}）</span>
+            <span>人工补充漏检：<b>{{ stats.missed }} 条</b></span>
             <NTooltip>
               <template #trigger>
-                <button type="button" class="info-trigger" aria-label="统计口径">
-                  <IconHelpCircle :size="16" aria-hidden="true" />
+                <button type="button" class="info-trigger" aria-label="统计口径说明">
+                  <IconHelpCircle :size="15" aria-hidden="true" />
                 </button>
               </template>
-              采纳含自动修复。问题在统计范围内去重。趋势虚线表示中间周暂无裁决数据。
+              采纳含代码自动追踪已修，所有汇总按主题去重后统计；趋势虚线表示中间周暂无裁决数据。
             </NTooltip>
-          </div>
-          <dl class="analytics-metrics">
-            <div>
-              <dt>待处理主题</dt>
-              <dd>{{ stats.pending_topics }} <span>个</span></dd>
-              <small>{{ stats.pending }} 个待处理问题</small>
-            </div>
-            <div>
-              <dt>评审次数</dt>
-              <dd>{{ stats.runs }} <span>次</span></dd>
-              <small>{{ stats.topics }} 个主题</small>
-            </div>
-            <div>
-              <dt>有效采纳率</dt>
-              <dd>{{ pct(stats.effective_rate) }}</dd>
-              <small>已采纳 {{ stats.adopted_total }} / {{ stats.decided_total }}</small>
-            </div>
-            <div>
-              <dt>误报率</dt>
-              <dd>{{ pct(stats.false_rate) }}</dd>
-              <small>复核覆盖 {{ pct(stats.coverage) }}</small>
-            </div>
-          </dl>
-          <div class="analytics-meta">
-            <span>全量采纳率 <b>{{ pct(stats.all_rate) }}</b></span>
-            <span>待确认闭环 <b>{{ stats.closed }} / {{ stats.questions }}</b>（{{ pct(stats.question_rate) }}）</span>
-            <span>人工补充漏检 <b>{{ stats.missed }}</b> 条</span>
           </div>
 
           <div class="charts">
-            <section class="analysis-section">
-              <div class="section-heading">
-                <h2>每周趋势</h2>
+            <section class="subcard">
+              <div class="subcard-head">
+                <b>每周趋势</b>
                 <span class="legend"><span class="accent">● 采纳率</span><span class="danger">● 误报率</span></span>
               </div>
               <div ref="trendPlot" class="plot">
@@ -1375,65 +1484,74 @@ function exportStats(s: Stats) {
               </div>
             </section>
 
-            <section class="analysis-section">
-              <div class="section-heading"><h2>按类别拆解</h2></div>
-              <div class="scroll">
-                <table class="analysis-table">
-                  <thead>
-                    <tr>
-                      <th>类别</th>
-                      <th>问题</th>
-                      <th>待处理</th>
-                      <th>采纳率</th>
-                      <th>误报率</th>
-                      <th class="row-cue"></th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    <tr
-                      v-for="c in stats.categories"
-                      :key="c.label"
-                      class="review-row"
-                      @click="drilldownCategory(c)"
-                    >
-                      <td>
+            <section class="subcard scroll">
+              <div class="subcard-head">
+                <b>按类别拆解</b>
+                <small class="muted">点击行查看对应问题</small>
+              </div>
+              <table class="analysis-table">
+                <thead>
+                  <tr>
+                    <th>类别</th>
+                    <th>问题</th>
+                    <th>待处理</th>
+                    <th>采纳率</th>
+                    <th>误报率</th>
+                    <th class="row-cue"></th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr
+                    v-for="c in stats.categories"
+                    :key="c.label"
+                    class="review-row"
+                    @click="drilldownCategory(c)"
+                  >
+                    <td>
+                      <span class="category-name-cell">
                         <button
                           type="button"
                           class="category-link"
                           :aria-label="`查看 ${c.label} 类别问题`"
                           @click.stop="drilldownCategory(c)"
                         >{{ c.label }}</button>
-                      </td>
-                      <td>{{ c.all_total }}</td>
-                      <td>{{ c.pending }}</td>
-                      <td v-for="rate in series" :key="rate">
-                        <span class="rate-cell">
-                          <span v-if="c[rate] != null" class="rate-track" aria-hidden="true">
-                            <span :class="rate === 'effective_rate' ? 'rate-adopted' : 'rate-false'" :style="{ width: pct(c[rate]) }"></span>
-                          </span>
-                          <span>{{ pct(c[rate]) }}</span>
+                        <NTooltip v-if="c.noise_alert">
+                          <template #trigger>
+                            <span class="noise-alert-pill" @click.stop>误报超线·已降级</span>
+                          </template>
+                          已裁决 ≥ {{ stats.noise_policy?.min_decided ?? 5 }} 条且误报率 ≥ {{ Math.round((stats.noise_policy?.fp_threshold ?? 0.25) * 100) }}%：自动评审将把该类未 100% 实证问题降级为待确认项。
+                        </NTooltip>
+                      </span>
+                    </td>
+                    <td>{{ c.all_total }}</td>
+                    <td>{{ c.pending }}</td>
+                    <td v-for="rate in series" :key="rate">
+                      <span class="rate-cell">
+                        <span v-if="c[rate] != null" class="rate-track" aria-hidden="true">
+                          <span :class="rate === 'effective_rate' ? 'rate-adopted' : 'rate-false'" :style="{ width: pct(c[rate]) }"></span>
                         </span>
-                      </td>
-                      <td class="row-cue"><IconChevronRight :size="15" aria-hidden="true" /></td>
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
+                        <span>{{ pct(c[rate]) }}</span>
+                      </span>
+                    </td>
+                    <td class="row-cue"><IconChevronRight :size="15" aria-hidden="true" /></td>
+                  </tr>
+                </tbody>
+              </table>
               <p v-if="!stats.categories.length" class="empty">暂无问题</p>
             </section>
           </div>
 
-          <section v-if="conventions" class="conventions-section">
+          <section v-if="conventions" class="subcard conventions-card">
             <div class="conventions-head">
-              <div class="section-heading">
-                <h2>待沉淀规范</h2>
+              <div class="row">
+                <b>不采纳归因与待沉淀规范</b>
                 <NTooltip>
                   <template #trigger>
                     <button type="button" class="info-trigger" aria-label="待沉淀规范说明">
-                      <IconHelpCircle :size="16" aria-hidden="true" />
+                      <IconHelpCircle :size="15" aria-hidden="true" />
                     </button>
                   </template>
-                  将有代表性的项目背景、框架兜底和内部规范写入团队知识库，供后续评审参考。
+                  收集项目背景、框架兜底和内部规范类不采纳裁决，审核后写入团队知识库供后续评审参考。
                 </NTooltip>
               </div>
               <div v-if="conventions.candidates.length" class="row">
@@ -1449,6 +1567,7 @@ function exportStats(s: Stats) {
                 />
                 <NButton
                   size="small"
+                  type="primary"
                   :loading="publishingConventions"
                   :disabled="!(filters.team_id || publishTeamId)"
                   @click="publishConventionsToTeam"
@@ -1456,8 +1575,10 @@ function exportStats(s: Stats) {
               </div>
             </div>
             <div v-if="conventions.total_rejected" class="row conventions-counts">
-              <span>不采纳 / 误报 <b>{{ conventions.total_rejected }}</b></span>
-              <span v-for="reason in conventionReasons" :key="reason.label">{{ reason.label }} <b>{{ reason.count }}</b></span>
+              <span class="muted">共 {{ conventions.total_rejected }} 条不采纳/误报：</span>
+              <span v-for="reason in conventionReasons" :key="reason.label" class="pill">
+                {{ reason.label }} {{ reason.count }}
+              </span>
             </div>
             <div v-if="conventions.candidates.length" class="scroll">
               <table>
@@ -1472,7 +1593,7 @@ function exportStats(s: Stats) {
                 </thead>
                 <tbody>
                   <tr v-for="c in conventions.candidates" :key="c.id">
-                    <td>{{ c.decision_reason ? reasonShortMap[c.decision_reason] : '含备注' }}</td>
+                    <td><span class="pill">{{ c.decision_reason ? reasonShortMap[c.decision_reason] : '含备注' }}</span></td>
                     <td>{{ c.team_name }} · {{ c.topic_title }}</td>
                     <td class="issue-title">
                       <div>{{ c.title }}</div>
@@ -1484,7 +1605,7 @@ function exportStats(s: Stats) {
                 </tbody>
               </table>
             </div>
-            <p v-else class="empty">暂无可沉淀的规范</p>
+            <p v-else class="empty">暂无可沉淀的规范记录</p>
           </section>
         </template>
       </section>
@@ -1496,9 +1617,10 @@ function exportStats(s: Stats) {
       :show="!!runId"
       preset="card"
       :bordered="false"
-      :segmented="{ content: true, footer: 'soft' }"
+      :segmented="{ content: false, footer: 'soft' }"
       class="review-modal"
-      :style="{ width: 'min(880px, 92vw)' }"
+      :style="{ width: 'min(900px, 94vw)' }"
+      :header-style="{ paddingBottom: 'var(--space-2)' }"
       :content-style="{ padding: '0' }"
       aria-label="评审详情"
       @update:show="(v) => !v && open('')"
@@ -1507,9 +1629,9 @@ function exportStats(s: Stats) {
         <div v-if="detail" class="detail-hero-top">
           <div class="detail-hero-title">
             <h2>{{ detail.title }}</h2>
-            <span>{{ stats?.teams[detail.team_id] }}</span>
+            <span class="detail-team-tag">{{ stats?.teams[detail.team_id] }}</span>
             <span v-if="detail.history.length <= 1" class="detail-round-tag">#{{ detail.round_no }}</span>
-            <span v-if="showBranchTag(detail.title, detail.branch)" :title="detail.branch || undefined">{{ detail.branch }}</span>
+            <span v-if="showBranchTag(detail.title, detail.branch)" class="pill" :title="detail.branch || undefined">{{ detail.branch }}</span>
           </div>
           <div class="detail-hero-controls">
             <NSelect
@@ -1527,10 +1649,10 @@ function exportStats(s: Stats) {
               "
               @update:value="(id) => open(id, kind)"
             />
-            <NButton text type="primary" title="查看主题问题" @click="showTopic(detail)">主题问题</NButton>
+            <button type="button" class="header-link" title="查看该主题全部问题" @click="showTopic(detail)">主题问题</button>
             <RouterLink
               v-if="detail.team_note_id"
-              class="detail-report-link"
+              class="header-link"
               :to="{
                 path: '/notes',
                 query: { view: 'knowledge', knowledge: detail.team_note_id, teamId: detail.team_id },
@@ -1541,27 +1663,33 @@ function exportStats(s: Stats) {
         <span v-else>评审详情</span>
       </template>
 
+      <div v-if="detail" class="modal-subhead">
+        <p v-if="detail.authors?.length || detail.summary" class="detail-summary-line">
+          <span v-if="detail.authors?.length" class="detail-authors-chip">开发：{{ detail.authors.join('、') }}</span>
+          <span v-if="detail.summary" class="summary-text">{{ detail.summary }}</span>
+        </p>
+
+        <div class="detail-tabs">
+          <div class="modal-tabs" role="tablist" aria-label="评审问题类型">
+            <button
+              v-for="(label, key) in kinds"
+              :key="key"
+              type="button"
+              role="tab"
+              :aria-selected="key === kind"
+              :class="{ active: key === kind }"
+              @click="kind = key"
+            >{{ label }} <span>{{ detail.items.filter((i) => i.item_kind === key).length }}</span></button>
+          </div>
+          <label class="drawer-pending-toggle">
+            <NSwitch v-model:value="onlyPendingInDrawer" size="small" aria-label="仅看待处理" />
+            <span>仅看待处理</span>
+          </label>
+        </div>
+      </div>
+
       <div ref="modalBody" class="review-modal-body">
         <template v-if="detail">
-          <div class="detail-intro">
-            <div v-if="detail.authors?.length" class="detail-hero-meta">责任开发 {{ detail.authors.join('、') }}</div>
-            <p v-if="detail.summary" class="summary-text">{{ detail.summary }}</p>
-          </div>
-          <div class="detail-tabs">
-            <div class="review-tabs" role="group" aria-label="评审问题类型">
-              <button
-                v-for="(label, key) in kinds"
-                :key="key"
-                type="button"
-                :aria-pressed="key === kind"
-                @click="kind = key"
-              >{{ label }} <span class="tab-count">{{ detail.items.filter((i) => i.item_kind === key).length }}</span></button>
-            </div>
-            <div class="drawer-pending-toggle">
-              <NSwitch v-model:value="onlyPendingInDrawer" size="small" aria-label="仅看待处理" />
-              <span>仅看待处理</span>
-            </div>
-          </div>
 
           <article v-if="kind === 'HUMAN_MISSED'" class="issue-card missed-form">
             <b class="missed-form-title">补充漏检</b>
@@ -1573,7 +1701,7 @@ function exportStats(s: Stats) {
             <NInput v-model:value="draft.mechanism_text" placeholder="问题依据" />
             <NInput v-model:value="draft.suggestion_text" placeholder="修复建议" />
             <div class="missed-form-actions">
-              <NButton type="primary" :disabled="busy || !draft.title.trim() || !draft.location.trim()" @click="save()"
+              <NButton type="primary" size="small" :disabled="busy || !draft.title.trim() || !draft.location.trim()" @click="save()"
                 >提交漏检</NButton
               >
             </div>
@@ -1581,12 +1709,14 @@ function exportStats(s: Stats) {
 
           <p v-if="!filteredItems.length && !carriedPending.length" class="empty">本轮暂无{{ kinds[kind] }}</p>
 
-          <NButton
-            v-if="focusedItem && otherItems.length"
-            text size="small" type="primary" class="other-issues-toggle"
-            :aria-expanded="showOtherIssues"
-            @click="showOtherIssues = !showOtherIssues"
-          >{{ showOtherIssues ? '收起同轮其他问题' : `查看同轮其他 ${otherItems.length} 条问题` }}</NButton>
+          <div v-if="focusedItem && otherItems.length" class="other-issues-toggle">
+            <NButton
+              size="small"
+              secondary
+              :aria-expanded="showOtherIssues"
+              @click="showOtherIssues = !showOtherIssues"
+            >{{ showOtherIssues ? `收起同轮其他 ${otherItems.length} 条问题 ▴` : `展开查看同轮其他 ${otherItems.length} 条问题 ▾` }}</NButton>
+          </div>
 
           <section
             v-for="group in drawerGroups"
@@ -1594,16 +1724,18 @@ function exportStats(s: Stats) {
             class="drawer-issue-section"
             :class="`drawer-issue-section--${group.key}`"
           >
-            <div v-if="group.key === 'carried'" class="section-heading carried-head">
-              <h3>前序轮次遗留（{{ group.items.length }}）</h3>
-              <NTooltip>
-                <template #trigger>
-                  <button type="button" class="info-trigger" aria-label="前序遗留说明">
-                    <IconHelpCircle :size="15" aria-hidden="true" />
-                  </button>
-                </template>
-                这些问题在前序轮次发现，尚待裁决。可在这里一起处理。
-              </NTooltip>
+            <div v-if="group.key === 'carried'" class="carried-head">
+              <div class="row">
+                <h3>同分支前序轮次遗留待处理（{{ group.items.length }} 条）</h3>
+                <NTooltip>
+                  <template #trigger>
+                    <button type="button" class="info-trigger" aria-label="前序遗留说明">
+                      <IconHelpCircle :size="15" aria-hidden="true" />
+                    </button>
+                  </template>
+                  这些问题在前序轮次发现，尚待裁决，可直接在此一并处理。
+                </NTooltip>
+              </div>
             </div>
             <button
               v-else-if="group.key === 'judged'"
@@ -1613,8 +1745,8 @@ function exportStats(s: Stats) {
               aria-controls="review-judged-items"
               @click="showJudged = !showJudged"
             >
-              已处理 {{ group.items.length }} 条
               <IconChevronRight :size="15" class="round-chevron" :class="{ 'is-open': showJudged }" aria-hidden="true" />
+              <span>已处理 {{ group.items.length }} 条</span>
             </button>
 
             <div
@@ -1632,37 +1764,47 @@ function exportStats(s: Stats) {
                   <div class="issue-card-title">
                     <span class="sev-badge" :class="`sev-${i.severity.toLowerCase()}`">{{ i.severity }}</span>
                     <h3>{{ i.title }}</h3>
+                    <span v-if="i.id === focusedItem?.id" class="focus-badge">当前查看</span>
                   </div>
-                  <div class="review-status">
-                    <span v-if="i.decision_reason" class="progress-detail">{{ reasonShortMap[i.decision_reason] }}</span>
+                  <div class="pills">
+                    <span v-if="i.decision_reason" class="pill">{{ reasonShortMap[i.decision_reason] }}</span>
                     <span
-                      class="issue-status"
+                      class="pill"
                       :class="{
-                        'status-pending': i.status === 'PENDING',
-                        'status-done': i.status === 'ADOPTED' || i.status === 'AUTO_FIXED',
+                        'pill-warn': i.status === 'PENDING',
+                        'pill-ok': i.status === 'ADOPTED' || i.status === 'AUTO_FIXED',
+                        'pill-danger': i.status === 'FALSE_POSITIVE',
                       }"
                     >
-                      <span v-if="i.status === 'PENDING'" class="status-dot" aria-hidden="true"></span>
-                      {{ statuses[i.status] }}
+                      {{ group.key === 'carried' && i.status === 'PENDING' ? '前序待处理' : statuses[i.status] }}
                     </span>
                   </div>
                 </div>
 
                 <div class="issue-meta">
-                  <span v-if="i.location" class="meta-part issue-location-group">
-                    <span class="issue-location" :title="i.location">{{ shortLocation(i.location, false) }}</span>
-                    <button
-                      v-if="isCodeLocation(i.location)"
-                      type="button"
-                      class="loc-action text-action"
-                      :aria-expanded="Boolean(codeOpen[i.id])"
-                      @click="toggleCode(i)"
-                    >{{ codeOpen[i.id] ? '收起代码' : '看代码' }}</button>
-                    <button type="button" class="loc-copy-btn text-action" title="复制完整位置" @click="copyLocation(i.location)">复制</button>
-                  </span>
-                  <span v-if="i.category" class="meta-part">{{ i.category }}</span>
-                  <span v-if="i.author_name" class="meta-part">{{ i.author_name }}</span>
-                  <span class="meta-part" :title="`出现 ${i.seen_rounds} 轮`">{{ occurrences[i.status_in_run] }}</span>
+                  <button
+                    v-if="i.location"
+                    type="button"
+                    class="issue-location"
+                    :title="isCodeLocation(i.location) ? `${i.location}（点击展开代码片段）` : `${i.location}（点击复制）`"
+                    :aria-expanded="isCodeLocation(i.location) ? Boolean(codeOpen[i.id]) : undefined"
+                    @click="toggleCode(i)"
+                  >
+                    <span>{{ shortLocation(i.location, false) }}</span>
+                    <span v-if="isCodeLocation(i.location)" class="loc-action">
+                      {{ codeOpen[i.id] ? '收起代码 ▴' : '看代码 ▾' }}
+                    </span>
+                  </button>
+                  <button
+                    v-if="i.location"
+                    type="button"
+                    class="loc-copy-btn"
+                    title="复制完整位置"
+                    @click="copyLocation(i.location)"
+                  >复制</button>
+                  <span v-if="i.category" class="issue-meta-chip">{{ i.category }}</span>
+                  <span v-if="i.author_name" class="issue-meta-chip">{{ i.author_name }}</span>
+                  <span class="issue-meta-text">{{ occurrences[i.status_in_run] }} · 第 {{ i.seen_rounds }} 轮</span>
                 </div>
 
                 <div v-if="codeOpen[i.id]" class="code-box">
@@ -1710,13 +1852,9 @@ function exportStats(s: Stats) {
                 </div>
 
                 <dl class="issue-fields">
-                  <div v-if="i.mechanism_text" class="issue-field-row">
-                    <dt>原因</dt>
-                    <dd>{{ i.mechanism_text }}</dd>
-                  </div>
-                  <div v-if="i.impact_text" class="issue-field-row">
-                    <dt>影响</dt>
-                    <dd>{{ i.impact_text }}</dd>
+                  <div v-if="combineProblemText(i)" class="issue-field-row">
+                    <dt>问题</dt>
+                    <dd>{{ combineProblemText(i) }}</dd>
                   </div>
                   <div v-if="i.trigger_text && !shouldCollapseTrigger(i)" class="issue-field-row">
                     <dt>触发</dt>
@@ -1743,28 +1881,31 @@ function exportStats(s: Stats) {
                 <div class="issue-decision">
                   <div class="issue-decision-bar">
                     <div class="issue-decision-btns">
-                      <button
+                      <NButton
                         v-for="s in ['ADOPTED', 'REJECTED', 'FALSE_POSITIVE']"
                         :key="s"
-                        type="button"
-                        class="decision-button"
-                        :data-action="s"
+                        size="small"
                         :disabled="busy"
+                        :type="
+                          pendingDecision[i.id]?.status === s || (!pendingDecision[i.id] && s === i.status)
+                            ? 'primary'
+                            : 'default'
+                        "
                         :aria-pressed="pendingDecision[i.id]?.status === s || (!pendingDecision[i.id] && s === i.status)"
                         @click="startDecision(i, s)"
-                      >{{ actionLabels[s] }}</button>
+                      >{{ actionLabels[s] }}</NButton>
                     </div>
                     <div v-if="!pendingDecision[i.id]" class="issue-decision-meta">
                       <button
                         v-if="i.status === 'ADOPTED' || i.status === 'REJECTED' || i.status === 'FALSE_POSITIVE'"
                         type="button"
-                        class="text-action note-toggle"
+                        class="note-toggle"
                         :disabled="busy"
                         @click="undoDecision(i.id, notes[i.id] ?? i.decision_note ?? '', i.status)"
                       >恢复待处理</button>
                       <button
                         type="button"
-                        class="text-action note-toggle"
+                        class="note-toggle"
                         :aria-expanded="isNoteOpen(i)"
                         @click="toggleNote(i)"
                       >
@@ -1792,7 +1933,7 @@ function exportStats(s: Stats) {
                         v-model:value="notes[i.id]"
                         size="small"
                         :maxlength="300"
-                        placeholder="背景或规范说明"
+                        placeholder="补充项目背景或规范说明（选填）"
                         @keydown.enter="confirmPendingDecision(i)"
                       />
                       <NButton size="small" type="primary" :disabled="busy" @click="confirmPendingDecision(i)">
@@ -1806,7 +1947,7 @@ function exportStats(s: Stats) {
                     v-model:value="notes[i.id]"
                     size="small"
                     :maxlength="300"
-                    placeholder="裁决备注"
+                    placeholder="填写裁决备注（选填）"
                   />
                 </div>
               </article>
@@ -1828,11 +1969,13 @@ function exportStats(s: Stats) {
           </div>
           <div class="row drawer-navigation">
             <NButton
+              size="small"
               title="上一条评审（快捷键 ←）"
               :disabled="busy || navigating || loading || !detail || previousOffset < 0"
               @click="stepReview(-1)"
             >← 上一条</NButton>
             <NButton
+              size="small"
               type="primary"
               :ghost="currentPending > 0"
               title="下一条评审（快捷键 →）"
@@ -1852,8 +1995,8 @@ function exportStats(s: Stats) {
   height: 100%;
   min-width: 0;
   overflow: auto;
-  padding: 0 var(--space-6) var(--space-6);
-  background: var(--color-bg-surface);
+  background: var(--color-bg-page);
+  padding: var(--space-5);
   color: var(--color-text-primary);
   font-size: var(--font-size-body-sm);
 }
@@ -1863,127 +2006,225 @@ function exportStats(s: Stats) {
   flex-wrap: wrap;
   gap: var(--space-2);
 }
-.ledger-header {
-  display: flex;
-  align-items: stretch;
-  gap: var(--space-5);
-  min-height: 62px;
-  border-bottom: 1px solid var(--color-border-subtle);
+.header {
+  justify-content: space-between;
+  margin-bottom: var(--space-4);
 }
-.ledger-header h1 {
+.header-left {
+  gap: var(--space-3);
+}
+.header h1 {
   margin: 0;
-  align-self: center;
   font-size: var(--font-size-heading);
   white-space: nowrap;
 }
-.header-actions {
-  margin-left: auto;
-}
-.review-tabs {
-  display: flex;
-  align-items: stretch;
-  gap: var(--space-3);
-}
-.review-tabs > button,
-.view-toggle > button,
-.info-trigger,
-.text-action,
-.analysis-toggle,
-.judged-summary {
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: var(--color-text-secondary);
-  font: inherit;
-  cursor: pointer;
-}
-.review-tabs > button {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-1);
-  padding: var(--space-2) var(--space-1);
-  border-bottom: 2px solid transparent;
-  font-weight: var(--font-weight-medium);
-  white-space: nowrap;
-}
-.review-tabs > button[aria-pressed='true'] {
-  border-color: var(--color-accent);
-  color: var(--color-text-primary);
-  font-weight: var(--font-weight-semibold);
-}
-.tab-count {
-  color: var(--color-text-secondary);
-  font-size: var(--font-size-caption);
-  font-variant-numeric: tabular-nums;
-}
-.filter-strip {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: var(--space-2) var(--space-3);
-  padding: var(--space-2) 0;
-  border-bottom: 1px solid var(--color-border-subtle);
-}
 .scope-filters > .n-select {
-  width: 110px;
+  width: 118px;
 }
 .scope-filters > .n-select:last-child {
-  width: 96px;
+  width: 98px;
 }
-.list-filters > .n-select {
-  width: 110px;
-}
-.filter-strip :deep(.n-base-selection__border) {
-  border-color: transparent;
-}
-.filter-strip :deep(.n-base-selection:hover .n-base-selection__border) {
-  border-color: var(--color-border-subtle);
-}
-.search-input {
-  width: clamp(158px, 16vw, 216px);
+.header-actions {
   margin-left: auto;
-}
-.view-toggle {
-  display: inline-flex;
-  gap: var(--space-2);
-  padding-left: var(--space-3);
-  border-left: 1px solid var(--color-border-subtle);
-  white-space: nowrap;
-}
-.view-toggle > button {
-  padding: var(--space-1);
-}
-.view-toggle > button[aria-pressed='true'],
-.text-action,
-.analysis-toggle {
-  color: var(--color-accent);
-}
-.view-toggle > button[aria-pressed='true'] {
-  font-weight: var(--font-weight-semibold);
-}
-.review-tabs > button:hover,
-.view-toggle > button:hover,
-.info-trigger:hover,
-.judged-summary:hover {
-  color: var(--color-text-primary);
-}
-.review-tabs > button:focus-visible,
-.view-toggle > button:focus-visible,
-.topic-link:focus-visible,
-.info-trigger:focus-visible,
-.judged-summary:focus-visible,
-.decision-button:focus-visible,
-.reason-chip:focus-visible,
-.text-action:focus-visible {
-  outline: none;
-  box-shadow: var(--focus-ring);
 }
 .alert {
   display: flex;
   align-items: center;
   gap: var(--space-3);
-  padding: var(--space-3) 0;
-  color: var(--color-danger);
+  padding: var(--space-3) var(--space-4);
+  margin-bottom: var(--space-4);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--status-danger-600);
+  background: var(--status-danger-soft);
+  color: var(--status-danger-700);
+}
+
+.summary-bar {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--space-3);
+  margin-bottom: var(--space-4);
+}
+.metric {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-1);
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-lg);
+  background: var(--color-bg-surface);
+  text-align: left;
+  font: inherit;
+}
+.metric--action {
+  cursor: pointer;
+  transition: border-color var(--motion-duration-fast) var(--motion-ease-standard);
+}
+.metric--action:hover {
+  border-color: var(--color-border);
+}
+.metric--action:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+.metric.is-warn {
+  background: color-mix(in srgb, var(--status-warning-soft) 52%, var(--color-bg-surface));
+  border-color: color-mix(in srgb, var(--status-warning-600) 26%, var(--color-border-subtle));
+}
+.metric-label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-label);
+}
+.metric-val {
+  color: var(--color-text-primary);
+  font-size: var(--font-size-heading-sm);
+  font-weight: var(--font-weight-bold);
+  line-height: var(--line-height-tight);
+  font-variant-numeric: tabular-nums;
+}
+.metric-val span {
+  font-size: var(--font-size-body-sm);
+  font-weight: var(--font-weight-medium);
+  color: inherit;
+}
+.metric small {
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-caption);
+}
+.status-dot {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: var(--radius-full);
+  background: var(--color-warning);
+}
+
+.panel {
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-lg);
+  padding: var(--space-4);
+  background: var(--color-bg-surface);
+}
+.toolbar {
+  justify-content: space-between;
+  margin-bottom: var(--space-3);
+}
+.tabs {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+.badge {
+  margin-left: var(--space-1);
+  padding: 0 var(--space-1);
+  border-radius: var(--radius-full);
+  background: var(--status-warning-soft);
+  color: var(--status-warning-600);
+  font-size: var(--font-size-caption);
+  font-variant-numeric: tabular-nums;
+}
+.subfilters {
+  margin-left: auto;
+}
+.subfilters > .n-select {
+  width: 112px;
+}
+.search-input {
+  width: 176px;
+}
+.segmented {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--color-bg-subtle);
+}
+.segmented > button {
+  padding: 2px var(--space-2);
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--color-text-secondary);
+  font: inherit;
+  font-size: var(--font-size-caption);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.segmented > button:hover {
+  color: var(--color-text-primary);
+}
+.segmented > button[aria-pressed='true'] {
+  background: var(--color-bg-surface);
+  color: var(--color-accent);
+  font-weight: var(--font-weight-semibold);
+  box-shadow: var(--shadow-xs);
+}
+.mine-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: 3px var(--space-2);
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--color-bg-subtle);
+  color: var(--color-text-secondary);
+  font: inherit;
+  font-size: var(--font-size-caption);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.mine-toggle:hover {
+  color: var(--color-text-primary);
+  border-color: var(--color-border);
+}
+.mine-toggle[aria-pressed='true'] {
+  border-color: var(--color-accent);
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+  font-weight: var(--font-weight-semibold);
+}
+.mine-toggle-count {
+  padding: 0 5px;
+  border-radius: var(--radius-full);
+  background: var(--status-warning-soft);
+  color: var(--status-warning-600);
+  font-size: var(--font-size-micro);
+  font-variant-numeric: tabular-nums;
+}
+.mine-tag {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 5px;
+  height: 18px;
+  border-radius: var(--radius-xs);
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+  font-size: var(--font-size-micro);
+  font-weight: var(--font-weight-semibold);
+}
+.nudge-btn {
+  margin-left: var(--space-1);
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-caption);
+}
+.nudge-btn:hover {
+  color: var(--color-accent);
+}
+.segmented > button:focus-visible,
+.info-trigger:focus-visible,
+.category-link:focus-visible,
+.judged-summary:focus-visible,
+.reason-chip:focus-visible,
+.note-toggle:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
 }
 
 .scroll {
@@ -1998,7 +2239,7 @@ table {
 }
 th,
 td {
-  padding: var(--space-2) var(--space-3);
+  padding: var(--space-3) var(--space-3);
   border-bottom: 1px solid var(--color-border-subtle);
 }
 th {
@@ -2006,130 +2247,94 @@ th {
   font-size: var(--font-size-caption);
   font-weight: var(--font-weight-medium);
 }
-th:first-child,
-td:first-child {
-  padding-left: 0;
-}
-th:last-child,
-td:last-child {
-  padding-right: 0;
-}
-.review-table {
-  table-layout: fixed;
-}
-.review-table .theme-column {
-  width: auto;
-  min-width: 180px;
-}
-.time-column {
-  width: 104px;
+.review-table .time-column {
+  width: 112px;
   color: var(--color-text-secondary);
 }
+.review-table .team-column {
+  width: 150px;
+}
+.review-table .theme-column {
+  min-width: 190px;
+}
 .author-column {
-  width: 108px;
-  max-width: 124px;
+  max-width: 132px;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.round-column {
-  width: 68px;
+.review-table .round-column {
+  width: 78px;
 }
-.summary-column {
-  width: 148px;
+.review-table .summary-column {
+  max-width: 168px;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.status-column {
-  width: 176px;
-}
-.category-link {
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: inherit;
-  font: inherit;
-  cursor: pointer;
-}
-.category-link:focus-visible {
-  outline: none;
-  box-shadow: var(--focus-ring);
-}
-.review-row:hover .category-link {
-  color: var(--color-accent);
+.review-table .status-column {
+  width: 196px;
 }
 .review-row {
   cursor: pointer;
 }
-.review-row:hover,
-.review-row:focus-within {
+.review-row:hover {
   background: var(--color-bg-hover);
 }
-.row-cue {
-  width: 18px;
-  text-align: right;
-  color: var(--color-text-tertiary);
-}
-.row-cue svg {
-  vertical-align: middle;
-}
-.review-row:hover .row-cue,
-.review-row:focus-within .row-cue {
-  color: var(--color-accent);
-}
 .topic-cell {
-  display: grid;
-  justify-items: start;
-  gap: 2px;
-  min-width: 0;
-  max-width: 100%;
-}
-.topic-link,
-.topic-context {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  max-width: 100%;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  max-width: min(32vw, 420px);
 }
 .topic-link {
   font-weight: var(--font-weight-semibold);
+  max-width: 100%;
 }
 .topic-link :deep(.n-button__content) {
   display: block;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.topic-context,
-.progress-detail,
-.subrow-summary,
-.issue-table-loc {
-  color: var(--color-text-secondary);
-  font-size: var(--font-size-caption);
+.pills {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-1);
 }
-.review-status,
-.status-pending,
-.status-done {
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px var(--space-2);
+  border-radius: var(--radius-full);
+  font-size: var(--font-size-caption);
+  background: var(--color-bg-subtle);
+  color: var(--color-text-secondary);
+}
+.pill-ok {
+  background: var(--status-success-soft);
+  color: var(--status-success-600);
+}
+.pill-warn {
+  background: var(--status-warning-soft);
+  color: var(--status-warning-600);
+}
+.pill-danger {
+  background: var(--status-danger-soft);
+  color: var(--status-danger-600);
+}
+.review-status {
   display: inline-flex;
   align-items: center;
   gap: var(--space-2);
 }
-.status-pending,
-.status-done {
-  gap: 5px;
-  font-weight: var(--font-weight-medium);
-}
-.status-done,
-.drawer-done {
-  color: var(--color-success);
-}
-.status-dot {
-  width: 6px;
-  height: 6px;
-  flex: none;
-  border-radius: var(--radius-full);
-  background: var(--color-warning);
+.progress-detail {
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-caption);
 }
 .round-chevron {
   flex: none;
   margin-left: 2px;
+  transition: transform var(--motion-duration-fast) var(--motion-ease-standard);
 }
 .round-chevron.is-open {
   transform: rotate(90deg);
@@ -2137,33 +2342,24 @@ td:last-child {
 .round-subrow {
   background: var(--color-bg-subtle);
 }
-.round-subrow .subrow-indent {
-  position: relative;
-  padding-left: var(--space-4);
+.subrow-indent {
+  padding-left: var(--space-5);
   color: var(--color-text-secondary);
   font-size: var(--font-size-caption);
-}
-.subrow-indent::before {
-  position: absolute;
-  inset: 0 auto 0 var(--space-1);
-  width: 1px;
-  background: var(--color-border);
-  content: '';
 }
 .round-summary {
   display: flex;
   align-items: center;
-  gap: var(--space-3);
-  min-width: 0;
-  max-width: 100%;
+  gap: var(--space-2);
+  max-width: min(32vw, 420px);
 }
 .subrow-summary {
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-caption);
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.round-action {
-  text-align: right;
-}
+
 .issue-row-actions,
 .issue-table-title {
   display: flex;
@@ -2172,30 +2368,26 @@ td:last-child {
 }
 .issue-table-loc {
   display: block;
+  margin-top: 2px;
+  color: var(--color-text-secondary);
   font-family: var(--type-family-code);
+  font-size: var(--font-size-caption);
 }
 .issue-title {
-  min-width: 144px;
-  max-width: 400px;
   white-space: normal;
+  min-width: 200px;
+  max-width: 420px;
   overflow-wrap: anywhere;
-}
-.issue-status {
-  color: var(--color-text-secondary);
-}
-.issue-status.status-pending {
-  color: var(--color-text-primary);
-}
-.issue-status.status-done {
-  color: var(--color-success);
 }
 .pager-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: var(--space-2);
+  gap: var(--space-3);
+  margin-top: var(--space-3);
   padding-top: var(--space-3);
+  border-top: 1px solid var(--color-border-subtle);
 }
 .pager-summary,
 .muted,
@@ -2208,103 +2400,62 @@ td:last-child {
 }
 .empty {
   margin: 0;
-  padding: var(--space-6) 0;
+  padding: var(--space-5) 0;
+  text-align: center;
 }
 
-.section-heading {
-  display: flex;
-  align-items: center;
-  justify-content: flex-start;
-  gap: var(--space-2);
-}
-.ledger-content > .section-heading {
-  padding: var(--space-4) 0 var(--space-2);
-}
-.section-heading h2,
-.section-heading h3 {
-  margin: 0;
-  color: var(--color-text-primary);
-  font-size: var(--font-size-title-sm);
-  font-weight: var(--font-weight-semibold);
-}
-.info-trigger {
-  display: grid;
-  place-items: center;
-  width: 24px;
-  height: 24px;
-}
-.analytics-metrics {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  margin: 0;
-  border-block: 1px solid var(--color-border-subtle);
-}
-.analytics-metrics > div {
-  padding: var(--space-3) var(--space-4);
-}
-.analytics-metrics > div + div {
-  border-left: 1px solid var(--color-border-subtle);
-}
-.analytics-metrics > div:first-child {
-  padding-left: 0;
-}
-.analytics-metrics dt,
-.analytics-metrics small,
-.analytics-meta {
-  color: var(--color-text-secondary);
-  font-size: var(--font-size-label);
-}
-.analytics-metrics dd {
-  margin: var(--space-1) 0;
-  color: var(--color-text-primary);
-  font-size: var(--font-size-heading-lg);
-  font-weight: var(--font-weight-semibold);
-  font-variant-numeric: tabular-nums;
-  line-height: var(--line-height-tight);
-}
-.analytics-metrics dd span {
-  color: var(--color-text-secondary);
-  font-size: var(--font-size-body-sm);
-  font-weight: var(--font-weight-regular);
-}
 .analytics-meta {
   display: flex;
   flex-wrap: wrap;
-  gap: var(--space-2) var(--space-5);
-  padding: var(--space-3) 0;
+  align-items: center;
+  gap: var(--space-2) var(--space-4);
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-subtle);
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-label);
+  margin-bottom: var(--space-4);
 }
 .analytics-meta b {
   color: var(--color-text-primary);
 }
+.info-trigger {
+  display: inline-grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--color-text-tertiary);
+  cursor: pointer;
+}
+.info-trigger:hover {
+  color: var(--color-text-primary);
+}
 .charts {
   display: grid;
-  grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
-  border-block: 1px solid var(--color-border-subtle);
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
+  gap: var(--space-4);
 }
-.analysis-section {
+.subcard {
   min-width: 0;
-  padding: var(--space-3) 0;
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-md);
+  padding: var(--space-4);
+  background: var(--color-bg-surface);
 }
-.analysis-section + .analysis-section {
-  border-left: 1px solid var(--color-border-subtle);
-  padding-left: var(--space-4);
-}
-.analysis-section:first-child {
-  padding-right: var(--space-4);
-}
-.analysis-section .section-heading {
+.subcard-head {
+  display: flex;
+  align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  padding-bottom: var(--space-2);
+  gap: var(--space-2);
+  margin-bottom: var(--space-3);
 }
-.analysis-table th,
-.analysis-table td {
-  padding-block: var(--space-2);
-}
-.legend,
-.conventions-counts {
+.legend {
   display: flex;
-  flex-wrap: wrap;
+  align-items: center;
   gap: var(--space-3);
   font-size: var(--font-size-caption);
 }
@@ -2315,11 +2466,13 @@ td:last-child {
   color: var(--color-danger);
 }
 .warn {
-  color: var(--color-warning);
+  color: var(--status-warning-600);
+}
+.drawer-done {
+  color: var(--color-success);
 }
 .plot {
   width: 100%;
-  padding-top: var(--space-2);
 }
 .plot svg {
   display: block;
@@ -2342,17 +2495,40 @@ td:last-child {
   stroke-opacity: 0.28;
   stroke-dasharray: 4 5;
 }
+.analysis-table th,
+.analysis-table td {
+  padding: var(--space-2) var(--space-2);
+}
+.category-link {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.review-row:hover .category-link {
+  color: var(--color-accent);
+}
+.row-cue {
+  width: 20px;
+  text-align: right;
+  color: var(--color-text-tertiary);
+}
+.review-row:hover .row-cue {
+  color: var(--color-accent);
+}
 .rate-cell {
   display: grid;
-  grid-template-columns: minmax(34px, 1fr) 46px;
+  grid-template-columns: minmax(36px, 1fr) 44px;
   align-items: center;
   gap: var(--space-2);
 }
 .rate-track {
   display: block;
-  height: 5px;
+  height: 6px;
   overflow: hidden;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-full);
   background: var(--color-border-subtle);
 }
 .rate-track > span {
@@ -2366,8 +2542,8 @@ td:last-child {
 .rate-false {
   background: var(--color-danger);
 }
-.conventions-section {
-  padding-top: var(--space-4);
+.conventions-card {
+  margin-top: var(--space-4);
 }
 .conventions-head {
   display: flex;
@@ -2375,118 +2551,183 @@ td:last-child {
   justify-content: space-between;
   flex-wrap: wrap;
   gap: var(--space-2);
-  margin-bottom: var(--space-2);
+  margin-bottom: var(--space-3);
 }
 .conventions-counts {
-  padding-bottom: var(--space-2);
-  color: var(--color-text-secondary);
+  margin-bottom: var(--space-3);
+  font-size: var(--font-size-caption);
 }
 .conv-team-select {
-  width: 130px;
+  width: 132px;
 }
 
 .review-modal :deep(.n-card-header__main) {
   min-width: 0;
   padding-right: var(--space-3);
 }
+.modal-subhead {
+  padding: 0 var(--space-6);
+  background: var(--color-bg-surface);
+  border-bottom: 1px solid var(--color-border-subtle);
+}
 .review-modal-body {
-  max-height: min(68vh, 660px);
+  height: min(62vh, 580px);
   overflow-y: auto;
   padding: var(--space-4) var(--space-6) var(--space-5);
+  background: var(--color-bg-page);
   color: var(--color-text-primary);
   font-size: var(--font-size-body);
   line-height: var(--line-height-body);
 }
 .detail-hero-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-3);
   padding-right: var(--space-2);
 }
-.detail-hero-top,
-.detail-hero-title,
-.detail-hero-controls,
-.detail-tabs {
+.detail-hero-title {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: var(--space-2);
-}
-.detail-hero-top,
-.detail-tabs {
-  justify-content: space-between;
-}
-.detail-hero-title {
   min-width: 0;
-  color: var(--color-text-secondary);
-  font-size: var(--font-size-caption);
-  font-weight: var(--font-weight-regular);
 }
 .detail-hero-title h2 {
   margin: 0;
   color: var(--color-text-primary);
   font-size: var(--font-size-title);
-  font-weight: var(--font-weight-semibold);
+  font-weight: var(--font-weight-bold);
   line-height: var(--line-height-snug);
   overflow-wrap: anywhere;
 }
+.detail-team-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px var(--space-2);
+  border-radius: var(--radius-sm);
+  background: var(--color-bg-subtle);
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-caption);
+  font-weight: var(--font-weight-medium);
+}
 .detail-round-tag {
   font-family: var(--type-family-code);
+  font-size: var(--font-size-caption);
   color: var(--color-text-secondary);
 }
+.detail-hero-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  flex-shrink: 0;
+  padding-right: var(--space-2);
+  border-right: 1px solid var(--color-border-subtle);
+}
 .detail-hero-controls .round-select {
-  width: 98px;
+  width: 96px;
 }
 .detail-hero-controls .round-select.has-branch {
   width: 148px;
 }
-.detail-hero-controls .n-button,
-.detail-report-link {
+.header-link {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: var(--color-text-secondary);
+  font: inherit;
   font-size: var(--font-size-label);
-}
-.detail-report-link {
-  color: var(--color-accent);
   font-weight: var(--font-weight-medium);
   text-decoration: none;
   white-space: nowrap;
+  cursor: pointer;
 }
-.detail-report-link:hover,
-.text-action:hover,
-.analysis-toggle:hover {
-  text-decoration: underline;
+.header-link:hover {
+  color: var(--color-accent);
 }
-.detail-hero-meta {
+.detail-summary-line {
+  margin: 0 0 var(--space-2);
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: var(--space-2);
   color: var(--color-text-secondary);
-  font-size: var(--font-size-label);
+  font-size: var(--font-size-body-sm);
+  line-height: var(--line-height-normal);
+}
+.detail-authors-chip {
+  color: var(--color-text-primary);
+  font-weight: var(--font-weight-medium);
 }
 .summary-text {
-  margin: var(--space-1) 0 0;
   overflow-wrap: anywhere;
 }
 .detail-tabs {
-  margin-top: var(--space-2);
-  border-bottom: 1px solid var(--color-border-subtle);
-}
-.detail-tabs .review-tabs {
-  flex-wrap: wrap;
-}
-.drawer-pending-toggle {
   display: flex;
   align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
   gap: var(--space-2);
+}
+.modal-tabs {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+}
+.modal-tabs > button {
+  padding: var(--space-2) 0;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--color-text-secondary);
+  font: inherit;
+  font-size: var(--font-size-label);
+  font-weight: var(--font-weight-medium);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color var(--motion-duration-fast) var(--motion-ease-standard);
+}
+.modal-tabs > button:hover {
+  color: var(--color-text-primary);
+}
+.modal-tabs > button.active {
+  border-bottom-color: var(--color-accent);
+  color: var(--color-text-primary);
+  font-weight: var(--font-weight-semibold);
+}
+.modal-tabs > button span {
+  margin-left: 3px;
+  color: var(--color-text-tertiary);
+  font-size: var(--font-size-caption);
+  font-variant-numeric: tabular-nums;
+}
+.modal-tabs > button.active span {
+  color: var(--color-accent);
+}
+.drawer-pending-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding-bottom: var(--space-1);
   color: var(--color-text-secondary);
   font-size: var(--font-size-label);
   white-space: nowrap;
+  cursor: pointer;
 }
-.drawer-progress,
 .drawer-footer {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   flex-wrap: wrap;
   gap: var(--space-2);
-}
-.drawer-footer {
   width: 100%;
-  justify-content: space-between;
 }
 .drawer-progress {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
   font-size: var(--font-size-label);
   font-weight: var(--font-weight-medium);
 }
@@ -2498,111 +2739,218 @@ td:last-child {
   margin-left: auto;
 }
 
+.drawer-issue-section + .drawer-issue-section {
+  margin-top: var(--space-4);
+}
+.issue-list {
+  display: grid;
+  gap: var(--space-3);
+}
 .issue-card {
   display: grid;
-  gap: var(--space-2);
+  gap: var(--space-3);
   min-width: 0;
-  padding: var(--space-4) 0;
-  border-bottom: 1px solid var(--color-border-subtle);
+  padding: var(--space-4);
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-lg);
+  background: var(--color-bg-surface);
+  color: var(--color-text-primary);
   overflow-wrap: anywhere;
 }
-.issue-card-head,
-.issue-card-title {
-  display: flex;
-  align-items: baseline;
-  flex-wrap: wrap;
-  gap: var(--space-2);
+.issue-card.is-focused {
+  border-color: var(--color-accent);
+  box-shadow: 0 0 0 1px var(--color-accent);
 }
 .issue-card-head {
+  display: flex;
+  align-items: flex-start;
   justify-content: space-between;
+  gap: var(--space-3);
+}
+.issue-card-title {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  min-width: 0;
 }
 .issue-card-title h3 {
   margin: 0;
-  font-size: var(--font-size-title-sm);
+  font-size: var(--font-size-body);
+  font-weight: var(--font-weight-semibold);
+  color: var(--color-text-primary);
+  line-height: var(--line-height-normal);
+}
+.focus-badge {
+  flex-shrink: 0;
+  padding: 1px var(--space-2);
+  border-radius: var(--radius-full);
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+  font-size: var(--font-size-caption);
   font-weight: var(--font-weight-semibold);
 }
-.is-focused .issue-card-title h3 {
-  color: var(--color-accent);
-}
 .sev-badge {
-  display: inline-block;
-  color: var(--color-text-secondary);
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 20px;
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-xs);
   font-family: var(--type-family-code);
-  font-size: var(--font-size-micro);
+  font-size: var(--font-size-caption);
   font-weight: var(--font-weight-bold);
-  white-space: nowrap;
+  background: var(--color-bg-subtle);
+  color: var(--color-text-secondary);
 }
-.sev-p0 {
+.sev-badge.sev-p0 {
+  background: var(--status-danger-soft);
   color: var(--status-danger-700);
 }
-.sev-p1 {
-  color: var(--color-warning);
+.sev-badge.sev-p1 {
+  background: var(--status-warning-soft);
+  color: var(--status-warning-600);
 }
-.issue-meta,
-.meta-part,
-.issue-location-group {
+.sev-badge.sev-p2 {
+  background: var(--color-bg-subtle);
+  color: var(--color-text-secondary);
+}
+.category-name-cell {
   display: inline-flex;
-  align-items: baseline;
+  align-items: center;
   flex-wrap: wrap;
-  gap: var(--space-2);
+  gap: var(--space-1);
+}
+.noise-alert-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px var(--space-2);
+  border-radius: var(--radius-full);
+  background: var(--status-danger-soft);
+  color: var(--status-danger-700);
+  font-size: var(--font-size-caption);
+  font-weight: var(--font-weight-semibold);
+  white-space: nowrap;
 }
 .issue-meta {
-  color: var(--color-text-secondary);
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
   font-size: var(--font-size-caption);
-}
-.meta-part + .meta-part::before {
-  content: '·';
-  color: var(--color-text-tertiary);
+  color: var(--color-text-secondary);
 }
 .issue-location {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 2px var(--space-2);
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--color-bg-subtle);
   color: var(--color-text-primary);
   font-family: var(--type-family-code);
+  font-size: var(--font-size-caption);
+  cursor: pointer;
+  max-width: 100%;
+  word-break: break-all;
 }
-.loc-copy-btn,
-.note-toggle {
+.issue-location:hover {
+  border-color: var(--color-accent);
+  color: var(--color-accent);
+}
+.loc-action {
+  color: var(--color-accent);
+  font-family: var(--type-family-ui);
+}
+.loc-copy-btn {
+  border: 0;
+  background: transparent;
+  padding: 0 var(--space-1);
   color: var(--color-text-secondary);
   font-size: var(--font-size-caption);
+  cursor: pointer;
+}
+.loc-copy-btn:hover {
+  color: var(--color-accent);
+}
+.issue-meta-chip {
+  padding: 1px var(--space-2);
+  border-radius: var(--radius-sm);
+  background: var(--color-bg-subtle);
+  color: var(--color-text-secondary);
+}
+.issue-meta-text {
+  color: var(--color-text-secondary);
 }
 .issue-fields {
-  display: grid;
-  gap: var(--space-1);
   margin: 0;
+  display: grid;
+  gap: var(--space-2);
 }
 .issue-field-row {
   display: grid;
-  grid-template-columns: 52px minmax(0, 1fr);
+  grid-template-columns: 48px minmax(0, 1fr);
   align-items: baseline;
-  gap: var(--space-2);
+  gap: var(--space-3);
+  font-size: var(--font-size-body-sm);
+  line-height: var(--line-height-relaxed);
 }
 .issue-field-row dt {
+  margin: 0;
   color: var(--color-text-secondary);
-  font-size: var(--font-size-label);
+  font-weight: var(--font-weight-semibold);
 }
 .issue-field-row dd {
   margin: 0;
+  color: var(--color-text-primary);
   white-space: pre-wrap;
+  word-break: break-word;
 }
 .issue-field-row.is-suggestion {
-  margin-left: calc(-1 * var(--space-2) - 2px);
-  border-left: 2px solid var(--color-accent-soft-hover);
-  padding-left: var(--space-2);
-  margin-top: var(--space-1);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-subtle);
 }
 .issue-field-row.is-suggestion dt {
   color: var(--color-text-primary);
-  font-weight: var(--font-weight-medium);
+}
+.issue-analysis {
+  display: grid;
+  gap: var(--space-2);
 }
 .analysis-toggle {
-  font-size: var(--font-size-label);
+  justify-self: start;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-caption);
+  cursor: pointer;
+}
+.analysis-toggle:hover {
+  color: var(--color-accent);
 }
 .analysis-fields {
-  margin-top: var(--space-1);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-subtle);
 }
 .issue-decision {
   display: grid;
   gap: var(--space-2);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--color-border-subtle);
 }
-.issue-decision-bar,
+.issue-decision-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
 .issue-decision-btns,
 .issue-decision-meta {
   display: flex;
@@ -2613,48 +2961,26 @@ td:last-child {
 .issue-decision-meta {
   gap: var(--space-3);
 }
-.issue-decision-bar {
-  justify-content: space-between;
-  margin-top: var(--space-1);
-}
-.decision-button,
-.reason-chip {
-  padding: var(--space-1) var(--space-2);
-  border: 1px solid var(--color-border-subtle);
-  border-radius: var(--radius-sm);
+.note-toggle {
+  border: 0;
   background: transparent;
-  color: var(--color-text-primary);
-  font: inherit;
-  font-size: var(--font-size-label);
+  padding: var(--space-1) var(--space-1);
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-caption);
   cursor: pointer;
 }
-.decision-button:disabled {
-  color: var(--color-text-tertiary);
-  cursor: default;
-}
-.decision-button[data-action='ADOPTED']:not(:disabled):hover,
-.decision-button[data-action='ADOPTED'][aria-pressed='true'] {
-  color: var(--color-success);
-  background: var(--color-success-soft);
-}
-.decision-button[data-action='REJECTED']:not(:disabled):hover,
-.decision-button[data-action='REJECTED'][aria-pressed='true'] {
-  color: var(--color-warning);
-  background: var(--color-warning-soft);
-}
-.decision-button[data-action='FALSE_POSITIVE']:not(:disabled):hover,
-.decision-button[data-action='FALSE_POSITIVE'][aria-pressed='true'] {
-  color: var(--color-danger);
-  background: var(--color-danger-soft);
+.note-toggle:hover {
+  color: var(--color-accent);
 }
 .reason-picker {
   display: grid;
   gap: var(--space-2);
-  padding-left: var(--space-2);
-  border-left: 2px solid var(--color-border-subtle);
+  padding: var(--space-3);
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-subtle);
 }
-.reason-picker-label,
-.reason-chip {
+.reason-picker-label {
   color: var(--color-text-secondary);
   font-size: var(--font-size-caption);
 }
@@ -2663,9 +2989,20 @@ td:last-child {
   flex-wrap: wrap;
   gap: var(--space-1);
 }
+.reason-chip {
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--color-bg-surface);
+  color: var(--color-text-secondary);
+  font: inherit;
+  font-size: var(--font-size-caption);
+  cursor: pointer;
+}
 .reason-chip:hover,
 .reason-chip[aria-pressed='true'] {
   border-color: var(--color-accent);
+  background: var(--color-accent-soft);
   color: var(--color-accent);
 }
 .reason-picker .n-input,
@@ -2674,27 +3011,53 @@ td:last-child {
   min-width: 120px;
 }
 .missed-form .n-select {
-  width: 72px;
+  width: 78px;
+}
+.missed-form {
+  margin-bottom: var(--space-3);
+}
+.missed-form-title {
+  font-size: var(--font-size-body);
+  color: var(--color-text-primary);
 }
 .missed-form-actions {
-  text-align: right;
+  display: flex;
+  justify-content: flex-end;
 }
 .other-issues-toggle {
-  margin-top: var(--space-2);
+  display: flex;
+  justify-content: center;
+  margin-bottom: var(--space-3);
 }
 .carried-head {
-  margin-top: var(--space-3);
+  margin-bottom: var(--space-2);
 }
 .carried-head h3 {
-  font-size: var(--font-size-label);
+  margin: 0;
+  font-size: var(--font-size-body-sm);
+  font-weight: var(--font-weight-semibold);
+  color: var(--color-text-primary);
 }
 .judged-summary {
-  display: inline-flex;
+  display: flex;
   align-items: center;
   gap: var(--space-2);
-  padding-block: var(--space-2);
+  width: 100%;
+  padding: var(--space-2) var(--space-3);
+  margin-bottom: var(--space-2);
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-surface);
+  color: var(--color-text-secondary);
+  font: inherit;
   font-size: var(--font-size-label);
+  cursor: pointer;
 }
+.judged-summary:hover {
+  color: var(--color-text-primary);
+  border-color: var(--color-border);
+}
+
 .code-box {
   border: 1px solid var(--color-border-subtle);
   border-radius: var(--radius-md);
@@ -2759,90 +3122,37 @@ td:last-child {
   color: var(--color-text-primary);
 }
 
-@media (max-width: 950px) {
+@media (max-width: 960px) {
   .ledger {
-    padding-inline: var(--space-4);
+    padding: var(--space-4);
+  }
+  .summary-bar {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .charts {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .subfilters {
+    margin-left: 0;
   }
   th,
   td {
     padding: var(--space-2);
   }
-  .time-column {
-    width: 88px;
-  }
-  .author-column {
-    width: 76px;
-  }
-  .round-column {
-    width: 56px;
-  }
-  .summary-column {
-    width: 108px;
-  }
-  .status-column {
-    width: 136px;
-  }
-  .progress-detail {
-    display: none;
-  }
-  .charts {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  .analysis-section + .analysis-section {
-    padding-left: 0;
-    border-left: 0;
-    border-top: 1px solid var(--color-border-subtle);
-  }
-  .analysis-section:first-child {
-    padding-right: 0;
-  }
 }
 @media (max-width: 650px) {
   .ledger {
+    padding: var(--space-3);
+  }
+  .modal-subhead {
     padding-inline: var(--space-3);
-  }
-  .ledger-header {
-    flex-wrap: wrap;
-    align-items: center;
-    column-gap: var(--space-2);
-    row-gap: 0;
-    padding-top: var(--space-2);
-  }
-  .ledger-header .review-tabs {
-    order: 1;
-    width: 100%;
-  }
-  .filter-strip {
-    gap: var(--space-2);
-  }
-  .view-toggle:first-child {
-    padding-left: 0;
-    border-left: 0;
-  }
-  .search-input {
-    flex: 1;
-    min-width: 144px;
-    margin-left: 0;
-  }
-  .analytics-metrics {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  .analytics-metrics > div:nth-child(odd) {
-    padding-left: 0;
-    border-left: 0;
-  }
-  .analytics-metrics > div:nth-child(n+3) {
-    border-top: 1px solid var(--color-border-subtle);
   }
   .review-modal-body {
-    padding-inline: var(--space-3);
+    padding: var(--space-3);
   }
   .review-modal :deep(.n-card-header),
   .review-modal :deep(.n-card__footer) {
     padding-inline: var(--space-3);
-  }
-  .round-summary {
-    max-width: 210px;
   }
 }
 </style>

@@ -2519,10 +2519,11 @@ html[data-atmosphere="on"] .collab-native-footer {
   color: var(--color-accent);
 }
 
-/* ---- Fixed-height toolbar slot (prevents vertical jump on note switch) ---- */
+/* ---- Toolbar slot (min-height prevents vertical jump on note switch while allowing clean wrap) ---- */
 .note-native-toolbar-slot {
   flex: 0 0 auto;
-  height: 36px;
+  min-height: 36px;
+  padding-block: 4px;
   display: flex;
   align-items: center;
   border-bottom: 1px solid var(--pane-hairline);
@@ -2533,12 +2534,12 @@ html[data-atmosphere="on"] .collab-native-footer {
 .is-native-collab-detail .collab-native-doc .editor-toolbar.is-native-toolbar {
   width: 100%;
   max-width: var(--note-native-reading-width);
-  height: 100%;
-  min-height: 0;
+  height: auto;
+  min-height: 28px;
   margin: 0 auto;
   padding: 0 var(--pane-gutter);
   justify-content: flex-start;
-  gap: 2px;
+  gap: 2px 1px;
   border: 0;
   border-radius: var(--radius-none);
   background: transparent;

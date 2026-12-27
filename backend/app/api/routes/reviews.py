@@ -16,12 +16,20 @@ from app.api.routes.dsh_reports import (
 from app.core.dependencies import CurrentUser, CurrentSettings, DbSession
 from app.models.audit import AuditLog
 from app.models.auth import User, UserStatus, SystemRole
-from app.models.team import Team, TeamMember, TeamMemberStatus, TeamStatus
+from app.models.notification import NotificationType
+from app.models.team import Team, TeamMember, TeamMemberRole, TeamMemberStatus, TeamStatus
 from app.models.team_note import TeamNoteSourceType
 from app.models.todo import local_now
 from app.schemas.team import TeamNoteCreate
-from app.services import team_note_service
+from app.services import external_notification_service, notification_dispatcher, team_note_service
 from app.services.markdown_import_service import MarkdownImportError, parse_markdown
+from app.services.review_author_service import (
+    authors_match_user,
+    extract_employee_no,
+    issue_belongs_to_user,
+    match_user_for_author,
+    match_users_for_authors,
+)
 from app.services.review_ledger_service import (
     Issue, Run, Topic, Occurrence, Question, Submission, Short, add_issue, ingest, metrics, breakdown, parse_authors,
 )
@@ -36,6 +44,10 @@ REASON_LABELS: dict[str, str] = {
 }
 CONVENTION_REASONS = ("FRAMEWORK_GUARD", "INTERNAL_STANDARD", "PROJECT_CONTEXT")
 DEFAULT_REVIEW_DAYS = 30
+NOISY_MIN_DECIDED = 5
+NOISY_FP_THRESHOLD = 0.25
+MECHANICAL_MIN_COUNT = 3
+MECHANICAL_CATEGORIES = {"规范", "代码规范", "日志", "注释", "风格", "隐性规格", "命名", "格式"}
 
 router = APIRouter(tags=["reviews"])
 
@@ -155,14 +167,45 @@ def pending_topics_count(user: CurrentUser, db: DbSession):
     return {"count": count_pending_topics(db, run_ids)}
 
 
+def _annotate_category_noise(
+    categories: list[dict],
+    *,
+    min_decided: int = NOISY_MIN_DECIDED,
+    fp_threshold: float = NOISY_FP_THRESHOLD,
+) -> list[dict]:
+    out = []
+    for item in categories:
+        decided = int(item.get("decided_total") or 0)
+        false_rate = item.get("false_rate")
+        alert = decided >= min_decided and false_rate is not None and false_rate >= fp_threshold
+        out.append({**item, "noise_alert": alert})
+    return out
+
+
+def _nudgeable_team_ids(db, user: User, available_ids: list[str]) -> list[str]:
+    if not available_ids:
+        return []
+    if user.system_role == SystemRole.ROOT:
+        return list(available_ids)
+    return list(db.scalars(
+        select(TeamMember.team_id).where(
+            TeamMember.user_id == user.id,
+            TeamMember.team_id.in_(available_ids),
+            TeamMember.status == TeamMemberStatus.ACTIVE,
+            TeamMember.role.in_((TeamMemberRole.OWNER, TeamMemberRole.ADMIN)),
+        )
+    ).all())
+
+
 @router.get("/reviews/stats")
-def stats(db: DbSession, scope: Scope):
+def stats(db: DbSession, user: CurrentUser, scope: Scope):
     available, ids, _, _ = scope
     count, topics = db.execute(select(func.count(), func.count(func.distinct(Run.topic_id))).where(Run.id.in_(ids))).one()
     unique = {}
     weekly = defaultdict(dict)
     # Read only the columns needed for ratios. A repeated finding counts once in each week.
-    query = (select(Run.created_at, Issue.id, Issue.status, Issue.item_kind, Issue.category)
+    query = (select(Run.created_at, Issue.id, Issue.status, Issue.item_kind, Issue.category,
+                    Issue.topic_id, Issue.author_name, Issue.author_email)
              .select_from(Run).outerjoin(Occurrence).outerjoin(Issue, Issue.id == Occurrence.issue_id)
              .where(Run.id.in_(ids)))
     for row in db.execute(query):
@@ -171,9 +214,165 @@ def stats(db: DbSession, scope: Scope):
         if row.id:
             bucket[row.id] = unique[row.id] = row
     rows = list(unique.values())
-    return dict(teams=available, runs=count, topics=topics, pending_topics=count_pending_topics(db, ids), **metrics(rows),
-                weekly=[dict(label=k, **metrics(list(v.values()))) for k, v in sorted(weekly.items())],
-                categories=breakdown([i for i in rows if i.item_kind == "FINDING"], lambda i: i.category))
+    categories = _annotate_category_noise(breakdown([i for i in rows if i.item_kind == "FINDING"], lambda i: i.category))
+    my_pending_rows = [
+        r for r in rows
+        if r.item_kind == "FINDING" and r.status == "PENDING" and issue_belongs_to_user(r, user)
+    ]
+    return dict(
+        teams=available,
+        runs=count,
+        topics=topics,
+        pending_topics=count_pending_topics(db, ids),
+        my_pending=len(my_pending_rows),
+        my_pending_topics=len({r.topic_id for r in my_pending_rows}),
+        nudgeable_team_ids=_nudgeable_team_ids(db, user, list(available.keys())),
+        noise_policy={"min_decided": NOISY_MIN_DECIDED, "fp_threshold": NOISY_FP_THRESHOLD},
+        **metrics(rows),
+        weekly=[dict(label=k, **metrics(list(v.values()))) for k, v in sorted(weekly.items())],
+        categories=categories,
+    )
+
+
+@router.get("/dsh/reviews/noisy-categories", include_in_schema=False)
+def dsh_noisy_categories(
+    db: DbSession,
+    settings: CurrentSettings,
+    internal_token: InternalToken = None,
+    team_ids: str = "",
+    days: int = Query(DEFAULT_REVIEW_DAYS, ge=1, le=365),
+    min_decided: int = Query(NOISY_MIN_DECIDED, ge=1, le=200),
+    fp_threshold: float = Query(NOISY_FP_THRESHOLD, ge=0.05, le=1.0),
+):
+    _check_bridge(settings, internal_token)
+    cutoff = local_now() - timedelta(days=days)
+    team_list = [t.strip() for t in team_ids.split(",") if t.strip()]
+    clauses = [Run.created_at >= cutoff, Issue.item_kind == "FINDING"]
+    if team_list:
+        clauses.append(Issue.team_id.in_(team_list))
+    rows = db.execute(
+        select(Issue.id, Issue.category, Issue.severity, Issue.status, Issue.title)
+        .select_from(Run)
+        .join(Occurrence, Occurrence.run_id == Run.id)
+        .join(Issue, Issue.id == Occurrence.issue_id)
+        .where(*clauses)
+    ).all()
+    unique: dict[str, tuple] = {}
+    for row in rows:
+        unique[row.id] = row
+
+    by_cat: dict[str, list] = defaultdict(list)
+    mech_groups: dict[tuple[str, str], list[str]] = defaultdict(list)
+    for row in unique.values():
+        by_cat[row.category].append(row)
+        if row.status != "FALSE_POSITIVE" and (row.severity == "P2" or row.category in MECHANICAL_CATEGORIES):
+            mech_groups[(row.category, row.severity)].append(row.title)
+
+    noisy = []
+    for cat, items in by_cat.items():
+        decided = sum(1 for i in items if i.status != "PENDING")
+        fp = sum(1 for i in items if i.status == "FALSE_POSITIVE")
+        rejected = sum(1 for i in items if i.status == "REJECTED")
+        fp_rate = fp / decided if decided else 0.0
+        if decided >= min_decided and fp_rate >= fp_threshold:
+            noisy.append({
+                "category": cat,
+                "decided": decided,
+                "false_positive": fp,
+                "rejected": rejected,
+                "fp_rate": round(fp_rate, 4),
+            })
+    noisy.sort(key=lambda item: (-item["fp_rate"], -item["decided"], item["category"]))
+
+    recurring_mechanical = []
+    for (cat, sev), titles in mech_groups.items():
+        if len(titles) >= MECHANICAL_MIN_COUNT:
+            recurring_mechanical.append({
+                "category": cat,
+                "severity": sev,
+                "count": len(titles),
+                "sample_titles": list(dict.fromkeys(titles))[:5],
+            })
+    recurring_mechanical.sort(key=lambda item: (-item["count"], item["category"]))
+
+    return {
+        "days": days,
+        "threshold": {"min_decided": min_decided, "fp_threshold": fp_threshold},
+        "noisy_categories": noisy,
+        "recurring_mechanical": recurring_mechanical,
+    }
+
+
+@router.get("/reviews/eval-dataset")
+def eval_dataset(db: DbSession, scope: Scope):
+    available, run_ids, _, _ = scope
+    last_run = aliased(Run)
+    rows = db.execute(
+        issues_in(run_ids)
+        .add_columns(
+            Topic.title,
+            Topic.story_id,
+            Topic.env_code,
+            Topic.branch,
+            last_run.branch,
+            last_run.base_commit,
+            last_run.head_commit,
+        )
+        .join(Topic, Topic.id == Issue.topic_id)
+        .outerjoin(last_run, last_run.id == Issue.last_seen_run_id)
+        .order_by(Issue.created_at.desc(), Issue.id)
+    ).all()
+
+    positives = []
+    negatives = []
+    for issue, topic_title, story_id, env_code, topic_branch, run_branch, base_commit, head_commit in rows:
+        record = {
+            "id": issue.id,
+            "team_id": issue.team_id,
+            "team_name": available.get(issue.team_id, ""),
+            "review_type": issue.review_type,
+            "env_code": env_code,
+            "topic_title": topic_title,
+            "story_id": story_id,
+            "branch": run_branch or topic_branch,
+            "source_branch": issue.source_branch,
+            "base_commit": base_commit,
+            "head_commit": head_commit,
+            "item_kind": issue.item_kind,
+            "status": issue.status,
+            "severity": issue.severity,
+            "category": issue.category,
+            "title": issue.title,
+            "location": issue.location,
+            "trigger_text": issue.trigger_text,
+            "mechanism_text": issue.mechanism_text,
+            "impact_text": issue.impact_text,
+            "suggestion_text": issue.suggestion_text,
+            "decision_reason": issue.decision_reason,
+            "decision_note": (issue.decision_note or "").strip(),
+            "created_at": issue.created_at.isoformat() if issue.created_at else None,
+        }
+        if issue.item_kind == "HUMAN_MISSED" or (
+            issue.item_kind == "FINDING" and issue.status in ("ADOPTED", "AUTO_FIXED")
+        ):
+            positives.append(record)
+        elif issue.item_kind == "FINDING" and (
+            issue.status == "FALSE_POSITIVE"
+            or (
+                issue.status == "REJECTED"
+                and (issue.decision_reason in CONVENTION_REASONS or bool(record["decision_note"]))
+            )
+        ):
+            negatives.append(record)
+
+    return {
+        "exported_at": local_now().isoformat(),
+        "noise_policy": {"min_decided": NOISY_MIN_DECIDED, "fp_threshold": NOISY_FP_THRESHOLD},
+        "positive_count": len(positives),
+        "negative_count": len(negatives),
+        "positives": positives,
+        "negatives": negatives,
+    }
 
 
 def fields(row):
@@ -187,24 +386,43 @@ def paginate(db, query, page, size):
 
 
 @router.get("/reviews/runs")
-def runs(db: DbSession, scope: Scope, page: Page = 1, size: Size = 20, pending_only: bool = False):
+def runs(db: DbSession, user: CurrentUser, scope: Scope, page: Page = 1, size: Size = 20,
+         pending_only: bool = False, mine_only: bool = False):
     run_ids = scope[1]
     if pending_only:
         run_ids = pending_findings_in(run_ids).with_only_columns(Occurrence.run_id).distinct()
     query = (select(Run, Topic).join(Topic).where(Run.id.in_(run_ids))
              .order_by(Run.created_at.desc(), Run.round_no.desc(), Run.id))
-    total, rows = paginate(db, query, page, size)
-    groups = defaultdict(list)
-    for key, issue in db.execute(select(Occurrence.run_id, Issue).join(Issue, Issue.id == Occurrence.issue_id)
-                                .where(Occurrence.run_id.in_([r.id for r, _ in rows]))):
-        groups[key].append(issue)
+    if mine_only:
+        all_rows = db.execute(query).all()
+        groups = defaultdict(list)
+        if all_rows:
+            for key, issue in db.execute(
+                select(Occurrence.run_id, Issue).join(Issue, Issue.id == Occurrence.issue_id)
+                .where(Occurrence.run_id.in_([r.id for r, _ in all_rows]))
+            ):
+                groups[key].append(issue)
+        filtered = []
+        for r, topic in all_rows:
+            run_authors = parse_authors(r.authors_json) or parse_authors(topic.authors_json)
+            if authors_match_user(run_authors, user) or any(issue_belongs_to_user(i, user) for i in groups[r.id]):
+                filtered.append((r, topic))
+        total = len(filtered)
+        rows = filtered[(page - 1) * size: page * size]
+    else:
+        total, rows = paginate(db, query, page, size)
+        groups = defaultdict(list)
+        for key, issue in db.execute(select(Occurrence.run_id, Issue).join(Issue, Issue.id == Occurrence.issue_id)
+                                    .where(Occurrence.run_id.in_([r.id for r, _ in rows]))):
+            groups[key].append(issue)
     return dict(total=total, items=[
         {
             **fields(r),
             "title": topic.title,
             "story_id": topic.story_id,
             "branch": r.branch or topic.branch,
-            "authors": parse_authors(r.authors_json) or parse_authors(topic.authors_json),
+            "authors": (run_authors := parse_authors(r.authors_json) or parse_authors(topic.authors_json)),
+            "is_mine": authors_match_user(run_authors, user) or any(issue_belongs_to_user(i, user) for i in groups[r.id]),
             **metrics(groups[r.id]),
         }
         for r, topic in rows
@@ -212,8 +430,8 @@ def runs(db: DbSession, scope: Scope, page: Page = 1, size: Size = 20, pending_o
 
 
 @router.get("/reviews/issues")
-def issues(db: DbSession, scope: Scope, status: str = "", category: str = "", item_kind: str = "",
-           page: Page = 1, size: Size = 20):
+def issues(db: DbSession, user: CurrentUser, scope: Scope, status: str = "", category: str = "", item_kind: str = "",
+           page: Page = 1, size: Size = 20, mine_only: bool = False):
     available, ids, kw, topic_id = scope
     query = issues_in(ids).add_columns(Topic.title, Topic.story_id).join(Topic)
     for column, value in [(Issue.status, status), (Issue.category, category), (Issue.item_kind, item_kind)]:
@@ -225,7 +443,13 @@ def issues(db: DbSession, scope: Scope, status: str = "", category: str = "", it
             Topic.story_id.ilike(pat), Topic.title.ilike(pat),
             Issue.author_name.ilike(pat), Issue.title.ilike(pat), Issue.location.ilike(pat), Issue.source_branch.ilike(pat),
         ))
-    total, rows = paginate(db, query.order_by(Issue.created_at.desc(), Issue.id), page, size)
+    ordered_query = query.order_by(Issue.created_at.desc(), Issue.id)
+    if mine_only:
+        matched_rows = [row for row in db.execute(ordered_query).all() if issue_belongs_to_user(row[0], user)]
+        total = len(matched_rows)
+        rows = matched_rows[(page - 1) * size: page * size]
+    else:
+        total, rows = paginate(db, ordered_query, page, size)
     topic_title = (
         db.scalar(select(Topic.title).where(Topic.id == topic_id, Topic.team_id.in_(available.keys())))
         if topic_id else None
@@ -233,16 +457,23 @@ def issues(db: DbSession, scope: Scope, status: str = "", category: str = "", it
     return dict(
         total=total,
         topic_title=topic_title,
-        items=[{**fields(i), "topic_title": t, "story_id": story_id} for i, t, story_id in rows],
+        items=[
+            {**fields(i), "topic_title": t, "story_id": story_id, "is_mine": issue_belongs_to_user(i, user)}
+            for i, t, story_id in rows
+        ],
     )
 
 
 @router.get("/reviews/topics")
-def topics(db: DbSession, scope: Scope, page: Page = 1, size: Size = 20, pending_only: bool = False):
+def topics(db: DbSession, user: CurrentUser, scope: Scope, page: Page = 1, size: Size = 20, pending_only: bool = False,
+           category: str = "", mine_only: bool = False):
     _, run_ids, _, _ = scope
     query = select(Run, Topic).join(Topic).where(Run.id.in_(run_ids))
     if pending_only:
         query = query.where(Topic.id.in_(pending_review_topic_ids(run_ids)))
+    if category:
+        cat_topics = issues_in(run_ids).where(Issue.category == category).with_only_columns(Issue.topic_id).distinct()
+        query = query.where(Topic.id.in_(cat_topics))
     scoped_runs = db.execute(query.order_by(Run.created_at.desc(), Run.round_no.desc(), Run.id)).all()
     grouped: dict[str, dict] = {}
     for run, topic in scoped_runs:
@@ -252,21 +483,18 @@ def topics(db: DbSession, scope: Scope, page: Page = 1, size: Size = 20, pending
             grouped[topic.id] = entry
         entry["runs"].append(run)
     ordered = list(grouped.values())
-    total = len(ordered)
-    page_entries = ordered[(page - 1) * size: page * size]
-    page_topic_ids = [e["topic"].id for e in page_entries]
 
+    all_topic_ids = [e["topic"].id for e in ordered]
     topic_issues: dict[str, list[Issue]] = defaultdict(list)
-    if page_topic_ids:
-        for issue in db.scalars(issues_in(run_ids).where(Issue.topic_id.in_(page_topic_ids))):
-            topic_issues[issue.topic_id].append(issue)
+    if all_topic_ids:
+        target_ids = all_topic_ids if mine_only else [e["topic"].id for e in ordered[(page - 1) * size: page * size]]
+        if target_ids:
+            for issue in db.scalars(issues_in(run_ids).where(Issue.topic_id.in_(target_ids))):
+                topic_issues[issue.topic_id].append(issue)
 
-    items = []
-    for entry in page_entries:
+    def _entry_authors(entry: dict) -> list[str]:
         topic: Topic = entry["topic"]
         topic_runs: list[Run] = entry["runs"]
-        latest = topic_runs[0]
-        m = metrics(topic_issues[topic.id])
         all_authors: list[str] = []
         seen_authors: set[str] = set()
         for name in parse_authors(topic.authors_json) + [
@@ -276,6 +504,27 @@ def topics(db: DbSession, scope: Scope, page: Page = 1, size: Size = 20, pending
             if key not in seen_authors:
                 seen_authors.add(key)
                 all_authors.append(name)
+        return all_authors
+
+    def _entry_is_mine(entry: dict, all_authors: list[str]) -> bool:
+        tid = entry["topic"].id
+        return authors_match_user(all_authors, user) or any(
+            issue_belongs_to_user(i, user) for i in topic_issues[tid]
+        )
+
+    if mine_only:
+        ordered = [e for e in ordered if _entry_is_mine(e, _entry_authors(e))]
+
+    total = len(ordered)
+    page_entries = ordered[(page - 1) * size: page * size]
+
+    items = []
+    for entry in page_entries:
+        topic: Topic = entry["topic"]
+        topic_runs: list[Run] = entry["runs"]
+        latest = topic_runs[0]
+        m = metrics(topic_issues[topic.id])
+        all_authors = _entry_authors(entry)
         items.append({
             "topic_id": topic.id,
             "team_id": topic.team_id,
@@ -285,6 +534,7 @@ def topics(db: DbSession, scope: Scope, page: Page = 1, size: Size = 20, pending
             "env_code": topic.env_code,
             "branch": latest.branch or topic.branch,
             "authors": all_authors,
+            "is_mine": _entry_is_mine(entry, all_authors),
             "round_count": len(topic_runs),
             "total_rounds": topic.run_count,
             "latest_run_id": latest.id,
@@ -564,6 +814,167 @@ def publish_conventions(payload: PublishConventionsPayload, user: CurrentUser, d
     db.commit()
     query = urlencode({"view": "knowledge", "knowledge": note.id, "teamId": team.id})
     return {"ok": True, "note_id": note.id, "team_id": team.id, "path": f"/notes?{query}"}
+
+
+@router.post("/reviews/topics/{topic_id}/nudge")
+def nudge_topic(topic_id: str, user: CurrentUser, db: DbSession, settings: CurrentSettings):
+    begin_write(db)
+    topic = accessible(db, user, Topic, topic_id, True)
+    if user.system_role != SystemRole.ROOT:
+        is_admin = db.scalar(
+            select(TeamMember.id).where(
+                TeamMember.team_id == topic.team_id,
+                TeamMember.user_id == user.id,
+                TeamMember.status == TeamMemberStatus.ACTIVE,
+                TeamMember.role.in_((TeamMemberRole.OWNER, TeamMemberRole.ADMIN)),
+            )
+        )
+        if not is_admin:
+            raise HTTPException(403, "仅团队管理员或系统管理员可发送评审催办")
+
+    pending_issues = db.scalars(
+        select(Issue)
+        .where(Issue.topic_id == topic.id, Issue.item_kind == "FINDING", Issue.status == "PENDING")
+        .order_by(Issue.severity.asc(), Issue.id.asc())
+    ).all()
+    if not pending_issues:
+        raise HTTPException(422, "该主题当前没有待处理问题")
+
+    cooldown_since = local_now() - timedelta(minutes=30)
+    recent_nudge = db.scalar(
+        select(AuditLog.id).where(
+            AuditLog.action == "REVIEW_TOPIC_NUDGED",
+            AuditLog.resource_id == topic.id,
+            AuditLog.created_at >= cooldown_since,
+        ).limit(1)
+    )
+    if recent_nudge is not None:
+        raise HTTPException(429, "30 分钟内已催办过该主题，请稍后再试")
+
+    team_users = db.scalars(
+        select(User)
+        .join(TeamMember, TeamMember.user_id == User.id)
+        .where(
+            TeamMember.team_id == topic.team_id,
+            TeamMember.status == TeamMemberStatus.ACTIVE,
+            User.status == UserStatus.ACTIVE,
+        )
+    ).all()
+    owner_issues: dict[str, list[Issue]] = defaultdict(list)
+    direct_emp_issues: dict[str, list[Issue]] = defaultdict(list)
+    for issue in pending_issues:
+        matched = match_user_for_author(team_users, issue.author_name, issue.author_email)
+        if matched is not None:
+            owner_issues[matched.id].append(issue)
+        else:
+            emp_no = extract_employee_no(issue.author_name, issue.author_email)
+            if emp_no is not None:
+                direct_emp_issues[emp_no].append(issue)
+
+    if not owner_issues and not direct_emp_issues:
+        topic_authors = parse_authors(topic.authors_json)
+        fallback_users = match_users_for_authors(team_users, topic_authors)
+        for member in fallback_users:
+            owner_issues[member.id] = list(pending_issues)
+        if not owner_issues:
+            for author in topic_authors:
+                emp_no = extract_employee_no(author, None)
+                if emp_no is not None:
+                    direct_emp_issues[emp_no] = list(pending_issues)
+
+    if not owner_issues and not direct_emp_issues:
+        raise HTTPException(422, "未匹配到责任开发账号或工号，请先在设置中配置成员工号")
+
+    user_by_id = {u.id: u for u in team_users}
+    ts = int(local_now().timestamp())
+    notified_names: list[str] = []
+    review_path = f"/reviews?{urlencode({'tab': 'issues', 'status': 'PENDING', 'team_id': topic.team_id, 'topic_id': topic.id, 'mine': '1'})}"
+    review_url = public_route_url(review_path, settings)
+
+    for target_id, target_issues in owner_issues.items():
+        target_user = user_by_id.get(target_id)
+        if target_user is None:
+            continue
+        top_titles = "、".join(f"[{i.severity}]{i.title}" for i in target_issues[:3])
+        if len(target_issues) > 3:
+            top_titles += f" 等 {len(target_issues)} 项"
+        title = f"【评审催办】{topic.title} 有 {len(target_issues)} 个待处理问题"
+        body = f"{user.nickname} 提醒你尽快处理「{topic.title}」的 {len(target_issues)} 个待处理评审问题：{top_titles}"
+        ext_msg = f"【评审催办】{body}；点击处理：{review_url}"
+        event_key = f"review-nudge:{topic.id}:{target_id}:{ts}"
+        notification_dispatcher.dispatch_event(
+            db,
+            event="REVIEW_TOPIC_NUDGED",
+            participant_ids=[target_id],
+            actor_user_id=user.id,
+            include_actor=True,
+            in_app_type=NotificationType.CODE_REVIEW_REPORT,
+            external_type=NotificationType.CODE_REVIEW_REPORT,
+            title=title,
+            body=body,
+            external_message=ext_msg,
+            data_json={
+                "eventType": "REVIEW_TOPIC_NUDGED",
+                "eventKey": event_key,
+                "teamId": topic.team_id,
+                "topicId": topic.id,
+                "url": review_url,
+                "reviewUrl": review_url,
+                "reviewPath": review_path,
+                "targeted": True,
+                "myPendingCount": len(target_issues),
+            },
+            event_key=event_key,
+            settings=settings,
+            commit=False,
+        )
+        notified_names.append(target_user.nickname)
+
+    for emp_no, target_issues in direct_emp_issues.items():
+        top_titles = "、".join(f"[{i.severity}]{i.title}" for i in target_issues[:3])
+        if len(target_issues) > 3:
+            top_titles += f" 等 {len(target_issues)} 项"
+        direct_path = f"/reviews?{urlencode({'tab': 'issues', 'status': 'PENDING', 'team_id': topic.team_id, 'topic_id': topic.id, 'q': emp_no})}"
+        direct_url = public_route_url(direct_path, settings)
+        body = f"{user.nickname} 提醒你尽快处理「{topic.title}」的 {len(target_issues)} 个待处理评审问题：{top_titles}"
+        ext_msg = f"【评审催办】{body}；点击处理：{direct_url}"
+        event_key = f"review-nudge:{topic.id}:emp:{emp_no}:{ts}"
+        external_notification_service.add_direct_external_notification(
+            db,
+            emp_no,
+            NotificationType.CODE_REVIEW_REPORT,
+            ext_msg,
+            delivery_key=event_key,
+            data_json={
+                "eventType": "REVIEW_TOPIC_NUDGED",
+                "eventKey": event_key,
+                "teamId": topic.team_id,
+                "topicId": topic.id,
+                "url": direct_url,
+                "reviewUrl": direct_url,
+                "reviewPath": direct_path,
+                "targeted": True,
+                "directEmployeeNo": emp_no,
+                "myPendingCount": len(target_issues),
+            },
+            settings=settings,
+        )
+        notified_names.append(f"工号 {emp_no}")
+
+    db.add(AuditLog(
+        team_id=topic.team_id,
+        actor_user_id=user.id,
+        resource_id=topic.id,
+        resource_type="REVIEW_TOPIC",
+        action="REVIEW_TOPIC_NUDGED",
+        metadata_json={
+            "notified_user_ids": list(owner_issues.keys()),
+            "notified_employee_nos": list(direct_emp_issues.keys()),
+            "pending_count": len(pending_issues),
+        },
+    ))
+    db.commit()
+    return {"ok": True, "notified_users": notified_names, "pending_count": len(pending_issues)}
 
 
 @router.post("/reviews/runs/{run_id}/missed")

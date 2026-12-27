@@ -86,7 +86,7 @@ class ExternalNotificationDelivery(Base):
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
-    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    user_id: Mapped[str | None] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=True)
     username: Mapped[str] = mapped_column(String(80), nullable=False)
     notification_type: Mapped[NotificationType] = mapped_column(
         SqlEnum(NotificationType, native_enum=False, length=32), nullable=False

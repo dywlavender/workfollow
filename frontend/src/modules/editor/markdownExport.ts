@@ -46,6 +46,8 @@ function renderInline(node: MarkdownNode): string {
       if (type === 'bold') value = `**${value}**`
       else if (type === 'italic') value = `*${value}*`
       else if (type === 'strike') value = `~~${value}~~`
+      else if (type === 'underline') value = `<u>${value}</u>`
+      else if (type === 'highlight') value = `==${value}==`
       else if (type === 'code') value = `\`${String(node.text ?? '').replace(/`/g, '\\`')}\``
       else if (type === 'link') {
         const href = typeof mark.attrs?.href === 'string' ? mark.attrs.href.trim() : ''
@@ -67,6 +69,23 @@ function renderInline(node: MarkdownNode): string {
     const taskId = typeof taskAttrs.taskId === 'string' ? taskAttrs.taskId : '代办'
     return `[[${escapeText(taskId)}]]`
   }
+  if (node.type === 'wikiLink') {
+    const attrs = attrsOf(node)
+    const title = typeof attrs.title === 'string' && attrs.title ? attrs.title : '未命名'
+    return `[[${escapeText(title)}]]`
+  }
+  if (node.type === 'mathInline') {
+    const latex = typeof attrsOf(node).latex === 'string' ? String(attrsOf(node).latex) : ''
+    return latex ? `$${latex}$` : ''
+  }
+  if (node.type === 'dateChip') {
+    const date = typeof attrsOf(node).date === 'string' ? String(attrsOf(node).date) : ''
+    return date
+  }
+  if (node.type === 'inlineTag') {
+    const name = typeof attrsOf(node).name === 'string' ? String(attrsOf(node).name) : ''
+    return name ? `#${name}` : ''
+  }
   return childrenOf(node).map(renderInline).join('')
 }
 
@@ -82,8 +101,13 @@ function renderTable(node: MarkdownNode, depth: number): string {
     const values = cells.map((cell) => escapeTableCell(renderInlineContent(childrenOf(cell).flatMap(childrenOf))))
     return `| ${values.join(' | ')} |`
   })
-  const width = Math.max(1, childrenOf(rows[0]).length)
-  const divider = `| ${Array.from({ length: width }, () => '---').join(' | ')} |`
+  const firstCells = childrenOf(rows[0]).filter((c) => c.type === 'tableCell' || c.type === 'tableHeader')
+  const width = Math.max(1, firstCells.length)
+  const alignments = Array.from({ length: width }, (_, i) => {
+    const align = String(attrsOf(firstCells[i] ?? {}).align ?? '')
+    return align === 'center' ? ':---:' : align === 'right' ? '---:' : align === 'left' ? ':---' : '---'
+  })
+  const divider = `| ${alignments.join(' | ')} |`
   const indent = '  '.repeat(depth)
   return [renderedRows[0], divider, ...renderedRows.slice(1)].map((line) => `${indent}${line}`).join('\n')
 }
@@ -112,31 +136,71 @@ function renderList(node: MarkdownNode, depth: number): string {
 
 function renderBlock(node: MarkdownNode, depth = 0): string {
   const children = childrenOf(node)
+  const indent = '  '.repeat(depth)
   if (node.type === 'paragraph') return renderInlineContent(children)
   if (node.type === 'heading') {
     const level = Math.max(1, Math.min(6, Number(attrsOf(node).level) || 1))
     return `${'#'.repeat(level)} ${renderInlineContent(children)}`
   }
   if (node.type === 'blockquote') {
-    return renderBlocks(children, depth).split('\n').map((line) => `${'  '.repeat(depth)}> ${line}`).join('\n')
+    return renderBlocks(children, depth).split('\n').map((line) => `${indent}> ${line}`).join('\n')
+  }
+  if (node.type === 'callout') {
+    const attrs = attrsOf(node)
+    const kind = String(attrs.kind || 'note').toUpperCase()
+    const title = typeof attrs.title === 'string' && attrs.title.trim() ? ` ${attrs.title.trim()}` : ''
+    const inner = renderBlocks(children, depth)
+    const lines = [`${indent}> [!${kind}]${title}`]
+    if (inner) lines.push(...inner.split('\n').map((line) => `${indent}> ${line}`))
+    return lines.join('\n')
+  }
+  if (node.type === 'toggle') {
+    const label = String(attrsOf(node).label || '折叠内容')
+    const inner = renderBlocks(children, depth)
+    return `${indent}<details>\n${indent}<summary>${label}</summary>\n\n${inner}\n\n${indent}</details>`
+  }
+  if (node.type === 'mathBlock') {
+    const latex = typeof attrsOf(node).latex === 'string' ? String(attrsOf(node).latex) : ''
+    return latex ? `${indent}$$\n${latex}\n${indent}$$` : ''
+  }
+  if (node.type === 'columns') {
+    return children.map((col) => renderBlocks(childrenOf(col), depth)).filter(Boolean).join('\n\n')
+  }
+  if (node.type === 'column') {
+    return renderBlocks(children, depth)
+  }
+  if (node.type === 'fileCard') {
+    const attrs = attrsOf(node)
+    const name = typeof attrs.name === 'string' ? attrs.name : '附件'
+    const attachmentId = typeof attrs.attachmentId === 'string' ? attrs.attachmentId : ''
+    const url = typeof attrs.url === 'string' && attrs.url
+      ? attrs.url
+      : (attachmentId ? `/api/attachments/${attachmentId}` : '')
+    return url ? `${indent}[${escapeText(name)}](${escapeUrl(url)})` : `${indent}[附件: ${escapeText(name)}]`
+  }
+  if (node.type === 'bookmark') {
+    const attrs = attrsOf(node)
+    const href = typeof attrs.href === 'string' ? attrs.href : ''
+    const title = typeof attrs.title === 'string' && attrs.title ? attrs.title : href
+    return href ? `${indent}[${escapeText(title)}](${escapeUrl(href)})` : ''
   }
   if (node.type === 'bulletList' || node.type === 'orderedList' || node.type === 'taskList') return renderList(node, depth)
   if (node.type === 'codeBlock') {
-    const language = typeof attrsOf(node).language === 'string' ? attrsOf(node).language : ''
+    const attrs = attrsOf(node)
+    const language = typeof attrs.language === 'string' ? attrs.language : ''
     const code = children.map((child) => String(child.text ?? '')).join('')
-    return `${'  '.repeat(depth)}\`\`\`${language}\n${code}\n${'  '.repeat(depth)}\`\`\``
+    return `${indent}\`\`\`${language}\n${code}\n${indent}\`\`\``
   }
-  if (node.type === 'horizontalRule') return `${'  '.repeat(depth)}---`
+  if (node.type === 'horizontalRule') return `${indent}---`
   if (node.type === 'table') return renderTable(node, depth)
   if (node.type === 'diagramBlock') {
-    // v1 边界：预览图走附件 URL（与图片一致，需登录访问）；离线打包导出在 backlog。
     const attrs = attrsOf(node)
     const previewId = typeof attrs.previewAttachmentId === 'string' ? attrs.previewAttachmentId : ''
     if (!previewId) return ''
     const title = typeof attrs.title === 'string' && attrs.title ? attrs.title : '流程图'
-    return `${'  '.repeat(depth)}![${escapeText(title)}](/api/attachments/${previewId}?v=${Number(attrs.revision) || 1})`
+    return `${indent}![${escapeText(title)}](/api/attachments/${previewId}?v=${Number(attrs.revision) || 1})`
   }
-  if (node.type === 'image' || node.type === 'taskReference') return `${'  '.repeat(depth)}${renderInline(node)}`
+  if (node.type === 'image' || node.type === 'taskReference') return `${indent}${renderInline(node)}`
   if (node.type === 'doc') return renderBlocks(children, depth)
   return children.length ? renderBlocks(children, depth) : renderInline(node)
 }

@@ -253,6 +253,8 @@ export async function auditWorker(name,args,signal) {
     cfg.home = home
     cfg.bridge = bridge
     cfg.configDir = dirname(path)
+    cfg.workfollowUrl = httpUrl(bridge.workfollow_api_url || autoCfg.workfollow_api_url || 'http://127.0.0.1:8123', 'workfollow_api_url')
+    cfg.internalToken = process.env.WF_DSH_INTERNAL_TOKEN || bridge.internal_token || ''
   }
   const base = httpUrl(bridge.workfollow_api_url || autoCfg.workfollow_api_url ||
     'http://127.0.0.1:8123', 'workfollow_api_url')
