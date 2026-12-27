@@ -766,8 +766,8 @@ textarea { resize: vertical; }
 .save-state.saved { color: var(--color-success); }
 .save-state.error { color: var(--color-danger); }
 .editor-toolbar { display: flex; flex-wrap: wrap; gap: 2px; margin: 0 24px; padding: 4px; border-bottom: 1px solid var(--color-border-subtle); }
-.editor-toolbar button { min-width: 28px; height: 28px; display: inline-grid; place-items: center; padding: 0 5px; border: 0; border-radius: var(--radius-xs); background: transparent; color: var(--color-text-secondary); font-size: var(--font-size-caption); }
-.editor-toolbar button:hover, .editor-toolbar button:focus-visible, .editor-toolbar button.active { background: var(--color-accent-soft); color: var(--color-accent); outline: none; }
+.editor-toolbar button:not(:where(.wf-swatch)) { min-width: 28px; height: 28px; display: inline-grid; place-items: center; padding: 0 5px; border: 0; border-radius: var(--radius-xs); background: transparent; color: var(--color-text-secondary); font-size: var(--font-size-caption); }
+.editor-toolbar button:not(:where(.wf-swatch)):is(:hover, :focus-visible, .active) { background: var(--color-accent-soft); color: var(--color-accent); outline: none; }
 .table-insert-host { position: relative; }
 .table-size-picker { position: absolute; top: calc(100% + 7px); left: 0; z-index: 45; width: max-content; max-width: min(300px, calc(100vw - 24px)); padding: 9px; border: 1px solid var(--color-border-subtle); border-radius: var(--radius-md); background: var(--color-bg-surface); box-shadow: var(--popover-shadow); }
 .table-size-picker > strong { display: block; margin-bottom: 7px; color: var(--color-text-primary); font-size: var(--font-size-caption); font-weight: var(--font-weight-semibold); }
@@ -788,8 +788,8 @@ textarea { resize: vertical; }
 .note-color-swatch.default span::after { position: absolute; top: 6px; left: 0; width: 14px; height: 1px; background: var(--color-danger); content: ""; transform: rotate(-42deg); }
 .selection-menu-host { position: relative; }
 .selection-menu { display: flex; align-items: center; gap: 2px; padding: 4px; border: 1px solid var(--color-border); border-radius: var(--radius-sm); background: var(--color-bg-surface); box-shadow: var(--popover-shadow); }
-.selection-menu button { min-height: 28px; padding: 0 8px; border: 0; border-radius: var(--radius-xs); background: transparent; color: var(--color-text-secondary); font-size: var(--font-size-caption); }
-.selection-menu button:hover, .selection-menu button:focus-visible { background: var(--color-accent-soft); color: var(--color-accent); outline: none; }
+.selection-menu button:not(:where(.wf-swatch)) { min-height: 28px; padding: 0 8px; border: 0; border-radius: var(--radius-xs); background: transparent; color: var(--color-text-secondary); font-size: var(--font-size-caption); }
+.selection-menu button:not(:where(.wf-swatch)):is(:hover, :focus-visible) { background: var(--color-accent-soft); color: var(--color-accent); outline: none; }
 .tiptap-editor { min-height: 0; flex: 1; overflow: auto; scrollbar-gutter: stable; }
 .tiptap-editor .tiptap { max-width: 960px; min-height: 320px; margin: 0 auto; padding: 24px 34px 56px; color: var(--color-text-primary); font-size: var(--font-size-body); line-height: 1.75; outline: none; }
 .note-editor-collaboration-fallback {
@@ -1122,8 +1122,8 @@ body.task-list-resizing { cursor: col-resize; user-select: none; }
 .task-body-editor .tiptap [data-task-block="tag"] { padding: 2px 5px; border-radius: var(--radius-xs); background: var(--color-accent-soft); color: var(--color-accent); font-size: var(--font-size-label); }
 .task-editor-selection-menu-host { position: relative; z-index: 80; }
 .task-editor-selection-menu { display: flex; align-items: center; gap: 2px; max-width: min(560px, calc(100vw - 24px)); padding: 4px; border: 1px solid var(--color-border); border-radius: var(--radius-md); background: var(--color-bg-surface); box-shadow: var(--popover-shadow); }
-.task-editor-selection-menu button { min-width: 27px; min-height: 28px; display: grid; place-items: center; padding: 0 6px; border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--color-text-secondary); font-size: var(--font-size-caption); }
-.task-editor-selection-menu button:hover, .task-editor-selection-menu button:focus-visible, .task-editor-selection-menu button.active { background: var(--color-accent-soft); color: var(--color-accent); outline: none; }
+.task-editor-selection-menu button:not(:where(.wf-swatch)) { min-width: 27px; min-height: 28px; display: grid; place-items: center; padding: 0 6px; border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--color-text-secondary); font-size: var(--font-size-caption); }
+.task-editor-selection-menu button:not(:where(.wf-swatch)):is(:hover, :focus-visible, .active) { background: var(--color-accent-soft); color: var(--color-accent); outline: none; }
 .task-editor-color-group { display: inline-flex; align-items: center; gap: 2px; padding: 0 3px; border-left: 1px solid var(--color-border-subtle); }
 .task-editor-color-swatch { width: 18px; min-width: 18px !important; height: 22px; min-height: 22px !important; padding: 0 !important; }
 .task-editor-color-swatch span { width: 12px; height: 12px; display: block; border: 1px solid color-mix(in srgb, var(--color-text-primary) 18%, transparent); border-radius: var(--radius-circle); background: var(--swatch-color); }
@@ -1278,7 +1278,7 @@ body.task-list-resizing { cursor: col-resize; user-select: none; }
 .editor-header { min-height: 66px; padding: 14px 28px 10px; border-bottom: 1px solid var(--color-border-subtle); }
 .note-title-input { font-size: var(--font-size-heading-sm); font-weight: var(--font-weight-semibold); }
 .editor-toolbar { min-height: 42px; align-items: center; margin: 0; padding: 5px 24px; border-bottom: 1px solid var(--color-border-subtle); }
-.editor-toolbar button { border-radius: var(--radius-sm); }
+.editor-toolbar button:not(:where(.wf-swatch)) { border-radius: var(--radius-sm); }
 .tiptap-editor .tiptap { max-width: none; padding: 28px 34px 60px; font-size: var(--font-size-body); line-height: 1.8; }
 .attachment-panel { margin-inline: 28px; }
 

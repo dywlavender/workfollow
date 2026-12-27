@@ -99,7 +99,7 @@ function applyHighlight(choice: ColorChoice | null) {
   box-shadow: var(--dialog-shadow);
 }
 
-.editor-bubble-menu button {
+.editor-bubble-menu button:not(:where(.wf-swatch)) {
   min-width: 28px;
   height: 28px;
   display: inline-grid;
@@ -113,9 +113,7 @@ function applyHighlight(choice: ColorChoice | null) {
   font-family: var(--type-family-ui);
 }
 
-.editor-bubble-menu button:hover,
-.editor-bubble-menu button:focus-visible,
-.editor-bubble-menu button.active {
+.editor-bubble-menu button:not(:where(.wf-swatch)):is(:hover, :focus-visible, .active) {
   background: var(--color-accent-soft);
   color: var(--color-accent);
   outline: none;

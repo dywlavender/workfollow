@@ -736,7 +736,7 @@ html[data-atmosphere="on"] .note-editor-surface.is-native-editor {
   background: color-mix(in srgb, var(--color-border) 82%, transparent);
 }
 
-.note-editor-surface.is-native-editor .editor-toolbar.is-native-toolbar button {
+.note-editor-surface.is-native-editor .editor-toolbar.is-native-toolbar button:not(:where(.wf-swatch)) {
   display: inline-flex;
   flex-direction: row;
   align-items: center;
@@ -755,17 +755,17 @@ html[data-atmosphere="on"] .note-editor-surface.is-native-editor {
     color var(--motion-duration-instant) var(--motion-ease);
 }
 
-.note-editor-surface.is-native-editor .editor-toolbar.is-native-toolbar button:hover:not(:disabled) {
+.note-editor-surface.is-native-editor .editor-toolbar.is-native-toolbar button:not(:where(.wf-swatch)):hover:not(:disabled) {
   background: var(--color-bg-hover);
   color: var(--color-text-primary);
 }
 
-.note-editor-surface.is-native-editor .editor-toolbar.is-native-toolbar button.active {
+.note-editor-surface.is-native-editor .editor-toolbar.is-native-toolbar button.active:not(:where(.wf-swatch)) {
   background: color-mix(in srgb, var(--color-accent) 11%, transparent);
   color: var(--color-accent);
 }
 
-.note-editor-surface.is-native-editor .editor-toolbar.is-native-toolbar button:disabled {
+.note-editor-surface.is-native-editor .editor-toolbar.is-native-toolbar button:not(:where(.wf-swatch)):disabled {
   opacity: .34;
   cursor: default;
 }
@@ -790,13 +790,36 @@ html[data-atmosphere="on"] .note-editor-surface.is-native-editor {
   white-space: nowrap;
 }
 
+.note-editor-surface.is-native-editor .editor-toolbar.is-native-toolbar .native-tb-block-trigger {
+  width: 100px;
+  min-width: 100px;
+  flex: 0 0 100px;
+  justify-content: space-between;
+  padding: var(--space-0) 6px;
+}
+
+.native-tb-trigger-icon {
+  flex: 0 0 auto;
+}
+
+.native-tb-block-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .note-editor-surface.is-native-editor .editor-toolbar.is-native-toolbar .native-tb-color-btn {
   display: inline-flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
+  width: 26px;
+  min-width: 26px;
+  flex: 0 0 26px;
   gap: 1px;
-  padding: var(--space-0) 5px;
+  padding: var(--space-0);
 }
 
 .native-tb-color-bar {
@@ -1956,7 +1979,7 @@ html[data-atmosphere="on"] .notes-workspace.is-merged > .submission-workspace.is
   }
 }
 
-.is-native-collab-detail .collab-native-doc .editor-toolbar.is-native-toolbar button {
+.is-native-collab-detail .collab-native-doc .editor-toolbar.is-native-toolbar button:not(:where(.wf-swatch)) {
   display: inline-flex;
   flex-direction: row;
   align-items: center;
@@ -1975,17 +1998,17 @@ html[data-atmosphere="on"] .notes-workspace.is-merged > .submission-workspace.is
     color var(--motion-duration-instant) var(--motion-ease);
 }
 
-.is-native-collab-detail .collab-native-doc .editor-toolbar.is-native-toolbar button:hover:not(:disabled) {
+.is-native-collab-detail .collab-native-doc .editor-toolbar.is-native-toolbar button:not(:where(.wf-swatch)):hover:not(:disabled) {
   background: var(--color-bg-hover);
   color: var(--color-text-primary);
 }
 
-.is-native-collab-detail .collab-native-doc .editor-toolbar.is-native-toolbar button.active {
+.is-native-collab-detail .collab-native-doc .editor-toolbar.is-native-toolbar button.active:not(:where(.wf-swatch)) {
   background: color-mix(in srgb, var(--color-accent) 11%, transparent);
   color: var(--color-accent);
 }
 
-.is-native-collab-detail .collab-native-doc .editor-toolbar.is-native-toolbar button:disabled {
+.is-native-collab-detail .collab-native-doc .editor-toolbar.is-native-toolbar button:not(:where(.wf-swatch)):disabled {
   opacity: .34;
   cursor: default;
 }
@@ -2003,13 +2026,24 @@ html[data-atmosphere="on"] .notes-workspace.is-merged > .submission-workspace.is
   white-space: nowrap;
 }
 
+.is-native-collab-detail .collab-native-doc .editor-toolbar.is-native-toolbar .native-tb-block-trigger {
+  width: 100px;
+  min-width: 100px;
+  flex: 0 0 100px;
+  justify-content: space-between;
+  padding: var(--space-0) 6px;
+}
+
 .is-native-collab-detail .collab-native-doc .editor-toolbar.is-native-toolbar .native-tb-color-btn {
   display: inline-flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
+  width: 26px;
+  min-width: 26px;
+  flex: 0 0 26px;
   gap: 1px;
-  padding: var(--space-0) 5px;
+  padding: var(--space-0);
 }
 
 .is-native-collab-detail .collab-native-doc .tiptap {
@@ -2560,8 +2594,8 @@ html[data-atmosphere="on"] .collab-native-footer {
   opacity: .65;
 }
 
-.note-editor-surface.is-native-editor .editor-toolbar.is-native-toolbar button,
-.is-native-collab-detail .collab-native-doc .editor-toolbar.is-native-toolbar button {
+.note-editor-surface.is-native-editor .editor-toolbar.is-native-toolbar button:not(:where(.wf-swatch)),
+.is-native-collab-detail .collab-native-doc .editor-toolbar.is-native-toolbar button:not(:where(.wf-swatch)) {
   min-width: 24px;
   height: 24px;
   padding: 0 4px;
@@ -2569,8 +2603,8 @@ html[data-atmosphere="on"] .collab-native-footer {
   color: var(--color-text-tertiary);
 }
 
-.note-editor-surface.is-native-editor .editor-toolbar.is-native-toolbar button:hover:not(:disabled),
-.is-native-collab-detail .collab-native-doc .editor-toolbar.is-native-toolbar button:hover:not(:disabled) {
+.note-editor-surface.is-native-editor .editor-toolbar.is-native-toolbar button:not(:where(.wf-swatch)):hover:not(:disabled),
+.is-native-collab-detail .collab-native-doc .editor-toolbar.is-native-toolbar button:not(:where(.wf-swatch)):hover:not(:disabled) {
   color: var(--color-text-primary);
 }
 
@@ -2578,6 +2612,10 @@ html[data-atmosphere="on"] .collab-native-footer {
   height: 12px;
   margin: 0 3px;
   opacity: .6;
+}
+
+.editor-toolbar.is-native-toolbar .editor-font-size {
+  flex: 0 0 auto;
 }
 
 .editor-toolbar.is-native-toolbar .editor-font-size select {
@@ -2599,7 +2637,7 @@ html[data-atmosphere="on"] .collab-native-footer {
 .note-native-popover-item.is-h3 { font-size: var(--font-size-body); font-weight: var(--font-weight-semibold); }
 .note-native-popover-item.is-h4 { font-size: var(--font-size-body-sm); font-weight: var(--font-weight-semibold); }
 
-.selection-menu button.active {
+.selection-menu button.active:not(:where(.wf-swatch)) {
   background: var(--color-accent-soft);
   color: var(--color-accent);
 }

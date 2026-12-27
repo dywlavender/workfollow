@@ -32,7 +32,7 @@ import {
   IconTable,
   IconTypography,
 } from '@tabler/icons-vue'
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
 
 import EditorColorPalette from '@/components/editor/EditorColorPalette.vue'
 import EditorFontSizeSelect from '@/components/editor/EditorFontSizeSelect.vue'
@@ -45,6 +45,7 @@ import {
   type EditorToneId,
 } from '@/modules/editor/colors'
 import { clearBlockFormatting, setParagraphStyle } from '@/modules/editor/editing'
+import { placeFloatingPanel } from '@/modules/editor/popoverPosition'
 import { createColumnLayoutJson, formatLocalIsoDate } from '@/modules/editor/richBlocks'
 import { tableColumnLimit } from '@/modules/editor/tableSizing'
 import { adjustEditorIndent } from '@/modules/editor/tiptap'
@@ -65,6 +66,10 @@ const emit = defineEmits<{
 }>()
 
 const colorMenuOpen = ref<'text' | 'highlight' | null>(null)
+const colorMenuTrigger = ref<HTMLButtonElement | null>(null)
+const colorPalette = ref<HTMLElement | null>(null)
+const colorPaletteId = useId()
+const colorPaletteTarget = computed(() => colorMenuTrigger.value?.closest('.dialog-backdrop') ?? 'body')
 const blockMenuOpen = ref(false)
 const alignMenuOpen = ref(false)
 const insertMenuOpen = ref(false)
@@ -212,6 +217,45 @@ function closeAllMenus() {
   insertMenuOpen.value = false
 }
 
+function toggleColorMenu(menu: 'text' | 'highlight', event: MouseEvent) {
+  const wasOpen = colorMenuOpen.value === menu
+  closeAllMenus()
+  if (wasOpen) return
+  colorMenuTrigger.value = event.currentTarget as HTMLButtonElement
+  colorMenuOpen.value = menu
+  if (event.detail === 0) {
+    void nextTick(() => colorPalette.value?.focus({ preventScroll: true }))
+  }
+}
+
+function positionColorPalette() {
+  const trigger = colorMenuTrigger.value
+  const panel = colorPalette.value
+  if (trigger && panel) placeFloatingPanel(panel, trigger.getBoundingClientRect())
+}
+
+function dismissColorPalette(event: KeyboardEvent) {
+  if (event.key !== 'Escape' || !colorMenuOpen.value) return
+  event.preventDefault()
+  event.stopPropagation()
+  const restoreFocus = colorPalette.value?.contains(document.activeElement)
+  colorMenuOpen.value = null
+  if (restoreFocus) colorMenuTrigger.value?.focus({ preventScroll: true })
+}
+
+watch(colorMenuOpen, (menu, _, onCleanup) => {
+  if (!menu) return
+  positionColorPalette()
+  window.addEventListener('resize', positionColorPalette)
+  window.addEventListener('scroll', positionColorPalette, { capture: true, passive: true })
+  document.addEventListener('keydown', dismissColorPalette)
+  onCleanup(() => {
+    window.removeEventListener('resize', positionColorPalette)
+    window.removeEventListener('scroll', positionColorPalette, true)
+    document.removeEventListener('keydown', dismissColorPalette)
+  })
+}, { flush: 'post' })
+
 function measureEditorWidth() {
   if (!props.editor || props.editor.isDestroyed) return
   const editorElement = props.editor.view?.dom
@@ -333,7 +377,12 @@ function bindEditor(nextEditor: Editor | null, prevEditor?: Editor | null) {
 }
 
 watch(() => props.editor, (nextEditor, prevEditor) => {
+  colorMenuOpen.value = null
   bindEditor(nextEditor, prevEditor)
+})
+
+watch(() => props.disabled, (disabled) => {
+  if (disabled) colorMenuOpen.value = null
 })
 
 onMounted(() => {
@@ -359,9 +408,9 @@ onBeforeUnmount(() => {
       <span class="native-tb-sep" aria-hidden="true" />
       <div class="native-tb-dropdown-host" @click.stop>
         <button type="button" class="native-tb-block-trigger" title="段落与块样式" aria-haspopup="menu" :aria-expanded="blockMenuOpen" @mousedown.prevent @click="blockMenuOpen = !blockMenuOpen; alignMenuOpen = false; colorMenuOpen = null; tableMenuOpen = false; insertMenuOpen = false">
-          <IconTypography :size="14" />
-          <span>{{ activeBlockLabel }}</span>
-          <IconChevronDown :size="12" />
+          <IconTypography :size="14" class="native-tb-trigger-icon" />
+          <span class="native-tb-block-label">{{ activeBlockLabel }}</span>
+          <IconChevronDown :size="12" class="native-tb-trigger-icon" />
         </button>
         <div v-if="blockMenuOpen" class="note-native-popover-menu" role="menu" aria-label="切换段落类型">
           <button type="button" role="menuitem" class="note-native-popover-item" :class="{ selected: activeBlockLabel === '正文' }" @mousedown.prevent @click="setBlockType('paragraph')">正文</button>
@@ -397,23 +446,15 @@ onBeforeUnmount(() => {
         :class="{ active: Boolean(currentTextStyle.tone || currentTextStyle.hex) }"
         title="文字颜色"
         aria-label="文字颜色"
+        aria-haspopup="dialog"
+        :aria-expanded="colorMenuOpen === 'text'"
+        :aria-controls="colorMenuOpen === 'text' ? colorPaletteId : undefined"
         @mousedown.prevent
-        @click="colorMenuOpen = colorMenuOpen === 'text' ? null : 'text'; blockMenuOpen = false; alignMenuOpen = false; tableMenuOpen = false; insertMenuOpen = false"
+        @click="toggleColorMenu('text', $event)"
       >
         <strong>A</strong>
         <span class="native-tb-color-bar" :style="inkIndicatorStyle" aria-hidden="true" />
       </button>
-      <div v-if="colorMenuOpen === 'text'" class="wf-toolbar-palette-pop">
-        <EditorColorPalette
-          axis="ink"
-          label="文字颜色"
-          allow-hex
-          recent-actions
-          :current-tone="currentTextStyle.tone"
-          :current-hex="currentTextStyle.hex"
-          @select="applyTextColor"
-        />
-      </div>
     </div>
 
     <div class="note-color-host" @click.stop>
@@ -423,14 +464,40 @@ onBeforeUnmount(() => {
         :class="{ active: Boolean(currentHighlightStyle.tone || currentHighlightStyle.hex || editor?.isActive('highlight')) }"
         title="背景高亮 (⌥⌘H)"
         aria-label="背景高亮"
+        aria-haspopup="dialog"
+        :aria-expanded="colorMenuOpen === 'highlight'"
+        :aria-controls="colorMenuOpen === 'highlight' ? colorPaletteId : undefined"
         @mousedown.prevent
-        @click="colorMenuOpen = colorMenuOpen === 'highlight' ? null : 'highlight'; blockMenuOpen = false; alignMenuOpen = false; tableMenuOpen = false; insertMenuOpen = false"
+        @click="toggleColorMenu('highlight', $event)"
       >
         <IconHighlight :size="14" />
         <span class="native-tb-color-bar" :style="highlightIndicatorStyle" aria-hidden="true" />
       </button>
-      <div v-if="colorMenuOpen === 'highlight'" class="wf-toolbar-palette-pop">
+    </div>
+
+    <Teleport :to="colorPaletteTarget">
+      <div
+        v-if="colorMenuOpen"
+        :id="colorPaletteId"
+        ref="colorPalette"
+        class="wf-toolbar-palette-pop"
+        role="dialog"
+        :aria-label="colorMenuOpen === 'text' ? '文字颜色' : '背景高亮'"
+        tabindex="-1"
+        @click.stop
+      >
         <EditorColorPalette
+          v-if="colorMenuOpen === 'text'"
+          axis="ink"
+          label="文字颜色"
+          allow-hex
+          recent-actions
+          :current-tone="currentTextStyle.tone"
+          :current-hex="currentTextStyle.hex"
+          @select="applyTextColor"
+        />
+        <EditorColorPalette
+          v-else
           axis="highlight"
           label="背景高亮"
           allow-hex
@@ -440,7 +507,7 @@ onBeforeUnmount(() => {
           @select="applyHighlightColor"
         />
       </div>
-    </div>
+    </Teleport>
 
     <button v-if="nativeStyle" type="button" title="清除格式" aria-label="清除格式" @mousedown.prevent @click="clearFormatting"><IconClearFormatting :size="15" /></button>
 
