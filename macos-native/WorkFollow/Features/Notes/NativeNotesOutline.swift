@@ -21,10 +21,16 @@ struct NativeNotesOutline: NSViewRepresentable {
 
     enum ItemID: Hashable {
         case folder(String)
+        case section(String)
         case note(UUID)
 
         var folderID: String? {
             if case .folder(let id) = self { return id }
+            return nil
+        }
+
+        var sectionID: String? {
+            if case .section(let id) = self { return id }
             return nil
         }
 
@@ -39,6 +45,7 @@ struct NativeNotesOutline: NSViewRepresentable {
             switch self {
             case .folder(NoteFolderTree.unfiledNodeID): return "note.folder.unfiled"
             case .folder(let id): return "note.folder.\(id)"
+            case .section(let id): return "note.section.\(id)"
             case .note(let id): return "note.row.\(id.uuidString)"
             }
         }
@@ -97,6 +104,7 @@ struct NativeNotesOutline: NSViewRepresentable {
         private var floatingNoteIDs: Set<UUID> = []
         private var options = NoteDirectoryOptions()
         private var expandedFolderIDs: Set<String> = []
+        private var collapsedSectionIDs: Set<String> = []
         private var selectedNoteID: UUID?
         private var selectedNoteIDs: Set<UUID> = []
         private var items: [ItemID: Item] = [:]
@@ -282,7 +290,28 @@ struct NativeNotesOutline: NSViewRepresentable {
                 }
             }
 
-            if options.isFiltered {
+            if options.filter == .recent {
+                let calendar = notes.calendar
+                let todayStart = calendar.startOfDay(for: notes.currentClock)
+                let yesterdayStart = calendar.date(byAdding: .day, value: -1, to: todayStart) ?? todayStart
+                var buckets: [(id: String, title: String, notes: [NotesWorkspaceModel.DirectoryNote])] = [
+                    ("today", "今天", []),
+                    ("yesterday", "昨天", []),
+                    ("week", "近 7 天", [])
+                ]
+                for note in rows {
+                    if note.updatedAt >= todayStart { buckets[0].notes.append(note) }
+                    else if note.updatedAt >= yesterdayStart { buckets[1].notes.append(note) }
+                    else { buckets[2].notes.append(note) }
+                }
+                for bucket in buckets where !bucket.notes.isEmpty {
+                    let section = ItemID.section(bucket.id)
+                    append(section, Row(title: bucket.title, icon: nil, noteCount: bucket.notes.count), to: nil)
+                    for note in bucket.notes {
+                        append(.note(note.id), row(for: note), to: section)
+                    }
+                }
+            } else if options.isFiltered {
                 for note in rows { append(.note(note.id), row(for: note), to: nil) }
             } else {
                 appendFolder(id: NoteFolderTree.unfiledNodeID, name: NoteFolderTree.unfiledName,
@@ -337,11 +366,19 @@ struct NativeNotesOutline: NSViewRepresentable {
         private func restoreExpansion() {
             var row = 0
             while row < outline.numberOfRows {
-                if let item = outline.item(atRow: row) as? Item, let id = item.id.folderID {
-                    let expanded = expandedFolderIDs.contains(id)
-                    if expanded != outline.isItemExpanded(item) {
-                        if expanded { outline.expandItem(item) }
-                        else { outline.collapseItem(item) }
+                if let item = outline.item(atRow: row) as? Item {
+                    if let id = item.id.folderID {
+                        let expanded = expandedFolderIDs.contains(id)
+                        if expanded != outline.isItemExpanded(item) {
+                            if expanded { outline.expandItem(item) }
+                            else { outline.collapseItem(item) }
+                        }
+                    } else if let id = item.id.sectionID {
+                        let expanded = !collapsedSectionIDs.contains(id)
+                        if expanded != outline.isItemExpanded(item) {
+                            if expanded { outline.expandItem(item) }
+                            else { outline.collapseItem(item) }
+                        }
                     }
                 }
                 row += 1
@@ -380,7 +417,8 @@ struct NativeNotesOutline: NSViewRepresentable {
         }
 
         func outlineView(_ outlineView: NSOutlineView, isItemExpandable item: Any) -> Bool {
-            (item as? Item)?.id.folderID != nil
+            guard let item = item as? Item else { return false }
+            return item.id.folderID != nil || item.id.sectionID != nil
         }
 
         func outlineView(_ outlineView: NSOutlineView, viewFor tableColumn: NSTableColumn?, item value: Any) -> NSView? {
@@ -396,7 +434,9 @@ struct NativeNotesOutline: NSViewRepresentable {
         }
 
         func outlineView(_ outlineView: NSOutlineView, heightOfRowByItem item: Any) -> CGFloat {
-            (item as? Item)?.row.card == nil ? 24 : 58
+            guard let item = item as? Item else { return 24 }
+            if item.id.sectionID != nil { return 22 }
+            return item.row.card == nil ? 24 : 58
         }
 
         func outlineView(_ outlineView: NSOutlineView, shouldSelectItem item: Any) -> Bool {
@@ -412,6 +452,9 @@ struct NativeNotesOutline: NSViewRepresentable {
                 }
             } else if let folderID = item.id.folderID {
                 onVisitFolder(folderID)
+                if outline.isItemExpanded(item) { outline.collapseItem(item) }
+                else { outline.expandItem(item) }
+            } else if item.id.sectionID != nil {
                 if outline.isItemExpanded(item) { outline.collapseItem(item) }
                 else { outline.expandItem(item) }
             }
@@ -445,8 +488,13 @@ struct NativeNotesOutline: NSViewRepresentable {
         }
 
         private func updateExpansion(_ notification: Notification, expanded: Bool) {
-            guard !isUpdating, let item = notification.userInfo?["NSObject"] as? Item,
-                  let id = item.id.folderID else { return }
+            guard !isUpdating, let item = notification.userInfo?["NSObject"] as? Item else { return }
+            if let sectionID = item.id.sectionID {
+                if expanded { collapsedSectionIDs.remove(sectionID) }
+                else { collapsedSectionIDs.insert(sectionID) }
+                return
+            }
+            guard let id = item.id.folderID else { return }
             notes?.setFolderExpanded(id, expanded)
             // Disclosure clicks may bypass the table's action. Ignore auto
             // expansion of descendants and folders hovered during dragging.
@@ -460,7 +508,7 @@ struct NativeNotesOutline: NSViewRepresentable {
 
         private func openContextMenu(at point: CGPoint) {
             let row = outline.row(at: point)
-            guard row >= 0, let item = outline.item(atRow: row) as? Item else { return }
+            guard row >= 0, let item = outline.item(atRow: row) as? Item, item.id.sectionID == nil else { return }
             let local = outline.convert(point, to: scroll)
             let y = scroll.isFlipped ? local.y - scroll.bounds.minY : scroll.bounds.maxY - local.y
             onContextMenu(item.id, CGPoint(x: local.x - scroll.bounds.minX, y: y))
@@ -580,6 +628,7 @@ struct NativeNotesOutline: NSViewRepresentable {
         private let tagDots = [NSView(), NSView()]
         private let divider = NSBox()
         private var isCard = false
+        private var isSection = false
         private var showsCount = false
         private var hovering = false
         var onAdd: (() -> Void)? { didSet { updateAccessory() } }
@@ -630,6 +679,29 @@ struct NativeNotesOutline: NSViewRepresentable {
 
         func configure(_ item: Item) {
             let row = item.row
+            isSection = item.id.sectionID != nil
+            if isSection {
+                glyph.isHidden = true
+                title.stringValue = row.title
+                title.font = .systemFont(ofSize: 11, weight: .semibold)
+                title.textColor = .secondaryLabelColor
+                setAccessibilityIdentifier(item.id.accessibilityID)
+                showsCount = row.noteCount != nil
+                count.stringValue = row.noteCount.map(String.init) ?? ""
+                count.isHidden = !showsCount
+                floating.isHidden = true
+                add.isHidden = true
+                isCard = false
+                preview.isHidden = true
+                time.isHidden = true
+                divider.isHidden = true
+                star.isHidden = true
+                for dot in tagDots { dot.isHidden = true }
+                updateAccessory()
+                needsLayout = true
+                return
+            }
+            glyph.isHidden = false
             let configuredIcon = NoteDirectoryIcon.resolve(row.icon)
             let defaultSymbol = item.id.noteID != nil ? "doc.text" : item.id.realFolderID != nil ? "folder" : "tray"
             glyph.image = configuredIcon.flatMap { NSImage(named: $0.treeAssetName) }
@@ -705,6 +777,14 @@ struct NativeNotesOutline: NSViewRepresentable {
                     dot.frame = NSRect(x: end - CGFloat((index + 1) * 10), y: first - 13, width: 6, height: 6)
                 }
                 divider.frame = NSRect(x: titleStart, y: 1, width: max(0, end - titleStart), height: 1)
+                return
+            }
+            if isSection {
+                let accessoryWidth = showsCount ? max(22, count.intrinsicContentSize.width) : 0
+                let labelHeight = title.intrinsicContentSize.height
+                title.frame = NSRect(x: 2, y: floor(bounds.midY - labelHeight / 2) - 1,
+                                     width: max(0, end - 2 - accessoryWidth - 4), height: labelHeight)
+                count.frame = NSRect(x: end - accessoryWidth, y: bounds.midY - 7, width: accessoryWidth, height: 14)
                 return
             }
             let accessoryWidth = showsCount ? max(22, count.intrinsicContentSize.width) : floating.isHidden ? 0 : 16

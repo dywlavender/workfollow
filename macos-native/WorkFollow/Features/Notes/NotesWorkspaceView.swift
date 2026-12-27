@@ -32,22 +32,36 @@ struct NotesWorkspaceView: View {
 
     var body: some View {
         let note = notes.visibleNote(trash: trash)
-        let immersive = environment.notesImmersive && !trash && note != nil
+        let activeHub = !trash && notes.canvasMode != .editor
+        let hasDetail = note != nil || activeHub
+        let immersive = environment.notesImmersive && !trash && !activeHub && note != nil
         GeometryReader { geometry in
             let wide = geometry.size.width >= WFMetrics.splitMinimum
             let maximum = max(WFMetrics.notesTreeMinimum, min(WFMetrics.notesTreeMaximum,
                 geometry.size.width - WFMetrics.inspectorMinimum - WFMetrics.divider))
             let width = min(maximum, notes.effectiveTreePaneWidth)
             HStack(spacing: 0) {
-                if !immersive && (wide || !detailOnly || note == nil) {
+                if !immersive && (wide || !detailOnly || !hasDetail) {
                     NotesFolderTreeListView(notes: notes, query: $query, detailOnly: $detailOnly,
-                                            trash: trash, selectedNoteID: note?.id, selectedNoteFolder: note?.folder,
+                                            trash: trash,
+                                            selectedNoteID: activeHub ? nil : note?.id,
+                                            selectedNoteFolder: note?.folder,
                                             floatingNoteIDs: floatingNotes.openNoteIDs, workspaceWidth: geometry.size.width)
                         .frame(width: wide ? width : nil)
                         .frame(maxWidth: wide ? nil : .infinity)
                     if wide { listDivider(width: width, maximum: maximum) }
                 }
-                if immersive || wide || (detailOnly && note != nil) { inspector(note, compact: !wide && !immersive) }
+                if immersive || wide || (detailOnly && hasDetail) {
+                    inspector(note, compact: !wide && !immersive)
+                        .noteSwipeNavigation(
+                            enabled: !trash,
+                            canNavigate: { notes.canStepVisit(by: $0.visitOffset) },
+                            targetTitle: { notes.visitTargetTitle(by: $0.visitOffset) },
+                            onNavigate: { direction in
+                                environment.moveNoteVisit(by: direction.visitOffset)
+                            }
+                        )
+                }
             }
             .coordinateSpace(name: PlanningCoordinateSpace.name)
             .sheet(item: $environment.noteHistoryRequest) { request in
@@ -55,17 +69,44 @@ struct NotesWorkspaceView: View {
             }
         }
         .workfollowPageSurface()
-        .onChange(of: navigation.destination) { _, _ in detailOnly = false; query = "" }
+        .onChange(of: navigation.destination) { _, _ in
+            detailOnly = false
+            query = ""
+            if navigation.destination == .notesTrash {
+                notes.clearReturnHub()
+                notes.canvasMode = .editor
+            }
+        }
         .onChange(of: notes.folderFilter) { _, _ in detailOnly = false; query = "" }
         .onChange(of: notes.directoryTag) { _, tag in if tag != nil { detailOnly = false } }
         .onChange(of: notes.revealRequest) { _, _ in query = ""; detailOnly = true }
         .onChange(of: notes.searchRevealRequest) { _, _ in revealSearch() }
+        .onKeyPress(.escape) {
+            guard !trash, notes.canvasMode != .editor else { return .ignored }
+            notes.canvasMode = .editor
+            return .handled
+        }
         .onChange(of: note?.id) { _, _ in
             linkedTasksVisible = false
-            recordVisibleNoteVisit(note)
+            if notes.canvasMode == .editor {
+                recordVisibleNoteVisit(note)
+            }
+        }
+        .onChange(of: notes.canvasMode) { _, mode in
+            guard !trash else { return }
+            switch mode {
+            case .editor:
+                recordVisibleNoteVisit(note)
+            case .activity, .checklists:
+                notes.visitHistory.selectHub(mode)
+            }
         }
         .onAppear {
-            recordVisibleNoteVisit(note)
+            if !trash && notes.canvasMode != .editor {
+                notes.visitHistory.selectHub(notes.canvasMode)
+            } else {
+                recordVisibleNoteVisit(note)
+            }
             revealSearch()
         }
         .workfollowAlert(
@@ -90,7 +131,27 @@ struct NotesWorkspaceView: View {
 
     @ViewBuilder
     private func inspector(_ note: Note?, compact: Bool) -> some View {
-        if let note {
+        if !trash, notes.canvasMode == .activity {
+            NoteActivityFeedView(
+                notes: notes,
+                compact: compact,
+                onBack: { detailOnly = false },
+                onOpenNote: { id in openNoteFromHub(.activity, id: id) },
+                onRevealSnippet: { noteID, blockID, text in
+                    revealNoteSnippetFromHub(.activity, noteID: noteID, blockID: blockID, text: text)
+                }
+            )
+        } else if !trash, notes.canvasMode == .checklists {
+            NoteChecklistHubView(
+                notes: notes,
+                compact: compact,
+                onBack: { detailOnly = false },
+                onOpenNote: { id in openNoteFromHub(.checklists, id: id) },
+                onRevealItem: { noteID, blockID, text in
+                    revealNoteSnippetFromHub(.checklists, noteID: noteID, blockID: blockID, text: text)
+                }
+            )
+        } else if let note {
             let host = environment.tipTapNoteEditor
             TipTapNoteDetail(commandState: host.commandState) { sourceModeActive in
                 noteDetail(note, host: host, compact: compact, sourceModeActive: sourceModeActive)
@@ -98,6 +159,22 @@ struct NotesWorkspaceView: View {
         } else {
             WorkspaceEmptyState(symbol: navigation.destination.symbol, title: trash ? "垃圾桶为空" : "选择一篇笔记")
         }
+    }
+
+    private func openNoteFromHub(_ hub: NoteWorkspaceCanvasMode, id: UUID) {
+        if floatingNotes.isOpen(id) {
+            floatingNotes.bringToFront(noteID: id)
+            return
+        }
+        notes.openFromHub(hub, noteID: id)
+        detailOnly = true
+    }
+
+    private func revealNoteSnippetFromHub(_ hub: NoteWorkspaceCanvasMode, noteID: UUID, blockID: UUID?, text: String) {
+        let query = String(text.prefix(40))
+        if environment.revealFloatingNote(noteID, query: query, blockID: blockID) { return }
+        notes.openFromHub(hub, noteID: noteID, query: query, blockID: blockID)
+        detailOnly = true
     }
 
     private func noteDetail(_ note: Note, host: TipTapNoteWebView, compact: Bool,
@@ -141,33 +218,31 @@ struct NotesWorkspaceView: View {
                         .hoverTip("退出沉浸写作（⌘⇧F）")
                         .accessibilityLabel("退出沉浸写作")
                     }
-                    HStack(spacing: 2) {
-                        Button { environment.moveNoteVisit(by: -1) } label: {
-                            Image(systemName: "chevron.left")
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(visits.canGoBack ? WFColors.secondaryText : WFColors.tertiaryText.opacity(0.42))
-                                .frame(width: 26, height: 26)
-                                .contentShape(Rectangle())
-                                .rowHoverBackground(selected: false, cornerRadius: 6)
+                    if let hub = notes.returnHub {
+                        Button {
+                            withAnimation(.easeOut(duration: 0.14)) {
+                                _ = notes.returnToHub()
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "chevron.left")
+                                    .font(.system(size: 10, weight: .semibold))
+                                Text("返回\(hub.shortTitle)")
+                                    .font(.system(size: 12, weight: .medium))
+                            }
+                            .foregroundStyle(WFColors.accent)
+                            .padding(.horizontal, 9)
+                            .frame(height: 24)
+                            .background(WFColors.selection, in: Capsule())
                         }
                         .buttonStyle(.plain)
-                        .disabled(!visits.canGoBack)
-                        .hoverTip("上一篇笔记（⌘[）")
-                        .accessibilityLabel("上一篇笔记")
-                        Button { environment.moveNoteVisit(by: 1) } label: {
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(visits.canGoForward ? WFColors.secondaryText : WFColors.tertiaryText.opacity(0.42))
-                                .frame(width: 26, height: 26)
-                                .contentShape(Rectangle())
-                                .rowHoverBackground(selected: false, cornerRadius: 6)
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(!visits.canGoForward)
-                        .hoverTip("下一篇笔记（⌘]）")
-                        .accessibilityLabel("下一篇笔记")
+                        .hoverTip("返回\(hub.fullTitle)（⌘[）")
+                        .accessibilityLabel("返回\(hub.fullTitle)")
+                        .accessibilityIdentifier("note.returnToHub")
                     }
-                    .fixedSize()
+                    NoteHistoryNavButtons(notes: notes) { offset in
+                        environment.moveNoteVisit(by: offset)
+                    }
                     BusinessMenu(title: "移动到文件夹") {
                         BusinessMenuOption(NoteFolderTree.unfiledName,
                                            selected: note.folder == NoteFolderTree.unfiledName,
@@ -226,6 +301,7 @@ struct NotesWorkspaceView: View {
                             .background(WFColors.selection, in: Capsule())
                         }
                         .buttonStyle(.plain)
+                        .hidesSystemFocusEffect()
                         .hoverTip("退出 Markdown 源码模式（⌘/）")
                         .accessibilityLabel("返回笔记编辑")
                     }
@@ -244,6 +320,7 @@ struct NotesWorkspaceView: View {
                                 .rowHoverBackground(selected: mirrored, cornerRadius: 7)
                         }
                         .buttonStyle(.plain)
+                        .hidesSystemFocusEffect()
                         .hoverTip(mirrored ? "切到独立浮窗" : "打开独立浮窗")
                         .accessibilityLabel(mirrored ? "切到独立浮窗" : "打开独立浮窗")
                         Button { notes.aiPaneVisible.toggle() } label: {
@@ -255,6 +332,7 @@ struct NotesWorkspaceView: View {
                                 .rowHoverBackground(selected: notes.aiPaneVisible && !mirrored, cornerRadius: 7)
                         }
                         .buttonStyle(.plain)
+                        .hidesSystemFocusEffect()
                         .hoverTip(notes.aiPaneVisible ? "关闭 AI 助手" : "打开 AI 助手")
                         .accessibilityIdentifier("note.ai")
                         .workflowActionAnchor("note.ai")
@@ -375,7 +453,7 @@ struct NotesWorkspaceView: View {
                                      typewriter: $typewriter, showsWidthAndImmersive: true)
         }
         .anchoredPropertyPanel(isPresented: $linkedTasksVisible, trigger: "note.linkedTasks",
-                               width: 296, title: "关联待办") {
+                               width: PopupMetrics.noteLinkedTasksWidth, title: "关联待办") {
             NoteLinkedTasksPanel(noteID: note.id, tasks: environment.taskWorkspace) { taskID in
                 linkedTasksVisible = false
                 environment.openTask(taskID)
@@ -498,7 +576,7 @@ struct NoteReadingSettingsPanel: View {
                             .background {
                                 if active {
                                     RoundedRectangle(cornerRadius: 5.5)
-                                        .fill(WFColors.content)
+                                        .fill(WFColors.segmentedThumbFill)
                                         .overlay {
                                             RoundedRectangle(cornerRadius: 5.5)
                                                 .strokeBorder(WFColors.border, lineWidth: 0.5)
@@ -509,6 +587,7 @@ struct NoteReadingSettingsPanel: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .hidesSystemFocusEffect()
                     .accessibilityLabel("\(title)：\(choice.title)")
                     .accessibilityAddTraits(active ? .isSelected : [])
                 }
@@ -627,6 +706,7 @@ struct NoteLinkedTasksPanel: View {
                                         .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
+                                .hidesSystemFocusEffect()
                                 .hoverTip(task.isClosed ? "标为未完成" : "完成待办")
 
                                 Button {
@@ -655,6 +735,7 @@ struct NoteLinkedTasksPanel: View {
                                     .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
+                                .hidesSystemFocusEffect()
                             }
                             .padding(.horizontal, 6)
                             .rowHoverBackground(selected: false, cornerRadius: 6)

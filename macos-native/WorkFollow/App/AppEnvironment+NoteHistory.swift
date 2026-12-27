@@ -38,7 +38,11 @@ extension AppEnvironment {
             let date = taskWorkspace.clock()
             if notesWorkspace.isSavingTipTapNote {
                 let note = Note(task: current)
-                _Concurrency.Task { try? await store.edited(note, at: date) }
+                let beforeNote = (!previous.title.isEmpty || !previous.document.isEmpty) ? Note(task: previous) : nil
+                _Concurrency.Task {
+                    if let beforeNote { try? await store.recordDailyBaselineIfNeeded(beforeNote, at: date) }
+                    try? await store.edited(note, at: date)
+                }
             } else if !previous.title.isEmpty || !previous.document.isEmpty {
                 let note = Note(task: previous)
                 _Concurrency.Task { try? await store.record(note, reason: .automatic, at: date) }

@@ -155,6 +155,7 @@ struct NotesFolderTreeListView: View {
             if submittedQuery != newQuery { submittedQuery = nil }
         }
         .onChange(of: selectedNoteID) { _, _ in creationFolderID = nil }
+        .onAppear { notes.warmChecklistIndexIfNeeded() }
         .workfollowAlert(
             dialog?.title ?? "",
             message: dialog?.message,
@@ -305,7 +306,25 @@ struct NotesFolderTreeListView: View {
 
     private var searchBar: some View {
         let customViewActive = directoryOrder != .recentlyEdited || directoryDensity != .tree
-        return HStack(spacing: 4) {
+        let todayStart = notes.calendar.startOfDay(for: notes.currentClock)
+        let todayCount = notes.directoryNotes.reduce(into: 0) { count, row in
+            if row.deletedAt == nil, row.updatedAt >= todayStart { count += 1 }
+        }
+        let activityActive = notes.canvasMode == .activity
+        let checklistActive = notes.canvasMode == .checklists
+        let checklistBadge = notes.cachedChecklistCounts()
+        let activityTip = todayCount > 0 ? "笔记动态（今日 \(todayCount) 篇改动）" : "笔记动态"
+        let checklistTip: String = {
+            if checklistBadge.stale > 0 {
+                return "散落检查项（\(checklistBadge.pending) 项待完成，\(checklistBadge.stale) 项沉淀 >7 天）"
+            }
+            if checklistBadge.pending > 0 {
+                return "散落检查项（\(checklistBadge.pending) 项待完成）"
+            }
+            return "散落检查项"
+        }()
+
+        return HStack(spacing: 3) {
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 12, weight: .regular))
@@ -333,7 +352,8 @@ struct NotesFolderTreeListView: View {
                     .accessibilityLabel("清除搜索")
                 }
             }
-            .padding(.horizontal, 9)
+            .padding(.horizontal, 8)
+            .frame(minWidth: 92, maxWidth: .infinity)
             .frame(height: 28)
             .background {
                 if backgroundTheme.isThemed || glassActive {
@@ -350,27 +370,100 @@ struct NotesFolderTreeListView: View {
                 }
             }
 
-            BusinessMenu {
-                BusinessMenuOption("按最近更新排序", selected: directoryOrder == .recentlyEdited) {
-                    directoryOrder = .recentlyEdited
+            HStack(spacing: 1) {
+                Button {
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        if activityActive {
+                            notes.clearReturnHub()
+                            notes.canvasMode = .editor
+                        } else {
+                            notes.openHub(.activity)
+                        }
+                        detailOnly = notes.canvasMode != .editor
+                    }
+                } label: {
+                    Image(systemName: "clock.arrow.circlepath")
+                        .font(.system(size: 12.5, weight: activityActive ? .medium : .regular))
+                        .foregroundStyle(activityActive ? WFColors.accent : WFColors.secondaryText)
+                        .frame(width: 26, height: 26)
+                        .contentShape(Rectangle())
+                        .rowHoverBackground(selected: activityActive, cornerRadius: 6)
                 }
-                BusinessMenuOption("按标题排序", selected: directoryOrder == .title) { directoryOrder = .title }
-                Divider()
-                BusinessMenuOption("星标置顶", selected: starsFirst) { starsFirst.toggle() }
-                Divider()
-                BusinessMenuOption("紧凑树", selected: directoryDensity == .tree) { directoryDensity = .tree }
-                BusinessMenuOption("摘要卡片", selected: directoryDensity == .cards) { directoryDensity = .cards }
-            } label: {
-                Image(systemName: "arrow.up.arrow.down")
-                    .font(.system(size: 12.5, weight: .regular))
-                    .foregroundStyle(customViewActive ? WFColors.accent : WFColors.secondaryText)
-                    .frame(width: 28, height: 28)
+                .buttonStyle(.plain)
+                .hidesSystemFocusEffect()
+                .hoverTip(activityTip)
+                .accessibilityLabel(activityTip)
+                .accessibilityIdentifier("note.nav.activity")
+                .accessibilityAddTraits(activityActive ? .isSelected : [])
+
+                Button {
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        if checklistActive {
+                            notes.clearReturnHub()
+                            notes.canvasMode = .editor
+                        } else {
+                            notes.openHub(.checklists)
+                        }
+                        detailOnly = notes.canvasMode != .editor
+                    }
+                } label: {
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: "checklist")
+                            .font(.system(size: 12.5, weight: checklistActive ? .medium : .regular))
+                            .foregroundStyle(checklistActive ? WFColors.accent : WFColors.secondaryText)
+                            .frame(width: 26, height: 26)
+                        if checklistBadge.stale > 0 {
+                            Circle()
+                                .fill(Color(nsColor: .systemOrange))
+                                .frame(width: 5, height: 5)
+                                .offset(x: -3.5, y: 4)
+                        }
+                    }
                     .contentShape(Rectangle())
-                    .rowHoverBackground(selected: false, cornerRadius: 7)
+                    .rowHoverBackground(selected: checklistActive, cornerRadius: 6)
+                }
+                .buttonStyle(.plain)
+                .hidesSystemFocusEffect()
+                .hoverTip(checklistTip)
+                .accessibilityLabel(checklistTip)
+                .accessibilityIdentifier("note.nav.checklists")
+                .accessibilityAddTraits(checklistActive ? .isSelected : [])
+
+                BusinessMenu {
+                    BusinessMenuOption("按最近更新排序", selected: directoryOrder == .recentlyEdited) {
+                        directoryOrder = .recentlyEdited
+                    }
+                    BusinessMenuOption("按标题排序", selected: directoryOrder == .title) { directoryOrder = .title }
+                    Divider()
+                    BusinessMenuOption("星标置顶", selected: starsFirst) { starsFirst.toggle() }
+                    Divider()
+                    BusinessMenuOption("紧凑树", selected: directoryDensity == .tree) { directoryDensity = .tree }
+                    BusinessMenuOption("摘要卡片", selected: directoryDensity == .cards) { directoryDensity = .cards }
+                    if notes.directoryFilter == .all && notes.directoryTag == nil {
+                        Divider()
+                        BusinessMenuOption("仅展开当前文件夹", symbol: "scope") {
+                            notes.collapseAllExceptFolder(named: selectedNoteFolder)
+                        }
+                        BusinessMenuOption("折叠全部文件夹", symbol: "rectangle.compress.vertical") {
+                            notes.collapseAllFolders()
+                        }
+                        BusinessMenuOption("展开全部文件夹", symbol: "rectangle.expand.vertical") {
+                            notes.expandAllFolders()
+                        }
+                    }
+                } label: {
+                    Image(systemName: "arrow.up.arrow.down")
+                        .font(.system(size: 12.5, weight: .regular))
+                        .foregroundStyle(customViewActive ? WFColors.accent : WFColors.secondaryText)
+                        .frame(width: 26, height: 26)
+                        .contentShape(Rectangle())
+                        .rowHoverBackground(selected: false, cornerRadius: 6)
+                }
+                .fixedSize()
+                .hoverTip("笔记排序与视图")
+                .accessibilityLabel("笔记排序与视图")
             }
             .fixedSize()
-            .hoverTip("笔记排序与视图")
-            .accessibilityLabel("笔记排序与视图")
         }
         .frame(height: 43)
     }
@@ -490,10 +583,31 @@ struct NotesFolderTreeListView: View {
         }.value
         guard !_Concurrency.Task.isCancelled, searchQuery == text else { return }
         let eligible = Set(notes.matchingDirectoryRows(directoryOptions).map(\.id))
-        let entries = CommandPaletteProjection.entries(
-            query: text, tasks: [], notes: notes.notes.filter { eligible.contains($0.id) }, creationList: TaskList.inbox.name,
+        let eligibleNotes = notes.notes.filter { eligible.contains($0.id) }
+        var entries = CommandPaletteProjection.entries(
+            query: text, tasks: [], notes: eligibleNotes, creationList: TaskList.inbox.name,
             schedulesForToday: false, taskLimit: 0, noteLimit: .max, indexedHits: hits)
             .filter { $0.kind == .note }
+        let existingIDs = Set(entries.compactMap { entry -> UUID? in
+            if case .openNote(let id) = entry.action { return id }
+            return nil
+        })
+        let folderMatches = eligibleNotes.filter { note in
+            !existingIDs.contains(note.id) &&
+            notes.folderPath(named: note.folder).joined(separator: " ").localizedCaseInsensitiveContains(text)
+        }.sorted { $0.updatedAt > $1.updatedAt }
+        for note in folderMatches {
+            let title = note.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "未命名笔记" : note.title
+            entries.append(CommandPaletteEntry(
+                id: "note-folder-\(note.id.uuidString)",
+                kind: .note,
+                title: title,
+                subtitle: notes.folderPath(named: note.folder).joined(separator: " › "),
+                symbol: "doc.text",
+                action: .openNote(note.id),
+                snippet: note.document.firstLinePreview
+            ))
+        }
         searchResults = (text, entries)
         searchSelection = min(searchSelection, max(0, entries.count - 1))
         if submittedQuery == text {
@@ -630,6 +744,8 @@ struct NotesFolderTreeListView: View {
             if let folder = notes.folderNodes.first(where: { $0.id == id }) {
                 folderMenu(folder)
             }
+        case .section:
+            EmptyView()
         case .note(let id):
             let batch = activeMultiSelection
             if batch.count > 1, batch.contains(id) {
@@ -786,6 +902,8 @@ struct NotesFolderTreeListView: View {
 
     private func openNote(_ id: UUID) {
         creationFolderID = nil
+        notes.clearReturnHub()
+        if notes.canvasMode != .editor { notes.canvasMode = .editor }
         if notes.selectedID != id { notes.selectedID = id }
         if !detailOnly { detailOnly = true }
     }

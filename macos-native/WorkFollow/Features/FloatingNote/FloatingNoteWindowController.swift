@@ -164,10 +164,7 @@ final class FloatingNoteWindowController: ObservableObject {
                 self?.sessions.removeValue(forKey: currentID)
                 guard let environment else { return }
                 let closedEditor = environment.floatingTipTapEditors.removeValue(forKey: currentID)
-                closedEditor?.onIssue = nil
-                closedEditor?.onWritingSelection = nil
-                closedEditor?.onOpenWritingConversation = nil
-                closedEditor?.dismissInlineWriting()
+                closedEditor?.teardown()
                 environment.resumeMainNoteEditing(currentID)
                 self?.discardIfUntouched(currentID, environment: environment)
                 NoteAIConversationStore.shared.model(for: currentID).clearSelectionTargets()

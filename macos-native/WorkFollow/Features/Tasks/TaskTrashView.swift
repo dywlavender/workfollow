@@ -126,12 +126,12 @@ struct TaskTrashView: View {
                     Button(allSelected ? "取消全选" : "全选") {
                         selectedIDs = allSelected ? [] : Set(rows.map(\.id))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.plain).hidesSystemFocusEffect()
                     .font(WFType.supporting)
                     .foregroundStyle(WFColors.accent)
                 }
                 Button { confirmClear = true } label: { Image(systemName: "trash.slash") }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.plain).hidesSystemFocusEffect()
                     .hoverTip("清空垃圾桶")
                     .disabled(workspace.deletedTasks.isEmpty)
             }
@@ -296,7 +296,7 @@ private struct TrashTaskRow: View {
                     .frame(width: 22, height: 24)
                     .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.plain).hidesSystemFocusEffect()
             .accessibilityLabel(checked ? "取消选择" : "选择任务")
             let selectRow = { workspace.select(task.id) }
             Button(action: selectRow) {
@@ -318,15 +318,15 @@ private struct TrashTaskRow: View {
                 .frame(maxWidth: .infinity, minHeight: WFMetrics.rowHeight, alignment: .leading)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.plain).hidesSystemFocusEffect()
             // 窗口未激活时的首击直达（见 FirstMouseAction）。
             .firstMouseAction(selectRow)
             Button(action: onRestore) {
                 Image(systemName: "arrow.uturn.backward")
-            }.buttonStyle(.plain).hoverTip("恢复任务")
+            }.buttonStyle(.plain).hidesSystemFocusEffect().hoverTip("恢复任务")
                 .disabled(task.parentID.flatMap { workspace.task(for: $0)?.deletedAt } != nil)
             Button(action: onPurge) { Image(systemName: "trash.slash") }
-                .buttonStyle(.plain).hoverTip("永久删除任务")
+                .buttonStyle(.plain).hidesSystemFocusEffect().hoverTip("永久删除任务")
         }
         .padding(.horizontal, WFSpace.sm)
         .contentShape(Rectangle())

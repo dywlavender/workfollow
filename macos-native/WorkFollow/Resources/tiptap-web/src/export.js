@@ -3,6 +3,8 @@ import katex from 'katex';
 import { DOMSerializer } from '@tiptap/pm/model';
 import { formatLangLabel, highlightCode } from '../../markdown-viewer/highlighter.js';
 import { svgIcon as icon } from './icons.js';
+import { tones } from './colors.js';
+import { listItemMarkerAttrs } from './editing.js';
 import { alertLabels, slideHTML } from './markdown.js';
 import { renderMermaid } from './previews.js';
 import './export.css';
@@ -132,6 +134,22 @@ export async function exportDocument(editor, assets = {}, includeFiles = false, 
   container.innerHTML = DOMPurify.sanitize(container.innerHTML, {
     USE_PROFILES: { html: true },
     ALLOWED_URI_REGEXP: links,
+  });
+  const exportedListItems = container.querySelectorAll('li:not([data-type="taskItem"])');
+  let listItemIndex = 0;
+  editor.state.doc.descendants(node => {
+    if (node.type.name !== 'listItem') return;
+    const target = exportedListItems[listItemIndex++];
+    const marker = target && listItemMarkerAttrs(node, tones);
+    if (!marker) return;
+    for (const [key, value] of Object.entries(marker)) {
+      if (key === 'style') {
+        const existing = target.getAttribute('style');
+        target.setAttribute('style', existing ? `${existing};${value}` : value);
+      } else {
+        target.setAttribute(key, value);
+      }
+    }
   });
   const title = container.querySelector('h1[data-note-title]');
   if (title && !title.textContent.trim()) title.textContent = '未命名笔记';

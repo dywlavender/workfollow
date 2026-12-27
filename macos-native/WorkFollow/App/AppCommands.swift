@@ -88,14 +88,15 @@ struct AppCommands: Commands {
                 .disabled(environment.activeTipTapNoteEditor?.permitsEditing != true && compactEditor?.permitsEditing != true)
         }
         CommandMenu("导航") {
+            let inNotesContext = navigation.destination == .notes || environment.activeTipTapNoteEditor != nil
             Button("快速打开…") { environment.commandPalettePresented = true }
                 .keyboardShortcut(shortcuts.chord(for: .quickOpen).swiftUIShortcut)
             Button("上一篇笔记") { environment.moveNoteVisit(by: -1) }
                 .keyboardShortcut("[", modifiers: .command)
-                .disabled(environment.activeTipTapNoteEditor == nil || !noteVisits.canGoBack)
+                .disabled(!inNotesContext || !environment.notesWorkspace.canStepVisit(by: -1))
             Button("下一篇笔记") { environment.moveNoteVisit(by: 1) }
                 .keyboardShortcut("]", modifiers: .command)
-                .disabled(environment.activeTipTapNoteEditor == nil || !noteVisits.canGoForward)
+                .disabled(!inNotesContext || !environment.notesWorkspace.canStepVisit(by: 1))
             Button(environment.notesImmersive ? "退出沉浸写作" : "沉浸写作") { environment.notesImmersive.toggle() }
                 .keyboardShortcut("f", modifiers: [.command, .shift])
                 .disabled(navigation.destination != .notes || environment.visibleTipTapNoteEditor == nil ||

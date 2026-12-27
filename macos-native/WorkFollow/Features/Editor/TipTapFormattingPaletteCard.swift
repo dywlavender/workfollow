@@ -18,7 +18,7 @@ struct TipTapFormattingPaletteCard: View {
                 section("最近使用", trailing: hoveredName) {
                     HStack(spacing: 4) {
                         ForEach(Array(recent.enumerated()), id: \.offset) { index, color in
-                            swatch(color, name: name(for: color), id: "recent.\(index)", width: 22)
+                            swatch(color, name: Self.name(for: color, axis: axis, palette: palette), id: "recent.\(index)", width: 22)
                         }
                     }
                 }
@@ -113,7 +113,8 @@ struct TipTapFormattingPaletteCard: View {
         .workflowActionAnchor(anchor)
     }
 
-    private func name(for choice: TipTapFormattingColor) -> String {
+    static func name(for choice: TipTapFormattingColor, axis: TipTapFormattingColorAxis,
+                     palette: [TipTapFormattingThemeColor]) -> String {
         if let tone = palette.first(where: { $0.id == choice.tone }) { return tone.title }
         return DocumentColorPalette.swatches.first { $0.hex == choice.hex }?.name ?? choice.hex ?? axis.title
     }

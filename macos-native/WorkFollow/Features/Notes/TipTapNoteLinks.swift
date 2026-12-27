@@ -104,6 +104,104 @@ final class TipTapNoteLinks {
         if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
         return lhs.id.uuidString < rhs.id.uuidString
     }
+
+    func preview(for rawURL: String, now: Date = Date(), calendar: Calendar = .current) -> [String: Any]? {
+        guard let url = URL(string: rawURL), let link = NativeResourceLink(url: url) else { return nil }
+        let blockID = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+            .queryItems?.first(where: { $0.name == "block" })?.value.flatMap(UUID.init(uuidString:))
+        let targetID: UUID
+        let fallbackKind: String
+        switch link {
+        case .note(let id):
+            targetID = id
+            fallbackKind = "note"
+        case .task(let id):
+            targetID = id
+            fallbackKind = "task"
+        case .meeting:
+            return nil
+        }
+        guard let task = tasks?.task(for: targetID), isAvailable(task) else {
+            return [
+                "href": rawURL,
+                "kind": fallbackKind,
+                "title": fallbackKind == "task" ? "任务已不可用" : "笔记已不可用",
+                "location": fallbackKind == "task" ? "待办任务" : "笔记",
+                "excerpt": "链接目标不存在或已移至垃圾桶。",
+                "missing": true,
+                "canFloat": false,
+            ]
+        }
+        let kind = task.isNoteTask ? "note" : "task"
+        let resolvedTitle = title(for: task)
+        return [
+            "href": rawURL,
+            "kind": kind,
+            "title": resolvedTitle,
+            "location": location(for: task),
+            "status": statusLabel(for: task, now: now, calendar: calendar),
+            "excerpt": excerpt(for: task, title: resolvedTitle, blockID: blockID),
+            "favorite": task.note?.isFavorite == true,
+            "completed": !task.isNoteTask && task.isClosed,
+            "abandoned": !task.isNoteTask && task.isAbandoned,
+            "tags": Array(task.tags.prefix(3)),
+            "missing": false,
+            "canFloat": true,
+        ]
+    }
+
+    private func statusLabel(for task: Task, now: Date, calendar: Calendar) -> String {
+        if task.isNoteTask {
+            if calendar.isDate(task.updatedAt, inSameDayAs: now) {
+                return "更新于 " + task.updatedAt.formatted(.dateTime.hour().minute().locale(.appDate))
+            }
+            return "更新于 " + task.updatedAt.formatted(.dateTime.month().day().locale(.appDate))
+        }
+        if task.isAbandoned { return "已放弃" }
+        if task.isClosed { return "已完成" }
+        if let due = task.schedule.dueAt {
+            if calendar.isDate(due, inSameDayAs: now) { return "今天" }
+            if let tomorrow = calendar.date(byAdding: .day, value: 1, to: now),
+               calendar.isDate(due, inSameDayAs: tomorrow) { return "明天" }
+            return due.formatted(.dateTime.month().day().locale(.appDate))
+        }
+        return "进行中"
+    }
+
+    private func excerpt(for task: Task, title: String, blockID: UUID?) -> String {
+        guard let document = try? task.document.materialized() else { return "" }
+        let blocks = document.blocks
+        let startIndex: Int
+        if let blockID, let match = blocks.firstIndex(where: { $0.id == blockID }) {
+            startIndex = match
+        } else {
+            startIndex = 0
+        }
+        var lines: [String] = []
+        let normalizedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        for index in startIndex..<blocks.count {
+            let block = blocks[index]
+            let raw = block.plainText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !raw.isEmpty else { continue }
+            if lines.isEmpty && blockID == nil && raw == normalizedTitle { continue }
+            let formatted: String
+            switch block.kind {
+            case .checklist(let checked):
+                formatted = (checked ? "☑ " : "☐ ") + raw
+            case .bullet:
+                formatted = "• " + raw
+            default:
+                formatted = raw
+            }
+            lines.append(formatted)
+            if lines.count >= 3 { break }
+        }
+        let joined = lines.joined(separator: "\n")
+        if joined.count > 180 {
+            return String(joined.prefix(180)) + "…"
+        }
+        return joined
+    }
 }
 
 enum TipTapBacklinkScan {

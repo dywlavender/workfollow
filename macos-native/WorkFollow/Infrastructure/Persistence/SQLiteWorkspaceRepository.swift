@@ -11,9 +11,17 @@ final class SQLiteWorkspaceRepository {
     private let readsLock = NSLock()
     private var documentReads = 0
     private var originalReads = 0
+    private var databaseOpens = 0
     private var documentFailure: Error?
     var originalContentReadCount: Int { readsLock.lock(); defer { readsLock.unlock() }; return originalReads }
     var documentReadCount: Int { readsLock.lock(); defer { readsLock.unlock() }; return documentReads }
+    var databaseOpenCount: Int { readsLock.lock(); defer { readsLock.unlock() }; return databaseOpens }
+    private let writeDBLock = NSLock()
+    private var cachedWriteDB: SQLiteDatabase?
+    private var cachedWriteInode: UInt64?
+    private let readDBLock = NSLock()
+    private var cachedReadDB: SQLiteDatabase?
+    private var cachedReadInode: UInt64?
     private let searchLock = NSLock()
     private var searchCache: [String: Set<String>] = [:]
     private var searchOrder: [String] = []
@@ -30,9 +38,42 @@ final class SQLiteWorkspaceRepository {
         try knowledgeIndex.buildStep(in: database())
     }
 
+    private func currentDatabaseInode() -> UInt64? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let number = attrs[.systemFileNumber] as? NSNumber else { return nil }
+        return number.uint64Value
+    }
+
+    private func recordDatabaseOpen() {
+        readsLock.lock(); databaseOpens += 1; readsLock.unlock()
+    }
+
+    private func withReadDatabase<T>(_ body: (SQLiteDatabase) throws -> T) throws -> T {
+        readDBLock.lock()
+        defer { readDBLock.unlock() }
+        let inode = currentDatabaseInode()
+        let db: SQLiteDatabase
+        if let existing = cachedReadDB, let inode, cachedReadInode == inode {
+            db = existing
+        } else {
+            let opened = try SQLiteDatabase(url: url, readOnly: true)
+            recordDatabaseOpen()
+            cachedReadDB = opened
+            cachedReadInode = currentDatabaseInode()
+            db = opened
+        }
+        return try body(db)
+    }
+
     private func database() throws -> SQLiteDatabase {
+        writeDBLock.lock()
+        defer { writeDBLock.unlock() }
+        if let existing = cachedWriteDB, let inode = currentDatabaseInode(), cachedWriteInode == inode {
+            return existing
+        }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let db = try SQLiteDatabase(url: url)
+        recordDatabaseOpen()
         let version = try db.rows("PRAGMA user_version").first?.first.flatMap { $0 }
             .flatMap { String(data: $0, encoding: .utf8) }.flatMap(Int.init) ?? 0
         guard version <= 4 else { throw incompatible() }
@@ -80,6 +121,8 @@ final class SQLiteWorkspaceRepository {
                 }
             }
         }
+        cachedWriteDB = db
+        cachedWriteInode = currentDatabaseInode()
         return db
     }
 
@@ -143,8 +186,9 @@ final class SQLiteWorkspaceRepository {
                 let summary = try decoder.decode(DocumentSummary.self, from: row[2]!)
                 note.deferOriginalContent(DeferredOriginalContent(isPresent: summary.hasOriginalContent) { [self] in
                     do {
-                        let db = try SQLiteDatabase(url: url, readOnly: true)
-                        let row = try db.rows("SELECT original_content FROM note_documents WHERE id=?", [.text(id.uuidString)]).first
+                        let row = try withReadDatabase { db in
+                            try db.rows("SELECT original_content FROM note_documents WHERE id=?", [.text(id.uuidString)]).first
+                        }
                         guard let row else { throw missingDocument() }
                         readsLock.lock(); originalReads += 1; readsLock.unlock()
                         return row[0].flatMap { String(data: $0, encoding: .utf8) }
@@ -416,10 +460,12 @@ final class SQLiteWorkspaceRepository {
     private func deferredDocument(id: UUID, summary: Data, notes: Bool) throws -> NativeDocument {
         let value = try decoder.decode(DocumentSummary.self, from: summary)
         return NativeDocument(deferred: DeferredDocument(summary: value, loader: { [self] in
-            let db = try SQLiteDatabase(url: url, readOnly: true)
             let select = notes ? "SELECT document,NULL FROM note_documents WHERE id=?"
                 : "SELECT COALESCE(block_projection,document),block_doc FROM task_documents WHERE id=?"
-            guard let row = try db.rows(select, [.text(id.uuidString)]).first, let data = row[0] else { throw missingDocument() }
+            let row = try withReadDatabase { db in
+                try db.rows(select, [.text(id.uuidString)]).first
+            }
+            guard let row, let data = row[0] else { throw missingDocument() }
             let document = try Self.decodeTaskDocument(data, blocks: row[1])
             readsLock.lock(); documentReads += 1; readsLock.unlock()
             return document
@@ -435,9 +481,11 @@ final class SQLiteWorkspaceRepository {
         let id = task.id
         note.deferOriginalContent(DeferredOriginalContent(isPresent: true) { [self] in
             do {
-                let db = try SQLiteDatabase(url: url, readOnly: true)
-                guard let row = try db.rows("SELECT original_content FROM note_documents WHERE id=?",
-                                            [.text(id.uuidString)]).first else { return nil }
+                let row = try withReadDatabase { db in
+                    try db.rows("SELECT original_content FROM note_documents WHERE id=?",
+                                [.text(id.uuidString)]).first
+                }
+                guard let row else { return nil }
                 readsLock.lock(); originalReads += 1; readsLock.unlock()
                 return row[0].flatMap { String(data: $0, encoding: .utf8) }
             } catch {
@@ -461,10 +509,12 @@ final class SQLiteWorkspaceRepository {
             searchOrder.removeAll { $0 == key }; searchOrder.append(key)
             return cached
         }
-        let db = try SQLiteDatabase(url: url, readOnly: true)
         let table = notes ? "note_documents" : "task_documents"
+        let rows = try withReadDatabase { db in
+            try db.rows("SELECT id,plain_text FROM \(table)")
+        }
         var matches = Set<String>()
-        for row in try db.rows("SELECT id,plain_text FROM \(table)") {
+        for row in rows {
             let text = row[1].flatMap { String(data: $0, encoding: .utf8) } ?? ""
             if lowercase ? text.localizedLowercase.contains(query) : text.localizedCaseInsensitiveContains(query) {
                 matches.insert(String(data: row[0]!, encoding: .utf8)!)

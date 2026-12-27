@@ -32,6 +32,7 @@ actor NoteHistoryStore {
     private var connection: SQLiteDatabase?
     private var purgedNotes: Set<UUID> = []
     private var editingSince: [UUID: Date] = [:]
+    private var dailyBaselineRecorded: [UUID: Date] = [:]
 
     init(directory: URL, calendar: Calendar = .current) {
         url = directory.appendingPathComponent("NoteHistory.sqlite")
@@ -97,6 +98,57 @@ actor NoteHistoryStore {
         try record(note, reason: .automatic, at: date)
     }
 
+    /// 当已有笔记在当天首次被修改时，把修改前的旧内容落成一条基线快照，
+    /// 让「笔记动态」即使对短时间编辑也能精确抽出今天净新增的段落。
+    func recordDailyBaselineIfNeeded(_ previousNote: Note, at date: Date) throws {
+        guard !purgedNotes.contains(previousNote.id) else { return }
+        guard !previousNote.title.isEmpty || !previousNote.document.isEmpty else { return }
+        let dayStart = calendar.startOfDay(for: date)
+        guard dailyBaselineRecorded[previousNote.id] != dayStart else { return }
+        dailyBaselineRecorded[previousNote.id] = dayStart
+        let db = try database()
+        let key: SQLiteDatabase.Value = .text(previousNote.id.uuidString)
+        let existing = try db.rows("""
+            SELECT 1 FROM note_revisions
+            WHERE note_id = ? AND created_at < ?
+            LIMIT 1
+            """, [key, .real(dayStart.timeIntervalSince1970)])
+        if !existing.isEmpty { return }
+        let baselineDate: Date
+        if previousNote.updatedAt < dayStart {
+            baselineDate = previousNote.updatedAt
+        } else {
+            baselineDate = min(previousNote.updatedAt, date.addingTimeInterval(-1))
+        }
+        try record(previousNote, reason: .automatic, at: baselineDate)
+    }
+
+    /// 返回指定时间起点之前最新的一份快照（若无则取起点之后最早的一份基线快照），
+    /// 用于计算某段时间内的新增/改动片段。
+    func baselineDocument(noteID: UUID, before cutoff: Date) throws -> TipTapNoteNode? {
+        guard !purgedNotes.contains(noteID), FileManager.default.fileExists(atPath: url.path) else { return nil }
+        let db = try database()
+        let key: SQLiteDatabase.Value = .text(noteID.uuidString)
+        let cutoffSeconds: SQLiteDatabase.Value = .real(cutoff.timeIntervalSince1970)
+        if let beforeRow = try db.rows("""
+            SELECT block_doc FROM note_revisions
+            WHERE note_id = ? AND created_at < ?
+            ORDER BY created_at DESC, rowid DESC LIMIT 1
+            """, [key, cutoffSeconds]).first,
+           let payload = beforeRow[0] {
+            return try JSONDecoder().decode(TipTapNoteNode.self, from: NoteHistoryCompression.decode(payload))
+        }
+        if let earliestRow = try db.rows("""
+            SELECT block_doc FROM note_revisions
+            WHERE note_id = ? AND created_at >= ?
+            ORDER BY created_at ASC, rowid ASC LIMIT 1
+            """, [key, cutoffSeconds]).first,
+           let payload = earliestRow[0] {
+            return try JSONDecoder().decode(TipTapNoteNode.self, from: NoteHistoryCompression.decode(payload))
+        }
+        return nil
+    }
+
     func revisions(noteID: UUID) throws -> [NoteRevision] {
         try revisions(noteID: noteID, db: database())
     }
@@ -112,6 +164,7 @@ actor NoteHistoryStore {
     func purge(noteID: UUID) throws {
         purgedNotes.insert(noteID)
         editingSince[noteID] = nil
+        dailyBaselineRecorded[noteID] = nil
         guard FileManager.default.fileExists(atPath: url.path) else { return }
         try database().execute("DELETE FROM note_revisions WHERE note_id = ?", [.text(noteID.uuidString)])
     }

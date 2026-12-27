@@ -109,6 +109,7 @@ struct AppKitScheduleSegmented: View {
                             Color.clear.contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .hidesSystemFocusEffect()
                         .accessibilityLabel(title)
                         .accessibilityValue(index == selectedIndex ? "已选择" : "未选择")
                         .accessibilityIdentifier("schedule-tab-\(index)")
@@ -178,7 +179,7 @@ final class ScheduleSegmentedCanvas: NSView {
             let rect = segmentRect(index)
             if index == selectedIndex {
                 let capsule = NSBezierPath(roundedRect: rect, xRadius: 7, yRadius: 7)
-                NSColor.controlBackgroundColor.setFill()
+                NSColor(WFColors.segmentedThumbFill).setFill()
                 capsule.fill()
             }
             let color = index == selectedIndex ? NSColor.labelColor : NSColor.secondaryLabelColor

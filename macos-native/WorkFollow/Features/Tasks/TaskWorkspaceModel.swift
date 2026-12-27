@@ -177,11 +177,21 @@ final class TaskWorkspaceModel: ObservableObject {
             // 任务侧提醒变化回写正文关联的行内日期提醒（任务→笔记 双向同步）。
             self?.syncInlineDateReminders(from: changes)
         }
-        store.onListArchiveChange = { [weak self] names in self?.listArchiveChanges.send(names) }
-        store.onListSettingsChange = { [weak self] in self?.listSettingsChanges.send(()) }
-        store.onOrganizationMetadataChange = { [weak self] in self?.organizationMetadataChanges.send(()) }
+        store.onListArchiveChange = { [weak self] names in
+            self?.invalidateProjectionCache()
+            self?.listArchiveChanges.send(names)
+        }
+        store.onListSettingsChange = { [weak self] in
+            self?.invalidateProjectionCache()
+            self?.listSettingsChanges.send(())
+        }
+        store.onOrganizationMetadataChange = { [weak self] in
+            self?.invalidateProjectionCache()
+            self?.organizationMetadataChanges.send(())
+        }
         store.onOrganizationRename = { [weak self] change in
             guard let self else { return }
+            self.invalidateProjectionCache()
             if change.kind == .list, self.activeList == change.oldName { self.activeList = change.newName }
             if change.kind == .tag, self.activeTag == change.oldName { self.activeTag = change.newName }
             self.filterStore?.renameReference(change)
@@ -194,9 +204,55 @@ final class TaskWorkspaceModel: ObservableObject {
         }
     }
 
+    private struct RevisionProjectionCache {
+        var revision: Int = -1
+        var taskCount: Int = -1
+        var listCount: Int = -1
+        var archivedCount: Int = -1
+        var tagCount: Int = -1
+        var listNames: [String]?
+        var tasksInActiveLists: [Task]?
+        var listOpenCounts: [String: Int]?
+        var tagSidebarCounts: [String: Int]?
+        var noteTasks: [Task]?
+        var deletedTasks: [Task]?
+    }
+
+    private var projectionCache = RevisionProjectionCache()
+    private(set) var projectionCacheBuildCount = 0
+
+    private func invalidateProjectionCache() {
+        projectionCache.revision = -1
+    }
+
+    private func ensureProjectionCacheValid() {
+        let taskCount = store.tasks.count
+        let listCount = store.lists.count
+        let archivedCount = store.archivedListNames.count
+        let tagCount = store.tags.count
+        guard projectionCache.revision != revision
+            || projectionCache.taskCount != taskCount
+            || projectionCache.listCount != listCount
+            || projectionCache.archivedCount != archivedCount
+            || projectionCache.tagCount != tagCount else { return }
+        projectionCache = RevisionProjectionCache(
+            revision: revision,
+            taskCount: taskCount,
+            listCount: listCount,
+            archivedCount: archivedCount,
+            tagCount: tagCount
+        )
+        projectionCacheBuildCount += 1
+    }
+
     var listNames: [String] {
-        Array(Set(store.lists + allTasks.filter { !$0.isNoteTask && $0.deletedAt == nil }.map { $0.list.name }))
+        _ = revision
+        ensureProjectionCacheValid()
+        if let cached = projectionCache.listNames { return cached }
+        let computed = Array(Set(store.lists + store.tasks.filter { !$0.isNoteTask && $0.deletedAt == nil }.map { $0.list.name }))
             .filter { $0 != TaskList.inbox.name && $0 != TaskList.notes.name }.sorted()
+        projectionCache.listNames = computed
+        return computed
     }
 
     func refreshDates() {
@@ -216,8 +272,12 @@ final class TaskWorkspaceModel: ObservableObject {
     func isListArchived(_ name: String) -> Bool { store.archivedListNames.contains(name) }
     var tasksInActiveLists: [Task] {
         _ = revision
+        ensureProjectionCacheValid()
+        if let cached = projectionCache.tasksInActiveLists { return cached }
         let archived = store.archivedListNames
-        return store.tasks.filter { !$0.isNoteTask && !archived.contains($0.list.name) }
+        let computed = store.tasks.filter { !$0.isNoteTask && !archived.contains($0.list.name) }
+        projectionCache.tasksInActiveLists = computed
+        return computed
     }
     var defaultListName: String {
         store.listMetas.first { $0.isDefault && !$0.isArchived }?.name ?? TaskList.inbox.name
@@ -232,15 +292,22 @@ final class TaskWorkspaceModel: ObservableObject {
         return tasksInActiveLists.filter { !hidden.contains($0.list.name) }
     }
     var listOpenCounts: [String: Int] {
+        _ = revision
+        ensureProjectionCacheValid()
+        if let cached = projectionCache.listOpenCounts { return cached }
         var result: [String: Int] = [:]
-        for task in allTasks where !task.isNoteTask && !task.isClosed && !task.isConverted
+        for task in store.tasks where !task.isNoteTask && !task.isClosed && !task.isConverted
             && task.deletedAt == nil && task.skippedAt == nil { result[task.list.name, default: 0] += 1 }
+        projectionCache.listOpenCounts = result
         return result
     }
     var taskTags: [TaskTag] { _ = revision; return store.tags }
     var orderedTags: [TaskTag] { TaskTag.ordered(taskTags) }
     var tagNames: [String] { taskTags.map(\.name).sorted() }
     var tagSidebarCounts: [String: Int] {
+        _ = revision
+        ensureProjectionCacheValid()
+        if let cached = projectionCache.tagSidebarCounts { return cached }
         let hierarchy = TaskTagHierarchy(taskTags)
         var counts: [String: Int] = [:]
         for task in tasksInActiveLists where !task.isClosed && !task.isConverted
@@ -249,6 +316,7 @@ final class TaskWorkspaceModel: ObservableObject {
                 counts[name, default: 0] += 1
             }
         }
+        projectionCache.tagSidebarCounts = counts
         return counts
     }
     func tag(for id: UUID) -> TaskTag? { _ = revision; return store.tag(id) }
@@ -1190,10 +1258,15 @@ final class TaskWorkspaceModel: ObservableObject {
         return result
     }
     var deletedTasks: [Task] {
-        allTasks.filter { $0.deletedAt != nil && !$0.isNoteTask }.sorted {
+        _ = revision
+        ensureProjectionCacheValid()
+        if let cached = projectionCache.deletedTasks { return cached }
+        let computed = store.tasks.filter { $0.deletedAt != nil && !$0.isNoteTask }.sorted {
             if $0.deletedAt == $1.deletedAt { return $0.createdAt > $1.createdAt }
             return $0.deletedAt! > $1.deletedAt!
         }
+        projectionCache.deletedTasks = computed
+        return computed
     }
     func restoreDeleted(_ id: UUID) {
         let result = actions.restoreDeleted(id)
@@ -2012,7 +2085,14 @@ final class TaskWorkspaceModel: ObservableObject {
     // MARK: - Notes as tasks
 
     /// The Notes page projects these rows; task projections filter them out.
-    var noteTasks: [Task] { allTasks.filter(\.isNoteTask) }
+    var noteTasks: [Task] {
+        _ = revision
+        ensureProjectionCacheValid()
+        if let cached = projectionCache.noteTasks { return cached }
+        let computed = store.tasks.filter(\.isNoteTask)
+        projectionCache.noteTasks = computed
+        return computed
+    }
 
     func tasks(fromNote id: UUID) -> [Task] { store.tasks(fromNote: id) }
 

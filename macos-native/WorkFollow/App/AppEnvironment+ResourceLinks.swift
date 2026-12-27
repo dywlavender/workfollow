@@ -16,8 +16,14 @@ extension AppEnvironment {
 
     func moveNoteVisit(by offset: Int) {
         let cameFromFloatingNote = NSApp.keyWindow is FloatingEditorPanel
+        if offset == -1, !cameFromFloatingNote, navigation.destination == .notes,
+           notesWorkspace.shouldBackCommandReturnToHub {
+            _ = notesWorkspace.returnToHub()
+            return
+        }
         notesWorkspace.moveVisit(by: offset) { [self] visit in
-            if revealFloatingNote(visit.noteID, blockID: visit.blockID, recordVisit: false) { return true }
+            guard let noteID = visit.noteID else { return false }
+            if revealFloatingNote(noteID, blockID: visit.blockID, recordVisit: false) { return true }
             if navigation.destination != .notes { navigate(to: .notes) }
             if cameFromFloatingNote {
                 if let window = visibleTipTapNoteEditor?.window { window.makeKeyAndOrderFront(nil) }
@@ -38,6 +44,39 @@ extension AppEnvironment {
     func isFloatingNoteLink(_ url: URL) -> Bool {
         guard let link = NativeResourceLink(url: url), let id = noteTarget(of: link) else { return false }
         return floatingTipTapEditors[id] != nil
+    }
+
+    @discardableResult
+    func openResourceLinkFloating(_ url: URL) -> Bool {
+        guard let link = NativeResourceLink(url: url) else { return false }
+        let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        let blockID = items.first(where: { $0.name == "block" })?.value.flatMap(UUID.init(uuidString:))
+        if let id = noteTarget(of: link) {
+            guard notesWorkspace.note(id)?.deletedAt == nil else {
+                feedback.show(FeedbackEvent(kind: .error, message: "链接目标不存在或已不可用"))
+                return true
+            }
+            if FloatingNoteWindowController.shared.isOpen(id) {
+                _ = revealFloatingNote(id, blockID: blockID)
+            } else {
+                FloatingNoteWindowController.shared.attach(environment: self)
+                FloatingNoteWindowController.shared.open(noteID: id)
+                if let blockID {
+                    notesWorkspace.requestSearchReveal(noteID: id, query: "", blockID: blockID)
+                }
+            }
+            return true
+        }
+        if case .task(let id) = link {
+            guard let task = taskWorkspace.task(for: id), task.deletedAt == nil, !task.isConverted else {
+                feedback.show(FeedbackEvent(kind: .error, message: "链接目标不存在或已不可用"))
+                return true
+            }
+            StickyNoteWindowController.shared.attach(environment: self)
+            StickyNoteWindowController.shared.open(taskID: id)
+            return true
+        }
+        return openResourceLink(url)
     }
 
     /// Returns true for recognized local links, including unavailable targets,

@@ -5,6 +5,28 @@ enum NoteDirectoryFilter: String, CaseIterable {
     case all = "全部", starred = "星标", recent = "最近"
 }
 
+enum NoteWorkspaceCanvasMode: Equatable {
+    case editor
+    case activity
+    case checklists
+
+    var shortTitle: String {
+        switch self {
+        case .editor: "笔记"
+        case .activity: "动态"
+        case .checklists: "检查项"
+        }
+    }
+
+    var fullTitle: String {
+        switch self {
+        case .editor: "笔记"
+        case .activity: "笔记动态"
+        case .checklists: "散落检查项"
+        }
+    }
+}
+
 enum NoteDirectoryOrder: String {
     case recentlyEdited, title
 }
@@ -55,10 +77,20 @@ final class NotesWorkspaceModel: ObservableObject {
     private(set) var noteTagCounts: [String: Int] = [:]
     @Published var directoryFilter = NoteDirectoryFilter.all
     @Published var directoryTag: String?
+    @Published var canvasMode: NoteWorkspaceCanvasMode = .editor
+    /// 从「笔记动态 / 散落检查项」点进具体笔记时记录来源画布，供顶栏一键返回与 ⌘[ 直达。
+    @Published var returnHub: NoteWorkspaceCanvasMode?
+    private var returnHubNoteID: UUID?
     private var directorySortUpdate: _Concurrency.Task<Void, Never>?
     private(set) var folderNodes: [NoteFolderNode] = []
     private(set) var trashCount = 0
     private var directoryOffsets: [UUID: Int] = [:]
+    let checklistIndex = NoteChecklistIndex()
+    private var checklistIndexReady = false
+    private var checklistWarmupTask: _Concurrency.Task<Void, Never>?
+    private var dirtyChecklistNoteIDs: Set<UUID> = []
+    @Published private(set) var checklistIndexVersion = 0
+    private var activityCache: [NoteActivityRange: (revision: Int, dayStart: Date, groups: [NoteActivityDayGroup])] = [:]
     let directoryRowChanges = PassthroughSubject<[DirectoryNote], Never>()
     let folderMetadataChanges = PassthroughSubject<Void, Never>()
     private var mostRecentlyDeletedID: UUID?
@@ -69,9 +101,62 @@ final class NotesWorkspaceModel: ObservableObject {
     @Published private(set) var searchRevealRequest: SearchRevealRequest?
     let visitHistory = NoteVisitHistory()
 
+    func openFromHub(_ hub: NoteWorkspaceCanvasMode, noteID: UUID, query: String? = nil, blockID: UUID? = nil) {
+        guard hub != .editor else {
+            reveal(noteID)
+            return
+        }
+        visitHistory.selectHub(hub)
+        returnHub = hub
+        returnHubNoteID = noteID
+        reveal(noteID)
+        visitHistory.select(noteID)
+        if let query, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || blockID != nil {
+            requestSearchReveal(noteID: noteID, query: query, blockID: blockID)
+        } else if let blockID {
+            requestSearchReveal(noteID: noteID, query: "", blockID: blockID)
+        }
+    }
+
+    @discardableResult
+    func returnToHub() -> Bool {
+        guard let hub = returnHub, hub != .editor else { return false }
+        returnHub = nil
+        returnHubNoteID = nil
+        if visitHistory.peek(by: -1, available: isNoteAvailable)?.hubMode == hub {
+            _ = visitHistory.move(by: -1, available: isNoteAvailable)
+        } else {
+            visitHistory.selectHub(hub)
+        }
+        canvasMode = hub
+        return true
+    }
+
+    func clearReturnHub() {
+        if returnHub != nil { returnHub = nil }
+        returnHubNoteID = nil
+    }
+
+    var shouldBackCommandReturnToHub: Bool {
+        guard let hub = returnHub, hub != .editor, canvasMode == .editor else { return false }
+        return returnHubNoteID == nil || selectedID == returnHubNoteID
+    }
+
+    func openHub(_ hub: NoteWorkspaceCanvasMode) {
+        guard hub != .editor else {
+            canvasMode = .editor
+            return
+        }
+        clearReturnHub()
+        visitHistory.selectHub(hub)
+        canvasMode = hub
+    }
+
     func reveal(_ id: UUID) {
         if let note = note(id), note.deletedAt == nil { expandAncestors(ofFolderNamed: note.folder) }
-        folderFilter = nil; selectedID = id
+        folderFilter = nil
+        selectedID = id
+        canvasMode = .editor
         revealRequest = UUID()
     }
 
@@ -80,17 +165,51 @@ final class NotesWorkspaceModel: ObservableObject {
         guard !trimmed.isEmpty || blockID != nil else { return }
         if let note = note(noteID), note.deletedAt == nil { expandAncestors(ofFolderNamed: note.folder) }
         if selectedID == noteID, let blockID { visitHistory.locate(blockID, in: noteID) }
+        canvasMode = .editor
         searchRevealRequest = SearchRevealRequest(targetID: noteID, query: trimmed, blockID: blockID)
     }
 
+    func isNoteAvailable(_ id: UUID) -> Bool {
+        guard let note = note(id) else { return false }
+        return note.deletedAt == nil
+    }
+
+    func canStepVisit(by offset: Int) -> Bool {
+        if offset == -1 && shouldBackCommandReturnToHub { return true }
+        return visitHistory.peek(by: offset, available: isNoteAvailable) != nil
+    }
+
+    func visitTargetTitle(by offset: Int) -> String? {
+        if offset == -1 && shouldBackCommandReturnToHub, let hub = returnHub {
+            return hub.fullTitle
+        }
+        guard let visit = visitHistory.peek(by: offset, available: isNoteAvailable) else { return nil }
+        switch visit.destination {
+        case .activity: return NoteWorkspaceCanvasMode.activity.fullTitle
+        case .checklists: return NoteWorkspaceCanvasMode.checklists.fullTitle
+        case .note(let id, _):
+            let title = note(id)?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return title.isEmpty ? "未命名笔记" : title
+        }
+    }
+
     func moveVisit(by offset: Int, openFloating: ((NoteVisitHistory.Visit) -> Bool)? = nil) {
-        guard let visit = visitHistory.move(by: offset, available: { id in
-            guard let note = note(id) else { return false }
-            return note.deletedAt == nil
-        }) else { return }
-        if openFloating?(visit) == true { return }
-        reveal(visit.noteID)
-        searchRevealRequest = visit.blockID.map { SearchRevealRequest(targetID: visit.noteID, query: "", blockID: $0) }
+        guard let visit = visitHistory.move(by: offset, available: isNoteAvailable) else { return }
+        switch visit.destination {
+        case .activity:
+            clearReturnHub()
+            searchRevealRequest = nil
+            canvasMode = .activity
+        case .checklists:
+            clearReturnHub()
+            searchRevealRequest = nil
+            canvasMode = .checklists
+        case .note(let noteID, let blockID):
+            clearReturnHub()
+            if openFloating?(visit) == true { return }
+            reveal(noteID)
+            searchRevealRequest = blockID.map { SearchRevealRequest(targetID: noteID, query: "", blockID: $0) }
+        }
     }
 
     func consumeSearchReveal(for noteID: UUID) -> SearchRevealRequest? {
@@ -170,11 +289,48 @@ final class NotesWorkspaceModel: ObservableObject {
                             WFMetrics.notesTreeMaximum)
     }
 
+    var currentClock: Date { clock() }
+    var calendar: Calendar { taskWorkspace.calendar }
+
     func isFolderExpanded(_ id: String) -> Bool { expandedFolderIDs.contains(id) }
 
     func setFolderExpanded(_ id: String, _ expanded: Bool) {
         guard isFolderExpanded(id) != expanded else { return }
         if expanded { expandedFolderIDs.insert(id) } else { expandedFolderIDs.remove(id) }
+    }
+
+    func collapseAllFolders() {
+        guard !expandedFolderIDs.isEmpty else { return }
+        expandedFolderIDs = []
+    }
+
+    func expandAllFolders() {
+        var all = Set(folderNodes.map(\.id))
+        all.insert(NoteFolderTree.unfiledNodeID)
+        if all != expandedFolderIDs { expandedFolderIDs = all }
+    }
+
+    /// 仅展开指定文件夹及其祖先链，收起其余目录，避免左侧树越展越长。
+    func collapseAllExceptFolder(named name: String?) {
+        guard let name else {
+            collapseAllFolders()
+            return
+        }
+        if name == NoteFolderTree.unfiledName {
+            let next: Set<String> = [NoteFolderTree.unfiledNodeID]
+            if next != expandedFolderIDs { expandedFolderIDs = next }
+            return
+        }
+        guard let record = folderRecords.first(where: { $0.name == name }) else {
+            collapseAllFolders()
+            return
+        }
+        var next: Set<String> = [record.id]
+        var cursor = record.parentID
+        while let current = cursor, next.insert(current).inserted {
+            cursor = folderRecords.first(where: { $0.id == current })?.parentID
+        }
+        if next != expandedFolderIDs { expandedFolderIDs = next }
     }
 
     /// 打开某一篇笔记时，把它的父文件夹链全部展开（单击文件夹本身不改正文）。
@@ -290,7 +446,25 @@ final class NotesWorkspaceModel: ObservableObject {
                 scheduleDirectorySort()
             }
         }
-        if reordered || !noteChanges.isEmpty { revision += 1 }
+        if reordered || !noteChanges.isEmpty {
+            if checklistIndexReady {
+                for entry in noteChanges {
+                    if let after = entry.after, after.isNoteTask {
+                        checklistIndex.update(note: Note(task: after))
+                    } else if let before = entry.before, before.isNoteTask {
+                        checklistIndex.remove(noteID: before.id)
+                    }
+                }
+            } else if checklistWarmupTask != nil {
+                for entry in noteChanges {
+                    if let id = entry.after?.id ?? entry.before?.id {
+                        dirtyChecklistNoteIDs.insert(id)
+                    }
+                }
+            }
+            activityCache.removeAll(keepingCapacity: true)
+            revision += 1
+        }
     }
 
     private func implicitFolder(of note: DirectoryNote?) -> String? {
@@ -497,6 +671,71 @@ final class NotesWorkspaceModel: ObservableObject {
 
     func directoryPreview(for id: UUID) -> String {
         taskWorkspace.task(for: id)?.document.firstLinePreview ?? ""
+    }
+
+    func createdAt(for id: UUID) -> Date? {
+        taskWorkspace.task(for: id)?.createdAt
+    }
+
+    private func ensureChecklistIndex() {
+        guard !checklistIndexReady else { return }
+        checklistWarmupTask?.cancel()
+        checklistWarmupTask = nil
+        dirtyChecklistNoteIDs.removeAll()
+        checklistIndex.rebuild(from: notes)
+        checklistIndexReady = true
+    }
+
+    /// 首次切入笔记页时在后台异步构建检查项索引，避免启动首帧在主线程同步全库物化正文。
+    func warmChecklistIndexIfNeeded() {
+        guard !checklistIndexReady, checklistWarmupTask == nil else { return }
+        let snapshot = notes
+        dirtyChecklistNoteIDs.removeAll()
+        checklistWarmupTask = _Concurrency.Task { [weak self] in
+            let built = await _Concurrency.Task.detached(priority: .utility) {
+                NoteChecklistIndex.buildEntries(from: snapshot)
+            }.value
+            guard let self, !_Concurrency.Task.isCancelled, !self.checklistIndexReady else { return }
+            let dirty = self.dirtyChecklistNoteIDs
+            self.dirtyChecklistNoteIDs.removeAll()
+            self.checklistIndex.installBuiltEntries(built, dirtyIDs: dirty, resolveNote: { self.note($0) })
+            self.checklistIndexReady = true
+            self.checklistWarmupTask = nil
+            self.checklistIndexVersion += 1
+        }
+    }
+
+    func cachedChecklistCounts() -> (pending: Int, stale: Int) {
+        _ = checklistIndexVersion
+        guard checklistIndexReady else { return (0, 0) }
+        return checklistIndex.counts(now: clock(), calendar: calendar)
+    }
+
+    func cachedActivityGroups(for range: NoteActivityRange) -> [NoteActivityDayGroup]? {
+        let today = calendar.startOfDay(for: clock())
+        guard let cached = activityCache[range],
+              cached.revision == revision,
+              cached.dayStart == today else { return nil }
+        return cached.groups
+    }
+
+    func storeActivityGroups(_ groups: [NoteActivityDayGroup], for range: NoteActivityRange, revision expectedRevision: Int) {
+        guard expectedRevision == revision else { return }
+        activityCache[range] = (revision: expectedRevision, dayStart: calendar.startOfDay(for: clock()), groups: groups)
+    }
+
+    func checklistSnapshot() -> NoteChecklistSnapshot {
+        ensureChecklistIndex()
+        return checklistIndex.snapshot(
+            folderPath: { self.folderPath(named: $0) },
+            now: clock(),
+            calendar: calendar
+        )
+    }
+
+    func checklistCounts() -> (pending: Int, stale: Int) {
+        ensureChecklistIndex()
+        return checklistIndex.counts(now: clock(), calendar: calendar)
     }
 
     func matchingTagChips(_ query: String) -> [[String: String]] {
@@ -754,6 +993,20 @@ final class NotesWorkspaceModel: ObservableObject {
     @discardableResult
     func setChecklistItemReminder(_ id: UUID, line: Int, at date: Date?) -> TaskActionResult {
         taskWorkspace.setChecklistItemReminder(id, line: line, at: date)
+    }
+
+    /// 在「散落检查项」聚合画布中原地切换某条检查项的勾选状态，同时无损保留原笔记的全部富文本结构。
+    @discardableResult
+    func toggleChecklistItem(noteID: UUID, blockID: UUID) -> Bool {
+        guard let task = taskWorkspace.task(for: noteID),
+              task.isNoteTask, task.deletedAt == nil,
+              let document = try? task.document.materialized() else { return false }
+        var rows = document.blocks
+        guard let index = rows.firstIndex(where: { $0.id == blockID }),
+              case .checklist(let checked) = rows[index].kind else { return false }
+        rows[index].kind = .checklist(!checked)
+        let updated = document.updatingChecklistRows(rows)
+        return taskWorkspace.setDocument(noteID, updated).taskID != nil
     }
 
     /// 行内日期提醒：除写入块元数据外，还同步创建/更新关联待办任务

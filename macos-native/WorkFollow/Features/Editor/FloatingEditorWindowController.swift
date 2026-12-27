@@ -103,11 +103,18 @@ final class FloatingEditorWindowController: NSObject, ObservableObject, NSWindow
         // 否则 Cmd+W 关窗会把撑宽后的尺寸写进窗口位置记忆。
         panel.onWillClose?()
         panel.onWillClose = nil
+        panel.saveBeforeClose = nil
+        panel.saveOnResignKey = nil
         panel.saveFrame(usingName: id.frameAutosaveName)
         panels[id] = nil
         let onClose = closeActions.removeValue(forKey: id)
         openIDs.remove(id)
         closingIDs.remove(id)
+        // Release the hosting tree immediately so NSViewRepresentable.dismantleNSView
+        // tears down any embedded WKWebView and reclaims WebContent memory right away.
+        panel.editorHandle.webView = nil
+        panel.contentView = nil
+        panel.delegate = nil
         // A callback can mutate the store and publish a revision; unregister the
         // editor first so that the revision cannot re-enter a closing window.
         onClose?()

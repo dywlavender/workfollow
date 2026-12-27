@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 import UniformTypeIdentifiers
 import WebKit
@@ -204,6 +205,8 @@ final class TipTapCompactWebView: WKWebView, WKNavigationDelegate, TipTapAISelec
     private var displayed: Display?
     private var token: String?
     private var ready = false
+    private(set) var isTornDown = false
+    private var paletteSubscription: AnyCancellable?
     private var opening = false
     private var opened = false
     private var revision = 0
@@ -403,12 +406,55 @@ final class TipTapCompactWebView: WKWebView, WKNavigationDelegate, TipTapAISelec
     }
 
     func finishOnRemoval() {
+        guard !isTornDown else { return }
         guard let token, opened, displayed?.options.taskMode == true,
-              displayed?.readOnly == false, !writingPaused, !opening else { return }
+              displayed?.readOnly == false, !writingPaused, !opening else {
+            teardown()
+            return
+        }
         _Concurrency.Task { [self] in
+            defer { teardown() }
             do { try await capture(token: token, freeze: true) }
             catch { onIssue?(error.localizedDescription) }
         }
+    }
+
+    /// Release message handlers, monitors, closures, and WebContent DOM memory
+    /// when a compact TipTap editor is dismantled from the view hierarchy.
+    func teardown() {
+        guard !isTornDown else { return }
+        isTornDown = true
+        ready = false
+        opened = false
+        opening = false
+        token = nil
+        desired = nil
+        displayed = nil
+        if let scrollMonitor {
+            NSEvent.removeMonitor(scrollMonitor)
+            self.scrollMonitor = nil
+        }
+        paletteSubscription?.cancel()
+        paletteSubscription = nil
+        reminderPanel?.dismiss()
+        reminderPanel = nil
+        referenceActions.removeAll()
+        onChange = { _ in }
+        displayedChange = { _ in }
+        onEscape = nil
+        onLeftEdge = nil
+        onEditingChanged = nil
+        onOpenLink = nil
+        onHeight = nil
+        onIssue = nil
+        taskActions = nil
+        formatting = nil
+        stopLoading()
+        configuration.userContentController.removeScriptMessageHandler(forName: "tipTapNotes")
+        configuration.userContentController.removeAllUserScripts()
+        navigationDelegate = nil
+        loadHTMLString("", baseURL: nil)
+        TipTapCompactEditorRegistry.shared.changed()
     }
 
     func endEditing() {
@@ -517,7 +563,9 @@ final class TipTapCompactWebView: WKWebView, WKNavigationDelegate, TipTapAISelec
         switch type {
         case "ready":
             ready = true
-            send("paletteRecents", ["items": TipTapRecentFormattingColors.shared.items])
+            paletteSubscription = TipTapRecentFormattingColors.shared.$items.sink { [weak self] items in
+                self?.send("paletteRecents", ["items": items])
+            }
             synchronize()
         case "copy":
             if let text = body["text"] as? String {
@@ -801,12 +849,17 @@ final class TipTapCompactWebView: WKWebView, WKNavigationDelegate, TipTapAISelec
     }
 
     private func send(_ name: String, _ payload: [String: Any]) {
+        guard !isTornDown else { return }
         callAsyncJavaScript("window.tipTapNotes[name](payload);", arguments: ["name": name, "payload": payload],
                             in: nil, in: .page, completionHandler: nil)
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        if isTornDown, action.request.url?.absoluteString == "about:blank" {
+            decisionHandler(.allow)
+            return
+        }
         decisionHandler(action.request.url == entry ? .allow : .cancel)
     }
 

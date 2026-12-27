@@ -23,7 +23,12 @@ final class SQLiteDatabase {
         if !readOnly {
             try execute("PRAGMA foreign_keys=ON")
             try execute("PRAGMA journal_mode=WAL")
-            try execute("PRAGMA synchronous=FULL")
+            try execute("PRAGMA synchronous=NORMAL")
+            try execute("PRAGMA temp_store=MEMORY")
+            try execute("PRAGMA cache_size=-8000")
+        } else {
+            try? execute("PRAGMA temp_store=MEMORY")
+            try? execute("PRAGMA cache_size=-4000")
         }
     }
     deinit { sqlite3_close(handle) }

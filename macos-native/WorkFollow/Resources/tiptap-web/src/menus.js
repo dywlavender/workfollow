@@ -362,13 +362,24 @@ export function createMenus({ busy, noteActions, taskMode, allowsAI, taskCommand
   }
   const alignable = node => ['paragraph', 'heading', 'noteTitle'].includes(node.type.name);
 
+  // getAttributes alone returns the first marked range, even in a mixed selection.
+  function selectionColor(mark) {
+    const { tone, color } = editor.getAttributes(mark);
+    if (tone) return editor.isActive(mark, { tone }) ? { tone } : null;
+    const hex = normalizeHex(color);
+    return hex && editor.isActive(mark, { color, tone }) ? { hex } : null;
+  }
+
   function inlineCommand(name) {
     if (!editor?.isEditable || busy() || !editor.view.hasFocus()) return false;
     const { $from, to } = editor.state.selection;
     if ($from.parent.type.spec.code || $from.parent.type.name === 'noteTitle') return false;
     if (name === 'toggleStrike') return chain().toggleStrike().run();
     if (name === 'toggleHighlight') {
-      return applyHighlight(editor.isActive('highlight') ? null : colors.latestHighlight ?? { tone: 'amber' });
+      const choice = colors.latestHighlight ?? { tone: 'amber' };
+      const selected = selectionColor('highlight');
+      const matches = choice.tone ? selected?.tone === choice.tone : selected?.hex === choice.hex;
+      return applyHighlight(matches ? null : choice);
     }
     if (name === 'addLink') {
       editLink(editor.view.coordsAtPos(to));
@@ -433,7 +444,7 @@ export function createMenus({ busy, noteActions, taskMode, allowsAI, taskCommand
     runFormatItem(taskItem || formats.find(row => row[3] === id));
   }
 
-  function toolbarAction({ action, value, axis, choice, recents }) {
+  function toolbarAction({ action, value, axis, choice }) {
     if (!editor?.isEditable || busy()) return;
     const { view } = editor;
     const { selection } = view.state;
@@ -449,11 +460,8 @@ export function createMenus({ busy, noteActions, taskMode, allowsAI, taskCommand
         else if (action === 'clear') clearFormatting(view);
         else if (action === 'indent' && (value === 1 || value === -1) && !findTable($from)) editorIndent(view, value);
         else if (action === 'insert') runFormatById(value);
-        else if (action === 'color' && (axis === 'ink' || axis === 'highlight')) {
-          colors.restore(recents);
-          const applied = axis === 'ink' ? applyInk(choice) : applyHighlight(choice);
-          if (applied && choice) colors.remember(axis, choice);
-        }
+        else if (action === 'color' && axis === 'ink') applyInk(choice);
+        else if (action === 'color' && axis === 'highlight') applyHighlight(choice);
       }
     }
     updateFormatStates();
@@ -662,14 +670,8 @@ export function createMenus({ busy, noteActions, taskMode, allowsAI, taskCommand
     const inCode = !!$from.parent.type.spec.code;
     const bodyEditable = editable && !inTitle;
     const inlineEditable = bodyEditable && !inCode;
-    const textAttrs = editor.getAttributes('textStyle') || {};
-    const textTone = textAttrs.tone || '';
-    const textHex = !textTone ? normalizeHex(textAttrs.color) || '' : '';
-    const hlAttrs = editor.getAttributes('highlight') || {};
-    const hlTone = hlAttrs.tone || '';
-    const hlHex = !hlTone ? normalizeHex(hlAttrs.color) || '' : '';
-    const ink = textTone ? { tone: textTone } : textHex ? { hex: textHex } : null;
-    const highlight = hlTone ? { tone: hlTone } : hlHex ? { hex: hlHex } : null;
+    const ink = selectionColor('textStyle');
+    const highlight = selectionColor('highlight');
     const inkPreview = ink || colors.latestInk;
     const inkIndicator = !inlineEditable ? '' : inkPreview?.tone ? `var(--ink-${inkPreview.tone})` : inkPreview?.hex || '';
     bubbleInk.ariaPressed = String(inlineEditable && !!ink);

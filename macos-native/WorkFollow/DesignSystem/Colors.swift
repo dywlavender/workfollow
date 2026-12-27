@@ -59,6 +59,8 @@ enum WFColors {
     /// 深色沿用 Flutter 暗色 canvas。主题页面的输入框底色见
     /// `NativeBackgroundTheme.inputFill`（每个主题一个色相）。
     static let quickAddIdleFill = themed(rgb(0xF2F4F8), rgb(0x1B1D22))
+    /// 分段胶囊选中态滑块底色：浅色纯白微浮，深色提亮两档保证清晰层次。
+    static let segmentedThumbFill = themed(rgb(0xFFFFFF), rgb(0x323640))
     /// 右栏配置卡片的底色（滴答 ≈ #F7F8FA，暗色 ≈ #2A2A2C）。
     static let panelFill = Color(nsColor: NSColor(name: nil) { appearance in
         appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua

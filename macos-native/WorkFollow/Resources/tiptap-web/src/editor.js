@@ -27,7 +27,8 @@ import { showLightbox } from './previews.js';
 import { markdownDOM, looksLikeMarkdown, toMarkdown } from './markdown.js';
 import { createMenus } from './menus.js';
 import { placePopover } from './popover-select.js';
-import { bodyStart, moveParagraph, pasteMatchingStyle, noteInputRules, noteRuleEnter, noteHeadingEnter, leadingParagraphKey, leadingParagraphDecoration, editorIndent, indentCode, indentableBackspaceOrEnter, serializeClipboardText } from './editing.js';
+import { bodyStart, moveParagraph, pasteMatchingStyle, noteInputRules, noteRuleEnter, noteHeadingEnter, leadingParagraphKey, leadingParagraphDecoration, editorIndent, indentCode, indentableBackspaceOrEnter, serializeClipboardText, listItemMarkerAttrs, normalizePastedTableHTML, tsvToMarkdownTable } from './editing.js';
+import { createLinkPreview } from './link-preview.js';
 import { findTable } from '@tiptap/pm/tables';
 import { findPlugin, createFindReplace } from './find-replace.js';
 import { createSourceMode } from './source-mode.js';
@@ -51,7 +52,8 @@ const noteStates = new Map();
 const noteScrolls = new Map();
 const assets = new Map();
 let editor, session, revision = 0, saveTimer, composingText = false, settlingComposition = false;
-let outlineObserver, pendingScroll;
+let outlineObserver, pendingScroll, outlineScrollFrame, outlineEntries = [], outlineProgressFill, outlineJumpTimer, lastOutlineSignature = '';
+let hScrollFrame, lastHScrollKey = '';
 let typewriterFrame;
 let opening = false, historyTimer, lastHistory, revealTimer, bubbleView;
 let compact, lastHeight, caretFrame;
@@ -279,6 +281,10 @@ function blockChrome(doc) {
     if (Object.hasOwn(tones, node.attrs.bg)) {
       decorations.push(Decoration.node(pos, pos + node.nodeSize, { 'data-block-bg': node.attrs.bg }));
     }
+    if (node.type.name === 'listItem') {
+      const marker = listItemMarkerAttrs(node, tones);
+      if (marker) decorations.push(Decoration.node(pos, pos + node.nodeSize, marker));
+    }
   });
   return DecorationSet.create(doc, decorations);
 }
@@ -430,14 +436,16 @@ function postFormatPalette() {
 function scheduleSave() {
   clearTimeout(saveTimer);
   if (busy()) return;
+  const delay = compact ? 80 : (editor.state.doc.content.size > 4000 ? 320 : 180);
   saveTimer = setTimeout(() => {
     if (!session || !editor.isEditable) return;
     post({ type: 'change', ...snapshot(session.token) });
     if (!compact) {
       outlineSchedule();
       presentation.render(visibleText(), !editor.isEditable, isBodyEmpty());
+      scheduleHorizontalScrollRegions();
     }
-  }, compact ? 80 : 150);
+  }, delay);
 }
 
 function outgoingState() {
@@ -495,7 +503,10 @@ function showOutline(visible) {
   if (!visible) {
     outlineSizeObserver.disconnect();
     outlineObserver?.disconnect();
+    outlineEntries = [];
+    lastOutlineSignature = '';
   } else if (editor) {
+    lastOutlineSignature = '';
     outlineSizeObserver.observe(page);
     outlineSizeObserver.observe(editor.view.dom);
     updateOutlineLayout();
@@ -503,48 +514,143 @@ function showOutline(visible) {
   }
 }
 
+function updateOutlineActive() {
+  if (outline.hidden || !outlineEntries.length) return;
+  const pageRect = page.getBoundingClientRect();
+  const threshold = pageRect.top + 96;
+  let active = outlineEntries[0];
+  for (const entry of outlineEntries) {
+    if (!entry.element.isConnected) continue;
+    if (entry.element.getBoundingClientRect().top <= threshold) active = entry;
+    else break;
+  }
+  const previous = outline.querySelector('button[aria-current="location"]');
+  if (previous !== active.button) {
+    previous?.removeAttribute('aria-current');
+    active.button.setAttribute('aria-current', 'location');
+    if (outline.dataset.mode !== 'mini' && !outline.matches(':hover')) {
+      active.button.scrollIntoView({ block: 'nearest' });
+    }
+  }
+  if (outlineProgressFill) {
+    const maxScroll = Math.max(1, page.scrollHeight - page.clientHeight);
+    const ratio = Math.max(0, Math.min(1, page.scrollTop / maxScroll));
+    outlineProgressFill.style.transform = `scaleX(${ratio.toFixed(4)})`;
+  }
+}
+
+function scheduleOutlineSpy() {
+  if (outline.hidden || !outlineEntries.length) return;
+  cancelAnimationFrame(outlineScrollFrame);
+  outlineScrollFrame = requestAnimationFrame(updateOutlineActive);
+}
+
+page.addEventListener('scroll', scheduleOutlineSpy, { passive: true });
+page.addEventListener('scroll', scheduleHorizontalScrollRegions, { passive: true });
+canvas.addEventListener('scroll', scheduleHorizontalScrollRegions, { capture: true, passive: true });
+window.addEventListener('resize', scheduleHorizontalScrollRegions, { passive: true });
+
+function reportHorizontalScrollRegions() {
+  if (compact || !session) return;
+  const candidates = canvas.querySelectorAll('.tableWrapper, pre, .carousel-track, .note-columns');
+  if (!candidates.length) {
+    if (lastHScrollKey === '[]') return;
+    lastHScrollKey = '[]';
+    post({ type: 'horizontalScrollRegions', token: session.token, regions: [] });
+    return;
+  }
+  const regions = [];
+  for (const el of candidates) {
+    const overflow = el.scrollWidth - el.clientWidth;
+    if (overflow <= 2) continue;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0 || rect.bottom < 0 || rect.top > window.innerHeight) continue;
+    regions.push([
+      Math.round(rect.left), Math.round(rect.top), Math.round(rect.width), Math.round(rect.height),
+      el.scrollLeft > 1 ? 1 : 0,
+      el.scrollLeft < overflow - 1 ? 1 : 0,
+    ]);
+  }
+  const key = JSON.stringify(regions);
+  if (key === lastHScrollKey) return;
+  lastHScrollKey = key;
+  post({ type: 'horizontalScrollRegions', token: session.token, regions });
+}
+
+function scheduleHorizontalScrollRegions() {
+  if (compact || !session) return;
+  cancelAnimationFrame(hScrollFrame);
+  hScrollFrame = requestAnimationFrame(reportHorizontalScrollRegions);
+}
+
 function rebuildOutline() {
   if (!editor || outline.hidden) return;
   outlineObserver?.disconnect();
-  const fragment = document.createDocumentFragment();
-  const targets = new Map();
-  let marked;
+  const collected = [];
   editor.state.doc.descendants((node, pos) => {
     if (node.type.name !== 'heading' || !node.textContent.trim()) return;
     const element = editor.view.nodeDOM(pos);
     if (!element) return;
+    collected.push({ element, pos, level: Math.min(node.attrs.level, 4) - 1, text: node.textContent });
+  });
+  const signature = collected.map(item => `${item.pos}:${item.level}:${item.text}`).join('\u0001');
+  if (signature === lastOutlineSignature && outlineEntries.length === collected.length
+      && outlineEntries.every((entry, i) => entry.element === collected[i].element && entry.element.isConnected)) {
+    updateOutlineActive();
+    return;
+  }
+  lastOutlineSignature = signature;
+  const fragment = document.createDocumentFragment();
+  const entries = [];
+  for (const item of collected) {
+    const { element, pos, level, text } = item;
     const button = document.createElement('button');
     button.type = 'button';
-    const label = document.createElement('span'); label.textContent = node.textContent;
+    button.title = text;
+    const label = document.createElement('span'); label.textContent = text;
     button.append(label);
-    button.style.setProperty('--level', Math.min(node.attrs.level, 4) - 1);
-    targets.set(element, button);
+    button.style.setProperty('--level', level);
+    entries.push({ element, button, pos });
     button.addEventListener('click', () => {
       if (!element.isConnected) return;
       editor.view.dispatch(revealSection(editor.state.tr, pos).setMeta('addToHistory', false));
       const behavior = matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth';
       element.scrollIntoView({ block: 'start', inline: 'nearest', behavior });
-      markOutline(button);
+      element.classList.remove('outline-jump-flash');
+      void element.offsetWidth;
+      element.classList.add('outline-jump-flash');
+      clearTimeout(outlineJumpTimer);
+      outlineJumpTimer = setTimeout(() => element.classList.remove('outline-jump-flash'), 950);
+      const previous = outline.querySelector('button[aria-current="location"]');
+      previous?.removeAttribute('aria-current');
+      button.setAttribute('aria-current', 'location');
     });
     fragment.append(button);
-  });
-  outline.dataset.empty = String(targets.size === 0);
-  if (targets.size === 0) {
+  }
+  outlineEntries = entries;
+  outline.dataset.empty = String(entries.length === 0);
+  if (entries.length === 0) {
+    outlineProgressFill = undefined;
     const empty = document.createElement('p');
     empty.textContent = '暂无正文标题';
     fragment.append(empty);
+  } else {
+    const header = document.createElement('div');
+    header.className = 'outline-header';
+    const title = document.createElement('span');
+    title.className = 'outline-title';
+    title.textContent = `目录 · ${entries.length}`;
+    const track = document.createElement('div');
+    track.className = 'outline-progress';
+    const fill = document.createElement('div');
+    fill.className = 'outline-progress-fill';
+    track.append(fill);
+    header.append(title, track);
+    outlineProgressFill = fill;
+    fragment.prepend(header);
   }
   outline.replaceChildren(fragment);
-  function markOutline(active) {
-    if (active === marked) return;
-    marked?.removeAttribute('aria-current');
-    marked = active;
-    marked?.setAttribute('aria-current', 'location');
-  }
-  outlineObserver = new IntersectionObserver(entries => {
-    for (const entry of entries) if (entry.isIntersecting) markOutline(targets.get(entry.target));
-  }, { root: page, rootMargin: '0px 0px -65% 0px' });
-  for (const element of targets.keys()) outlineObserver.observe(element);
+  updateOutlineActive();
 }
 
 function outlineSchedule() {
@@ -946,16 +1052,25 @@ function setup(document) {
         },
       },
       transformPastedHTML(html) {
-        return DOMPurify.sanitize(html, {
-          USE_PROFILES: { html: true }, ADD_ATTR: ['data-pm-slice', 'data-legacy-asset'],
+        const sanitized = DOMPurify.sanitize(html, {
+          USE_PROFILES: { html: true }, ADD_ATTR: ['data-pm-slice', 'data-legacy-asset', 'data-align'],
           ALLOWED_URI_REGEXP: /^(?:(?:https?|mailto|tel|workfollow|workfollow-note-asset):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i,
         });
+        return normalizePastedTableHTML(sanitized);
       },
       handlePaste(view, event) {
         if (putFiles(event.clipboardData, view.state.selection.to)) return true;
         const text = event.clipboardData?.getData('text/plain') || '';
+        const html = event.clipboardData?.getData('text/html') || '';
         if (!compact && workflow.offerBookmark(view, text.trim())) return true;
-        return !view.state.selection.$from.parent.type.spec.code && looksLikeMarkdown(text) && pasteMarkdown(view, text);
+        if (!view.state.selection.$from.parent.type.spec.code) {
+          if (!/<table\b/i.test(html)) {
+            const tsvTable = tsvToMarkdownTable(text);
+            if (tsvTable) return pasteMarkdown(view, tsvTable);
+          }
+          if (looksLikeMarkdown(text)) return pasteMarkdown(view, text);
+        }
+        return false;
       },
       handleDrop(view, event, _, moved) {
         return !moved && putFiles(event.dataTransfer, view.posAtCoords({ left: event.clientX, top: event.clientY })?.pos ?? view.state.selection.to);
@@ -1043,7 +1158,7 @@ function open(packet) {
   try {
     clearTimeout(saveTimer);
     assets.clear();
-    menus.reset(); workflow.reset();
+    menus.reset(); workflow.reset(); linkPreview.close();
     taskSelection = undefined;
     document.querySelector('.note-task-link-offer')?.remove();
     document.querySelector('.lightbox')?.remove();
@@ -1060,6 +1175,8 @@ function open(packet) {
     session = { id: packet.id, token: packet.token, title: compact?.title };
     revision = 0;
     lastHeight = undefined;
+    lastHScrollKey = '';
+    lastOutlineSignature = '';
   } finally {
     opening = false;
   }
@@ -1067,6 +1184,7 @@ function open(packet) {
   postFormatPalette();
   measureCompact();
   scheduleHistory();
+  scheduleHorizontalScrollRegions();
   if (packet.focusTitle && !packet.readOnly) editor.commands.focus(1, { scrollIntoView: false });
   return true;
 }
@@ -1132,6 +1250,14 @@ canvas.addEventListener('dblclick', event => {
   post({ type: 'editDiagram', token: session.token, id: drawing.id });
 });
 
+const linkPreview = createLinkPreview({
+  container: canvas,
+  scroller: page,
+  post,
+  getToken: () => session?.token,
+  canShow: () => !compact && !busy() && !sourceMode.active(),
+});
+
 canvas.addEventListener('click', event => {
   const tag = event.target.closest('[data-note-tag]');
   if (tag && session) { post({ type: 'filterTag', token: session.token, name: tag.dataset.noteTag }); return; }
@@ -1144,6 +1270,7 @@ canvas.addEventListener('click', event => {
     if (event.metaKey || !editor?.isEditable || link.matches('[data-wiki-link]') || link.closest('.carousel-slide') ||
         compact && link.getAttribute('href').startsWith('workfollow:')) {
       event.preventDefault();
+      linkPreview.close();
       post({ type: 'openLink', url: link.getAttribute('href') });
     } else if (editor.state.selection.empty) {
       menus.showLinkBar(link);
@@ -1243,6 +1370,18 @@ window.tipTapNotes = {
   ...aiWriting.bridge,
   inlineWritingState: inlineAI.update,
   dismissInlineWriting: () => inlineAI.close(false, false),
+  linkPreviewResult: payload => linkPreview.handleResult(payload || {}),
+  showLinkPreview({ href, preview }) {
+    const link = href ? canvas.querySelector(`a.wiki-link[data-wiki-link][href="${CSS.escape(href)}"]`)
+      : canvas.querySelector('a.wiki-link[data-wiki-link][href]');
+    return link ? linkPreview.showForLink(link, preview) : false;
+  },
+  pasteHTML({ token, html }) {
+    if (session?.token !== token || !editor?.isEditable || busy() || typeof html !== 'string') return false;
+    editor.commands.focus('end');
+    editor.view.pasteHTML(html);
+    return true;
+  },
   paletteRecents: ({ items }) => menus.restoreColors(items),
   refreshFormatting({ token }) {
     if (session?.token !== token || !nativeToolbar()) return;

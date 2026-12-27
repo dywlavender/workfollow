@@ -140,7 +140,7 @@ struct FloatingNoteView: View {
             .background { WorkfollowStandalonePageBackground().ignoresSafeArea() }
             .overlay(alignment: .bottom) { FeedbackHostView(center: editor.noteFeedback) }
             .anchoredPropertyPanel(isPresented: $linkedTasksVisible, trigger: "note.linkedTasks",
-                                   width: 296, title: "关联待办") {
+                                   width: PopupMetrics.noteLinkedTasksWidth, title: "关联待办") {
                 NoteLinkedTasksPanel(noteID: note.id, tasks: environment.taskWorkspace) { taskID in
                     linkedTasksVisible = false
                     environment.openTask(taskID)

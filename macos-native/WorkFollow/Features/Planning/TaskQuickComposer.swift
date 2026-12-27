@@ -94,7 +94,8 @@ struct TaskQuickComposer: View {
                            fallback: backgroundTheme.popupFillOrFallback(WFColors.overlay, for: colorScheme))
         }
         .background {
-            QuickComposerKeyBridge(onSubmit: submit, restoreFocus: { titleFocused = true })
+            QuickComposerKeyBridge(title: title, titleFocused: titleFocused,
+                                   onSubmit: submit, restoreFocus: { titleFocused = true })
         }
         .schedulePopover(isPresented: datePopoverBinding) {
             if let page = datePage {
@@ -361,100 +362,122 @@ struct TaskQuickComposer: View {
 /// 新建卡窗口时自动把焦点拉回标题输入框；即使光标不在输入框，只要当前没有
 /// 展开子面板且非输入法组合态，按回车也能直接提交创建。
 private struct QuickComposerKeyBridge: NSViewRepresentable {
+    let title: String
+    let titleFocused: Bool
     let onSubmit: () -> Void
     let restoreFocus: () -> Void
 
+    @MainActor
     final class Coordinator {
         var onSubmit: () -> Void
         var restoreFocus: () -> Void
         weak var anchorView: NSView?
-        private var keyMonitor: Any?
+        private var eventMonitor: Any?
         private var keyWindowObserver: NSObjectProtocol?
-        private var didPlaceInitialCaret = false
+        private var editingObserver: NSObjectProtocol?
+        private var protectedTitle: String?
+        var titleFocused = false {
+            didSet {
+                if titleFocused && !oldValue { scheduleInitialCaret() }
+            }
+        }
 
-        init(onSubmit: @escaping () -> Void, restoreFocus: @escaping () -> Void) {
+        init(initialTitle: String, onSubmit: @escaping () -> Void, restoreFocus: @escaping () -> Void) {
+            protectedTitle = initialTitle.isEmpty ? nil : initialTitle
             self.onSubmit = onSubmit
             self.restoreFocus = restoreFocus
         }
 
         func attach(to view: NSView) {
             anchorView = view
-            if keyMonitor == nil {
-                keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-                    MainActor.assumeIsolated {
-                        self?.handleKeyDown(event) ?? event
-                    }
+            eventMonitor = NSEvent.addLocalMonitorForEvents(
+                matching: [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown]
+            ) { [weak self] event in
+                MainActor.assumeIsolated {
+                    guard let self else { return event }
+                    return self.handleEvent(event)
                 }
             }
-            if keyWindowObserver == nil {
-                keyWindowObserver = NotificationCenter.default.addObserver(
-                    forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main
-                ) { [weak self] notification in
-                    MainActor.assumeIsolated {
-                        guard let self, let window = self.anchorView?.window,
-                              notification.object as? NSWindow === window else { return }
-                        self.focusTextFieldIfNeeded(in: window)
-                    }
+            keyWindowObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main
+            ) { [weak self] notification in
+                MainActor.assumeIsolated {
+                    guard let self, let window = self.anchorView?.window,
+                          notification.object as? NSWindow === window else { return }
+                    self.focusTextFieldIfNeeded(in: window)
                 }
             }
-            if !didPlaceInitialCaret {
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, let window = self.anchorView?.window, window.isVisible else { return }
-                    self.collapseSelectionToEnd(in: window)
+            guard protectedTitle != nil else { return }
+            editingObserver = NotificationCenter.default.addObserver(
+                forName: NSText.didBeginEditingNotification, object: nil, queue: .main
+            ) { [weak self] notification in
+                MainActor.assumeIsolated {
+                    guard let self, let window = self.anchorView?.window,
+                          let editor = notification.object as? NSTextView, editor.window === window,
+                          window.firstResponder === editor else { return }
+                    self.scheduleInitialCaret()
                 }
             }
         }
 
         func detach() {
-            if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
-            keyMonitor = nil
+            endInitialCaretProtection()
+            if let eventMonitor { NSEvent.removeMonitor(eventMonitor) }
+            eventMonitor = nil
             if let keyWindowObserver { NotificationCenter.default.removeObserver(keyWindowObserver) }
             keyWindowObserver = nil
+            anchorView = nil
         }
 
-        @MainActor
+        private func endInitialCaretProtection() {
+            protectedTitle = nil
+            if let editingObserver { NotificationCenter.default.removeObserver(editingObserver) }
+            editingObserver = nil
+        }
+
         private func focusTextFieldIfNeeded(in window: NSWindow) {
             guard !hasVisibleChildPopup(window) else { return }
             if !window.isKeyWindow { window.makeKey() }
             if let responder = window.firstResponder as? NSTextView,
                responder.delegate is NSTextField || responder.isEditable {
-                collapseSelectionToEnd(in: window)
+                scheduleInitialCaret()
                 return
             }
             if let root = window.contentView, let field = Self.firstEditableField(in: root) {
                 window.makeFirstResponder(field)
             }
             restoreFocus()
-            collapseSelectionToEnd(in: window)
-            DispatchQueue.main.async { [weak self, weak window] in
-                guard let self, let window, window.isVisible else { return }
-                self.collapseSelectionToEnd(in: window)
+            scheduleInitialCaret()
+        }
+
+        // SwiftUI 同步焦点时可能在 AppKit 之后再次全选。首次交互前允许重定位，
+        // 队列里的回调也要重新检查，不能覆盖用户刚刚做出的选择。
+        private func scheduleInitialCaret() {
+            guard protectedTitle != nil else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let title = self.protectedTitle, self.titleFocused,
+                      let window = self.anchorView?.window, window.isKeyWindow, window.isVisible,
+                      !self.hasVisibleChildPopup(window),
+                      let editor = window.firstResponder as? NSTextView, editor.isEditable,
+                      !editor.hasMarkedText(), editor.string == title else { return }
+                let caret = NSRange(location: title.utf16.count, length: 0)
+                guard editor.selectedRange() != caret else { return }
+                editor.setSelectedRange(caret)
+                editor.scrollRangeToVisible(caret)
             }
         }
 
-        @MainActor
-        private func collapseSelectionToEnd(in window: NSWindow) {
-            guard !didPlaceInitialCaret else { return }
-            let editor: NSTextView? = (window.firstResponder as? NSTextView)
-                ?? (window.contentView.flatMap(Self.firstEditableField(in:))?.currentEditor() as? NSTextView)
-            guard let editor, editor.isEditable else { return }
-            didPlaceInitialCaret = true
-            let end = (editor.string as NSString).length
-            let caret = NSRange(location: end, length: 0)
-            editor.setSelectedRange(caret)
-            editor.scrollRangeToVisible(caret)
-        }
-
-        @MainActor
-        func handleKeyDown(_ event: NSEvent) -> NSEvent? {
+        func handleEvent(_ event: NSEvent) -> NSEvent? {
+            guard let window = anchorView?.window else { return event }
+            let matchesComposer = event.window === window || (window.isKeyWindow && event.window == nil)
+            if matchesComposer, protectedTitle != nil { endInitialCaretProtection() }
+            guard event.type == .keyDown else { return event }
             guard event.keyCode == 36 || event.keyCode == 76 else { return event }
             let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
             guard modifiers.isEmpty else { return event }
-            guard let window = anchorView?.window,
-                  window.isVisible,
+            guard window.isVisible,
                   window.alphaValue > 0.01,
                   !hasVisibleChildPopup(window) else { return event }
-            let matchesComposer = event.window === window || (window.isKeyWindow && event.window == nil)
             let matchesParent = window.parent != nil && event.window === window.parent
             guard matchesComposer || matchesParent else { return event }
             if matchesComposer,
@@ -466,7 +489,6 @@ private struct QuickComposerKeyBridge: NSViewRepresentable {
             return nil
         }
 
-        @MainActor
         private func hasVisibleChildPopup(_ window: NSWindow) -> Bool {
             (window.childWindows ?? []).contains { child in
                 child.isVisible && child.alphaValue > 0.01 && !(child is HoverTipPanel)
@@ -491,14 +513,14 @@ private struct QuickComposerKeyBridge: NSViewRepresentable {
     }
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onSubmit: onSubmit, restoreFocus: restoreFocus)
+        Coordinator(initialTitle: title, onSubmit: onSubmit, restoreFocus: restoreFocus)
     }
 
     func makeNSView(context: Context) -> KeyBridgeView {
         let view = KeyBridgeView(frame: .zero)
         view.onKeyEvent = { [weak coordinator = context.coordinator] event in
             MainActor.assumeIsolated {
-                coordinator?.handleKeyDown(event) == nil
+                coordinator?.handleEvent(event) == nil
             }
         }
         context.coordinator.attach(to: view)
@@ -508,12 +530,7 @@ private struct QuickComposerKeyBridge: NSViewRepresentable {
     func updateNSView(_ nsView: KeyBridgeView, context: Context) {
         context.coordinator.onSubmit = onSubmit
         context.coordinator.restoreFocus = restoreFocus
-        nsView.onKeyEvent = { [weak coordinator = context.coordinator] event in
-            MainActor.assumeIsolated {
-                coordinator?.handleKeyDown(event) == nil
-            }
-        }
-        context.coordinator.attach(to: nsView)
+        context.coordinator.titleFocused = titleFocused
     }
 
     static func dismantleNSView(_ nsView: KeyBridgeView, coordinator: Coordinator) {

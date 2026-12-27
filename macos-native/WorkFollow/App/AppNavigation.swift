@@ -3,9 +3,9 @@ import Foundation
 
 enum NativeDestination: String, CaseIterable, Identifiable {
     case today, tomorrow, inbox, allTasks, nextSevenDays, completed, abandoned, trash, notes, notesTrash, calendar, matrix
-    case focus, summary, countdown, meetings, aiChat
+    case focus, summary, taskActivity, countdown, meetings, aiChat
     static let taskDestinations: [NativeDestination] = [
-        .nextSevenDays, .today, .tomorrow, .inbox, .summary, .allTasks, .completed, .abandoned, .trash
+        .nextSevenDays, .today, .tomorrow, .inbox, .summary, .taskActivity, .allTasks, .completed, .abandoned, .trash
     ]
     var id: String { rawValue }
     var title: String {
@@ -23,6 +23,7 @@ enum NativeDestination: String, CaseIterable, Identifiable {
         case .matrix: return "四象限"
         case .focus: return "专注"
         case .summary: return "摘要"
+        case .taskActivity: return "动态"
         case .countdown: return "倒数纪念日"
         case .meetings: return "会议纪要"
         case .aiChat: return "AI 对话"
@@ -43,6 +44,7 @@ enum NativeDestination: String, CaseIterable, Identifiable {
         case .matrix: return "square.grid.2x2"
         case .focus: return "timer"
         case .summary: return "square.and.pencil"
+        case .taskActivity: return "clock.arrow.circlepath"
         case .countdown: return "hourglass"
         case .meetings: return "mic.fill"
         case .aiChat: return "bubble.left.and.bubble.right.fill"

@@ -115,6 +115,7 @@ struct ProjectFolderList<Record: Identifiable, Header: View, Empty: View, Row: V
             .rowHoverBackground(cornerRadius: 6)
         }
         .buttonStyle(.plain)
+        .hidesSystemFocusEffect()
         .firstMouseAction { toggle(ProjectFolderListMetrics.unfiledNodeID, isExpanded: isExpanded) }
         .accessibilityValue(isExpanded ? "已展开" : "已折叠")
         .accessibilityIdentifier("projects.folder.unfiled")
@@ -143,6 +144,7 @@ struct ProjectFolderList<Record: Identifiable, Header: View, Empty: View, Row: V
             .rowHoverBackground(cornerRadius: 6)
         }
         .buttonStyle(.plain)
+        .hidesSystemFocusEffect()
         .firstMouseAction { toggle(folder.id, isExpanded: isExpanded) }
         .accessibilityValue(isExpanded ? "已展开" : "已折叠")
         .accessibilityIdentifier("projects.folder.\(folder.id)")
@@ -204,6 +206,7 @@ struct ProjectFolderAddButton: View {
                 .rowHoverBackground(cornerRadius: 6)
         }
         .buttonStyle(.plain)
+        .hidesSystemFocusEffect()
         .foregroundStyle(WFColors.secondaryText)
         .firstMouseAction(action)
         .hoverTip("新建项目文件夹")

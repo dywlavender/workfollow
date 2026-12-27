@@ -31,6 +31,7 @@ struct RootShellView: View {
         case .trash: return AnyView(TaskTrashView(workspace: workspace))
         case .summary: return AnyView(SummaryWorkspaceView(store: environment.summaryStore, workspace: workspace,
                                                           context: environment.weeklyPlanning))
+        case .taskActivity: return AnyView(TaskActivityWorkspaceView(workspace: workspace))
         case .countdown: return AnyView(CountdownWorkspaceView(store: environment.countdownStore))
         case .meetings: return AnyView(MeetingWorkspaceView(store: environment.meetingStore))
         case .aiChat: return AnyView(AIChatWorkspaceView(store: environment.aiChat,

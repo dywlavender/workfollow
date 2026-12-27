@@ -55,6 +55,9 @@ final class AppEnvironment: ObservableObject {
             }
             return openResourceLink(url)
         }
+        editor.openLinkFloating = { [weak self] url in
+            self?.openResourceLinkFloating(url) == true
+        }
         editor.onCommandContextChanged = { [weak self] in self?.tipTapNoteCommandRouter.refresh() }
         editor.onLeaveNote = { [weak self] id in self?.scheduleNoteSnapshot(id) }
         editor.makeTagPicker = { [weak self] id, close in self?.makeNoteTagPicker(for: id, close: close) }

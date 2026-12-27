@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { Schema } from '@tiptap/pm/model';
 import { EditorState, TextSelection } from '@tiptap/pm/state';
 import { history, undo } from '@tiptap/pm/history';
-import { adjustBlockIndent, clearFormatting, convertBlock, currentBlock, currentParagraphStyle, editorIndent, findMatches, indentableBackspaceOrEnter, indentCode, moveParagraph, noteRuleEnter, pasteMatchingStyle, serializeClipboardText, setParagraphStyle } from '../src/editing.js';
+import { adjustBlockIndent, clearFormatting, convertBlock, currentBlock, currentParagraphStyle, editorIndent, findMatches, indentableBackspaceOrEnter, indentCode, listItemMarkerAttrs, moveParagraph, noteRuleEnter, pasteMatchingStyle, serializeClipboardText, setParagraphStyle, tsvToMarkdownTable } from '../src/editing.js';
+import { tones } from '../src/colors.js';
 import { applyBlockBatch, moveSelectedBlocks, multiBlockPlugin, selectBlocks } from '../src/multi-select.js';
 import { reattachSourceMetadata } from '../src/source-mode.js';
 
@@ -26,7 +27,10 @@ const schema = new Schema({
     wikiLink: { inline: true, group: 'inline', atom: true, attrs: { href: { default: '' } } },
     text: { group: 'inline' },
   },
-  marks: { bold: {} },
+  marks: {
+    bold: {},
+    textStyle: { attrs: { tone: { default: null }, color: { default: null } } },
+  },
 });
 function block(type, text, id) {
   return schema.node(type, { id }, text ? schema.text(text) : null);
@@ -316,4 +320,65 @@ test('clipboard text serializer avoids extra blank lines and formats list prefix
     serializeClipboardText(inlineView.state.selection.content(), inlineView),
     '第二',
   );
+});
+
+test('list item markers match uniform line color and bold without affecting partial styles or nested items', () => {
+  const bold = schema.marks.bold.create();
+  const redTone = schema.marks.textStyle.create({ tone: 'red' });
+  const customHex = schema.marks.textStyle.create({ color: '#0b7bff' });
+
+  const item = (...nodes) => schema.node('listItem', null, schema.node('paragraph', null, nodes));
+
+  // Full line theme color + bold (trailing unstyled space ignored).
+  const toneBold = item(schema.text('整行红字加粗', [redTone, bold]), schema.text('  '));
+  assert.deepEqual(listItemMarkerAttrs(toneBold, tones), {
+    'data-marker-tone': 'red',
+    'data-marker-bold': 'true',
+  });
+
+  // Full line custom hex color without bold.
+  const hexOnly = item(schema.text('整行自定义蓝', [customHex]));
+  assert.deepEqual(listItemMarkerAttrs(hexOnly, tones), {
+    'data-marker-color': 'true',
+    style: '--marker-color:#0b7bff',
+  });
+
+  // Full line bold only.
+  const boldOnly = item(schema.text('整行加粗', [bold]));
+  assert.deepEqual(listItemMarkerAttrs(boldOnly, tones), {
+    'data-marker-bold': 'true',
+  });
+
+  // Partial color keeps default marker color, but full bold still bolds the marker.
+  const partialColorFullBold = item(
+    schema.text('前半段', [bold]),
+    schema.text('重点', [bold, redTone]),
+  );
+  assert.deepEqual(listItemMarkerAttrs(partialColorFullBold, tones), {
+    'data-marker-bold': 'true',
+  });
+
+  // Partial color and partial bold leave marker completely default.
+  const mixed = item(schema.text('普通'), schema.text('红色重点', [redTone, bold]));
+  assert.equal(listItemMarkerAttrs(mixed, tones), null);
+
+  // Task items are excluded.
+  const task = schema.node('taskItem', { checked: false }, schema.node('paragraph', null, [schema.text('红字任务', [redTone, bold])]));
+  assert.equal(listItemMarkerAttrs(task, tones), null);
+});
+
+test('tsvToMarkdownTable converts spreadsheet TSV cleanly and ignores non-tabular text', () => {
+  assert.equal(
+    tsvToMarkdownTable('模块\t负责人\t进度\n缓存\t张三\t100%\n双链 | 预览\t李四\t进行中'),
+    '| 模块 | 负责人 | 进度 |\n| --- | --- | --- |\n| 缓存 | 张三 | 100% |\n| 双链 \\| 预览 | 李四 | 进行中 |',
+  );
+  // Pads shorter trailing rows cleanly.
+  assert.equal(
+    tsvToMarkdownTable('A\tB\tC\n1\t2'),
+    '| A | B | C |\n| --- | --- | --- |\n| 1 | 2 |  |',
+  );
+  // Single line or non-tabular prose returns null.
+  assert.equal(tsvToMarkdownTable('只有一行\t带制表符'), null);
+  assert.equal(tsvToMarkdownTable('普通段落第一行\n\t缩进的第二行'), null);
+  assert.equal(tsvToMarkdownTable('\t\n\t'), null);
 });

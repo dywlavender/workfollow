@@ -54,7 +54,6 @@ struct MeetingWorkspaceView: View {
 
     /// 窄窗口下只显示一栏时的「当前在哪一栏」。宽窗口下恒为 false（两栏都在）。
     @State private var detailOnly = false
-    @State private var hoveredMeetingID: UUID?
 
     // 列表列与详情栏之间那条线
     @State private var listDragOrigin: CGFloat?
@@ -257,67 +256,16 @@ struct MeetingWorkspaceView: View {
     }
 
     private func row(_ meeting: MeetingRecord) -> some View {
-        let selected = store.selectedID == meeting.id
-        return HStack(spacing: 0) {
-          Button {
-            store.selectedID = meeting.id
-            detailOnly = true
-        } label: {
-            VStack(alignment: .leading, spacing: WFSpace.xs) {
-                Text(meeting.title.isEmpty ? "未命名会议" : meeting.title)
-                    .font(WFType.listTitleMedium)
-                    .foregroundStyle(WFColors.text)
-                    .lineLimit(1)
-                HStack(spacing: WFSpace.sm) {
-                    Text(meeting.createdAt.formatted(
-                        .dateTime.month().day().hour().minute().locale(.appDate)))
-                        .font(WFType.listMeta).foregroundStyle(WFColors.secondaryText)
-                    if store.recordingID == meeting.id {
-                        Label("录音中", systemImage: "record.circle")
-                            .font(WFType.listMeta).foregroundStyle(WFColors.danger)
-                    }
-                    Spacer(minLength: 0)
-                }
-            }
-            .padding(.horizontal, WFSpace.md)
-            .padding(.vertical, WFMetrics.rowVerticalPadding)
-            .frame(minHeight: WFMetrics.rowHeight, alignment: .leading)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
-          }
-          .buttonStyle(.plain)
-          .accessibilityIdentifier("meeting.history.\(meeting.id)")
-          Button {
-              if store.delete(meeting.id) { hoveredMeetingID = nil }
-          } label: {
-              Image(systemName: "trash")
-                  .font(WFType.supporting)
-                  .frame(width: 28, height: 28)
-                  .contentShape(Rectangle())
-          }
-          .buttonStyle(.plain)
-          .foregroundStyle(WFColors.secondaryText)
-          .disabled(!store.canDelete(meeting.id))
-          .opacity(hoveredMeetingID == meeting.id ? (store.canDelete(meeting.id) ? 1 : 0.4) : 0)
-          .allowsHitTesting(hoveredMeetingID == meeting.id)
-          .accessibilityHidden(hoveredMeetingID != meeting.id)
-          .accessibilityLabel("删除会议记录：\(meeting.title.isEmpty ? "未命名会议" : meeting.title)")
-          .hoverTip(store.canDelete(meeting.id) ? "删除会议记录" : "请结束录音及转写后再删除")
-          .padding(.trailing, WFSpace.md)
-        }
-        .contentShape(Rectangle())
-        .rowHoverBackground(selected: selected, onHoverChanged: { inside in
-            if inside { hoveredMeetingID = meeting.id }
-            else if hoveredMeetingID == meeting.id { hoveredMeetingID = nil }
-        })
-        // 选中行不画分割线：选中行有自己的圆角底色，线会横穿底边。
-        // 与笔记列表同一条线、同一个左右内缩。
-        .overlay(alignment: .bottom) {
-            if !selected {
-                ListRowDivider(leading: ListRowMetrics.notesDividerLeading,
-                               trailing: ListRowMetrics.notesDividerLeading)
-            }
-        }
+        MeetingListRow(
+            meeting: meeting,
+            selected: store.selectedID == meeting.id,
+            recording: store.recordingID == meeting.id,
+            canDelete: store.canDelete(meeting.id),
+            onSelect: {
+                store.selectedID = meeting.id
+                detailOnly = true
+            },
+            onDelete: { _ = store.delete(meeting.id) })
     }
 
     // MARK: - 详情栏
@@ -629,11 +577,10 @@ struct MeetingWorkspaceView: View {
         let visible = Array(meeting.transcript.enumerated()).filter { _, line in
             MeetingTranscriptSearch.matches(line, query: transcriptQuery)
         }
-        return VStack(alignment: .leading, spacing: 0) {
+        return LazyVStack(alignment: .leading, spacing: 0) {
             if meeting.transcript.isEmpty && (store.streamDrafts[meeting.id]?.isEmpty ?? true) {
                 Text("尚无对话文字。录音不会被当作已转写。")
                     .font(WFType.body).foregroundStyle(WFColors.secondaryText)
-                    .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, WFSpace.md)
             }
             if !transcriptQuery.isEmpty && visible.isEmpty {
@@ -674,20 +621,18 @@ struct MeetingWorkspaceView: View {
                                inMinutes: Bool = false) -> some View {
         HStack(alignment: .top, spacing: WFSpace.sm) {
             Button { playRecording(at: line.offset) } label: { Text(timestamp(line.offset)) }
-                .buttonStyle(.plain).help("播放此处录音")
+                .buttonStyle(.plain).hidesSystemFocusEffect().help("播放此处录音")
                 .font(WFType.caption).foregroundStyle(WFColors.tertiaryText)
                 .monospacedDigit()
                 .frame(width: MeetingMetrics.timeColumn, alignment: .trailing)
             Text(line.speakerDisplayName)
                 .font(WFType.caption).foregroundStyle(WFColors.secondaryText)
-                .fixedSize(horizontal: false, vertical: true)
                 .frame(width: MeetingMetrics.speakerColumn, alignment: .leading)
                 .help(line.speaker)
                 .accessibilityLabel(line.speaker)
             Text(line.text)
                 .font(WFType.body)
                 .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.horizontal, WFSpace.md)
@@ -913,6 +858,72 @@ struct MeetingWorkspaceView: View {
     }
 
 
+}
+
+private struct MeetingListRow: View {
+    let meeting: MeetingRecord
+    let selected: Bool
+    let recording: Bool
+    let canDelete: Bool
+    let onSelect: () -> Void
+    let onDelete: () -> Void
+    @State private var hovered = false
+
+    var body: some View {
+        let displayTitle = meeting.title.isEmpty ? "未命名会议" : meeting.title
+        HStack(spacing: 0) {
+            Button(action: onSelect) {
+                VStack(alignment: .leading, spacing: WFSpace.xs) {
+                    Text(displayTitle)
+                        .font(WFType.listTitleMedium)
+                        .foregroundStyle(WFColors.text)
+                        .lineLimit(1)
+                    HStack(spacing: WFSpace.sm) {
+                        Text(meeting.createdAt.formatted(
+                            .dateTime.month().day().hour().minute().locale(.appDate)))
+                            .font(WFType.listMeta).foregroundStyle(WFColors.secondaryText)
+                        if recording {
+                            Label("录音中", systemImage: "record.circle")
+                                .font(WFType.listMeta).foregroundStyle(WFColors.danger)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                }
+                .padding(.horizontal, WFSpace.md)
+                .padding(.vertical, WFMetrics.rowVerticalPadding)
+                .frame(minHeight: WFMetrics.rowHeight, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .hidesSystemFocusEffect()
+            .accessibilityIdentifier("meeting.history.\(meeting.id)")
+            Button(action: onDelete) {
+                Image(systemName: "trash")
+                    .font(WFType.supporting)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .hidesSystemFocusEffect()
+            .foregroundStyle(WFColors.secondaryText)
+            .disabled(!canDelete)
+            .opacity(hovered ? (canDelete ? 1 : 0.4) : 0)
+            .allowsHitTesting(hovered)
+            .accessibilityHidden(!hovered)
+            .accessibilityLabel("删除会议记录：\(displayTitle)")
+            .hoverTip(canDelete ? "删除会议记录" : "请结束录音及转写后再删除")
+            .padding(.trailing, WFSpace.md)
+        }
+        .contentShape(Rectangle())
+        .rowHoverBackground(selected: selected, onHoverChanged: { hovered = $0 })
+        .overlay(alignment: .bottom) {
+            if !selected {
+                ListRowDivider(leading: ListRowMetrics.notesDividerLeading,
+                               trailing: ListRowMetrics.notesDividerLeading)
+            }
+        }
+    }
 }
 
 /// 对话记录贴底跟随的两个量：内容底边在滚动区坐标里的位置，和视口高度。

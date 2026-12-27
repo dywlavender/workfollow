@@ -167,7 +167,10 @@ struct NoteHistorySheet: View {
         }
         .task(id: selection) { await loadPreview() }
         .task(id: Comparison(selection: selection, display: display)) { await loadComparison() }
-        .onDisappear { preview?.onIssue = nil }
+        .onDisappear {
+            preview?.teardown()
+            preview = nil
+        }
     }
 
     @ViewBuilder private var changesView: some View {

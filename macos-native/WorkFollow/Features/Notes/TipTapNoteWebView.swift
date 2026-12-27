@@ -161,6 +161,8 @@ final class TipTapNoteWebView: WKWebView, WKNavigationDelegate {
     private var desired: Note?
     private var session: Session?
     private var ready = false
+    private(set) var isTornDown = false
+    private var paletteSubscription: AnyCancellable?
     private var dark = false
     private var outline = false
     private var presentation: Presentation?
@@ -174,8 +176,15 @@ final class TipTapNoteWebView: WKWebView, WKNavigationDelegate {
     private var search: SearchRevealRequest?
     private var writesSuspended = false
     private var focusedBodyToken: String?
+    private struct HorizontalScrollRegion {
+        let rect: CGRect
+        let canScrollLeft: Bool
+        let canScrollRight: Bool
+    }
+    private var horizontalScrollRegions: [HorizontalScrollRegion] = []
     var onIssue: ((String?) -> Void)?
     var openLink: ((URL) -> Bool)?
+    var openLinkFloating: ((URL) -> Bool)?
     var onWritingSelection: (([String: Any]) -> Void)?
     var onOpenWritingConversation: (() -> Void)?
     lazy var inlineWriting = TipTapInlineAI(editor: self)
@@ -246,6 +255,18 @@ final class TipTapNoteWebView: WKWebView, WKNavigationDelegate {
         }
         callLater("toolbarAction", action.packet(token: token))
     }
+    func canScrollHorizontally(atWindowPoint windowPoint: NSPoint, fingerDeltaX: CGFloat) -> Bool {
+        guard !isTornDown, !horizontalScrollRegions.isEmpty else { return false }
+        let local = convert(windowPoint, from: nil)
+        guard bounds.contains(local) else { return false }
+        let viewportPoint = CGPoint(x: local.x, y: isFlipped ? local.y : bounds.height - local.y)
+        for region in horizontalScrollRegions where region.rect.contains(viewportPoint) {
+            if fingerDeltaX > 0 && region.canScrollLeft { return true }
+            if fingerDeltaX < 0 && region.canScrollRight { return true }
+        }
+        return false
+    }
+
     func pasteMatchingStyle() {
         guard permitsEditing, let token = activeToken, let text = NSPasteboard.general.string(forType: .string) else { return }
         callLater("command", ["name": "pasteMatchingStyle", "text": text, "token": token])
@@ -599,7 +620,9 @@ final class TipTapNoteWebView: WKWebView, WKNavigationDelegate {
         switch type {
         case "ready":
             ready = true
-            callLater("paletteRecents", ["items": TipTapRecentFormattingColors.shared.items])
+            paletteSubscription = TipTapRecentFormattingColors.shared.$items.sink { [weak self] items in
+                self?.callLater("paletteRecents", ["items": items])
+            }
             reconcile()
         case "rememberPalette":
             guard let token = body["token"] as? String, token == activeToken else { return }
@@ -677,6 +700,23 @@ final class TipTapNoteWebView: WKWebView, WKNavigationDelegate {
                   let request = body["request"] as? Int, let query = body["query"] as? String else { return }
             callLater("linkResults", ["token": token, "request": request,
                                       "items": links?.search(query, from: session.id) ?? []])
+        case "previewLink":
+            guard let token = body["token"] as? String, token == activeToken,
+                  let request = body["request"] as? Int,
+                  let raw = body["url"] as? String else { return }
+            let preview = links?.preview(for: raw) ?? [:]
+            callLater("linkPreviewResult", ["token": token, "request": request, "preview": preview])
+        case "horizontalScrollRegions":
+            guard let token = body["token"] as? String, token == activeToken else { return }
+            let raw = body["regions"] as? [[Double]] ?? []
+            horizontalScrollRegions = raw.compactMap { item in
+                guard item.count == 6 else { return nil }
+                return HorizontalScrollRegion(
+                    rect: CGRect(x: item[0], y: item[1], width: item[2], height: item[3]),
+                    canScrollLeft: item[4] > 0.5,
+                    canScrollRight: item[5] > 0.5
+                )
+            }
         case "backlinks":
             guard let token = body["token"] as? String, token == activeToken else { return }
             loadBacklinks(token: token)
@@ -690,6 +730,7 @@ final class TipTapNoteWebView: WKWebView, WKNavigationDelegate {
         case "openLink":
             guard let raw = body["url"] as? String, let url = URL(string: raw) else { return }
             let scheme = url.scheme?.lowercased() ?? ""
+            if body["floating"] as? Bool == true, openLinkFloating?(url) == true { return }
             if openLink?(url) == true { return }
             if ["https", "http", "mailto"].contains(scheme) {
                 NSWorkspace.shared.open(url)
@@ -1025,10 +1066,52 @@ final class TipTapNoteWebView: WKWebView, WKNavigationDelegate {
 
     func dismissInlineWriting() {
         inlineWriting.reset()
-        if ready { callLater("dismissInlineWriting", [:]) }
+        if ready && !isTornDown { callLater("dismissInlineWriting", [:]) }
+    }
+
+    /// Release delegates, message handlers, timers, and WebContent DOM memory when
+    /// a floating note window closes so repeated opens do not retain idle processes.
+    func teardown() {
+        guard !isTornDown else { return }
+        isTornDown = true
+        ready = false
+        desired = nil
+        session = nil
+        horizontalScrollRegions = []
+        transition?.cancel()
+        transition = nil
+        pendingCapture?.cancel()
+        pendingCapture = nil
+        backlinkLoad?.cancel()
+        backlinkLoad = nil
+        paletteSubscription?.cancel()
+        paletteSubscription = nil
+        inlineWriting.reset()
+        closeTagPicker()
+        closeSelectionTaskPopover()
+        checklistReminderPanel?.dismiss()
+        checklistReminderPanel = nil
+        onIssue = nil
+        openLink = nil
+        openLinkFloating = nil
+        onWritingSelection = nil
+        onOpenWritingConversation = nil
+        makeTagPicker = nil
+        makeSelectionTaskPopover = nil
+        onFilterTag = nil
+        onCreateTasks = nil
+        checklistReminderNotice = nil
+        onCommandContextChanged = nil
+        onLeaveNote = nil
+        stopLoading()
+        configuration.userContentController.removeScriptMessageHandler(forName: Self.channel)
+        configuration.userContentController.removeAllUserScripts()
+        navigationDelegate = nil
+        loadHTMLString("", baseURL: nil)
     }
 
     private func callLater(_ name: String, _ payload: [String: Any]) {
+        guard !isTornDown else { return }
         callAsyncJavaScript("window.tipTapNotes[name](payload);",
             arguments: ["name": name, "payload": payload], in: nil, in: .page, completionHandler: nil)
     }
@@ -1040,6 +1123,10 @@ final class TipTapNoteWebView: WKWebView, WKNavigationDelegate {
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         let url = navigationAction.request.url
+        if isTornDown, url?.absoluteString == "about:blank" {
+            decisionHandler(.allow)
+            return
+        }
         decisionHandler(url == entry ? .allow : .cancel)
     }
 

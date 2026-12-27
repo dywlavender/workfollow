@@ -26,9 +26,14 @@ final class TipTapTaskFormattingToolbarTests: XCTestCase {
 
         try await fixture.click("editor.format.paragraph")
         let paragraphPanel = try await fixture.panel("段落样式")
+        try await wait("正文获得焦点后应确认原生菜单已经展开") {
+            guard editor.hasEditorFocus else { return false }
+            return try await editor.evaluateJavaScript("document.documentElement.hasAttribute('data-native-format-panel')") as? Bool == true
+        }
         XCTAssertEqual(paragraphPanel.frame.width, 114, accuracy: 0.5)
         XCTAssertNotNil(fixture.anchors.visible("editor.format.option.h6"))
         try await fixture.click("editor.format.option.h2")
+        try await wait("选择标题 2 后应关闭段落菜单") { !paragraphPanel.isVisible }
         try await wait("点击样式后正文应聚焦，并回传标题 2") {
             editor.hasEditorFocus && formatting.snapshot.paragraph == "h2"
         }
@@ -148,6 +153,143 @@ final class TipTapTaskFormattingToolbarTests: XCTestCase {
         }
     }
 
+    func testIndependentColorDefaultsSurviveRelaunchAndManyPicksInOnePalette() throws {
+        let suite = "toolbar-colors-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let colors = TipTapRecentFormattingColors(defaults: defaults)
+        XCTAssertEqual(colors.defaultColor(for: .ink), .init(tone: "red"))
+        XCTAssertEqual(colors.defaultColor(for: .highlight), .init(tone: "amber"))
+        colors.record(.init(tone: "teal"), for: .highlight)
+        for swatch in DocumentColorPalette.swatches.prefix(10) {
+            colors.record(.init(hex: swatch.hex), for: .ink)
+        }
+        colors.remember(["items": [["axis": "ink", "tone": "blue"]]])
+        let reopened = TipTapRecentFormattingColors(defaults: defaults)
+        XCTAssertEqual(reopened.defaultColor(for: .ink), .init(tone: "blue"))
+        XCTAssertEqual(reopened.defaultColor(for: .highlight), .init(tone: "teal"))
+        XCTAssertEqual(reopened.colors(for: .ink).count, 6)
+    }
+
+    func testColorSplitButtonsApplyToggleAndRememberPaletteChoices() async throws {
+        let fixture = try Fixture()
+        defer { fixture.close() }
+        let editor = try await fixture.editor()
+        let formatting = try XCTUnwrap(editor.formatting)
+        let recents = TipTapRecentFormattingColors.shared
+        try await selectFirstLine(editor)
+        for axis in [TipTapFormattingColorAxis.ink, .highlight] {
+            let main = "editor.format." + axis.rawValue
+            let menu = main + ".menu"
+            let palette = "editor.format.palette." + axis.rawValue
+            let initial = recents.defaultColor(for: axis)
+            let tone = initial.tone == "teal" ? "purple" : "teal"
+            let choice = TipTapFormattingColor(tone: tone)
+            let left = try fixture.frame(main), right = try fixture.frame(menu)
+            XCTAssertEqual(left.width, 24, accuracy: 0.5)
+            XCTAssertEqual(right.width, 12, accuracy: 0.5)
+            XCTAssertEqual(left.maxX, right.minX, accuracy: 0.5)
+            XCTAssertEqual(left.midY, right.midY, accuracy: 0.5)
+
+            try await fixture.click(main)
+            try await wait("主按钮应直接应用常用色") { formatting.snapshot.color(for: axis) == initial }
+            XCTAssertNil(fixture.anchors.visible(palette + ".default"))
+            try await fixture.click(main)
+            try await wait("同色再点一次应取消") { formatting.snapshot.color(for: axis) == nil }
+
+            try await fixture.click(menu)
+            let panel = try await fixture.panel(axis.title)
+            try await fixture.click(palette + ".tone." + tone)
+            try await wait("选色应套用并关闭调色板") {
+                !panel.isVisible && formatting.snapshot.color(for: axis) == choice
+            }
+            XCTAssertEqual(recents.defaultColor(for: axis), choice)
+            try await fixture.click(menu)
+            _ = try await fixture.panel(axis.title)
+            try await fixture.click(palette + ".default")
+            try await wait("调色板清除只影响选区") { formatting.snapshot.color(for: axis) == nil }
+            XCTAssertEqual(recents.defaultColor(for: axis), choice)
+            try await fixture.click(main)
+            try await wait("清除后主按钮应继续应用新颜色") { formatting.snapshot.color(for: axis) == choice }
+            XCTAssertEqual(try fixture.frame(main), left)
+        }
+        let bothMarks = try await editor.evaluateJavaScript("""
+            ['ink', 'highlight'].every(axis =>
+              document.querySelector('.note-body [data-' + axis + '-tone]')?.textContent === '阶段联调')
+            """) as? Bool
+        XCTAssertEqual(bothMarks, true)
+    }
+
+    func testMixedColorSelectionAppliesToWholeRangeBeforeTogglingOff() async throws {
+        let fixture = try Fixture()
+        defer { fixture.close() }
+        let editor = try await fixture.editor()
+        let formatting = try XCTUnwrap(editor.formatting)
+        _ = try await editor.evaluateJavaScript("""
+            document.querySelector('.note-body').editor.commands.setTextSelection({from:1, to:3})
+            """)
+        try await fixture.click("editor.format.ink")
+        try await wait("前两个字应带色") { formatting.snapshot.ink != nil }
+        try await selectFirstLine(editor)
+        try await wait("半行带色时不能把整行判为同色") { formatting.snapshot.ink == nil }
+        try await fixture.click("editor.format.ink")
+        try await wait("首次点击应统一整行字色") {
+            try await editor.evaluateJavaScript("document.querySelector('.note-body p span')?.textContent === '阶段联调'") as? Bool == true
+        }
+        try await fixture.click("editor.format.ink")
+        try await wait("再次点击应清除整行字色") { formatting.snapshot.ink == nil }
+    }
+
+    func testListMarkersFollowUniformLineColorAndBoldInWebKit() async throws {
+        let fixture = try Fixture()
+        defer { fixture.close() }
+        let editor = try await fixture.editor()
+        _ = try await editor.evaluateJavaScript("""
+            const ed = document.querySelector('.note-body').editor;
+            ed.commands.setContent(`
+              <ol>
+                <li>
+                  <p><strong><span data-ink-tone="red">整行红字加粗</span></strong></p>
+                  <ul><li><p>普通嵌套子项</p></li></ul>
+                </li>
+                <li><p>前半段<span data-ink-tone="red">局部红字</span></p></li>
+              </ol>
+              <ul>
+                <li><p><span style="color:#0b7bff">整行自定义蓝</span></p></li>
+              </ul>
+            `);
+            """)
+        try await wait("列表标记属性应同步渲染到 DOM") {
+            try await editor.evaluateJavaScript("""
+                (() => {
+                  const ordered = document.querySelectorAll('.note-body > ol > li');
+                  const nested = document.querySelector('.note-body > ol > li > ul > li');
+                  const bullet = document.querySelector('.note-body > ul > li');
+                  if (ordered.length !== 2 || !nested || !bullet) return false;
+                  const first = ordered[0];
+                  const partial = ordered[1];
+                  const firstMarker = getComputedStyle(first, '::marker');
+                  const nestedMarker = getComputedStyle(nested, '::marker');
+                  const partialMarker = getComputedStyle(partial, '::marker');
+                  const bulletMarker = getComputedStyle(bullet, '::marker');
+                  const defaultInk = getComputedStyle(document.querySelector('.note-body')).color;
+                  return first.dataset.markerTone === 'red'
+                    && first.dataset.markerBold === 'true'
+                    && firstMarker.color !== defaultInk
+                    && Number(firstMarker.fontWeight) >= 700
+                    && !nested.hasAttribute('data-marker-tone')
+                    && !nested.hasAttribute('data-marker-bold')
+                    && nestedMarker.color === defaultInk
+                    && Number(nestedMarker.fontWeight) < 600
+                    && !partial.hasAttribute('data-marker-tone')
+                    && partialMarker.color === defaultInk
+                    && bullet.dataset.markerColor === 'true'
+                    && bulletMarker.color === 'rgb(11, 123, 255)';
+                })()
+                """) as? Bool == true
+        }
+    }
+
     func testColorPalettesKeepSixtyChoicesOutsideTheNarrowInspectorInBothAppearances() async throws {
         for dark in [false, true] {
             let fixture = try Fixture(dark: dark)
@@ -160,6 +302,7 @@ final class TipTapTaskFormattingToolbarTests: XCTestCase {
             XCTAssertNotNil(fixture.anchors.visible("editor.format.undo"))
             XCTAssertNotNil(fixture.anchors.visible("editor.format.italic"))
             try capture(fixture.host, name: "task-toolbar-" + theme, top: 110)
+            try captureHover(fixture.anchors, name: "task-" + theme)
 
             fixture.window.setContentSize(NSSize(width: 260, height: 430))
             let scroll = try XCTUnwrap(fixture.anchors.views["editor.format.ink"]?.enclosingScrollView)
@@ -170,9 +313,10 @@ final class TipTapTaskFormattingToolbarTests: XCTestCase {
             }
             try capture(fixture.host, name: "task-toolbar-narrow-" + theme, top: 110)
             try await selectFirstLine(editor)
-            try await fixture.revealAndClick("editor.format.ink")
+            try await fixture.revealAndClick("editor.format.ink.menu")
             let ink = try await fixture.panel("文字颜色")
             try await verifyPalette(ink, fixture: fixture, axis: "ink")
+            try capture(fixture.host, name: "task-toolbar-ink-open-" + theme, top: 110)
             try await wait("调色板打开时应隐藏 WebView 划词气泡") {
                 try await editor.evaluateJavaScript("document.documentElement.hasAttribute('data-native-format-panel')") as? Bool == true
             }
@@ -183,7 +327,7 @@ final class TipTapTaskFormattingToolbarTests: XCTestCase {
                 try await editor.evaluateJavaScript("document.documentElement.hasAttribute('data-native-format-panel')") as? Bool == false
             }
 
-            try await fixture.revealAndClick("editor.format.highlight")
+            try await fixture.revealAndClick("editor.format.highlight.menu")
             let highlight = try await fixture.panel("背景高亮")
             try await verifyPalette(highlight, fixture: fixture, axis: "highlight")
             try capture(try XCTUnwrap(highlight.contentView), name: "task-highlight-" + theme)
@@ -236,13 +380,24 @@ final class TipTapTaskFormattingToolbarTests: XCTestCase {
             """)
         try await wait("正文应可使用笔记样式栏") { editor.formatting.snapshot.inlineEditable }
         for item in ["undo", "redo", "paragraph", "bold", "italic", "underline", "strike", "code",
-                     "ink", "highlight", "clear", "bulletList", "orderedList", "taskList",
+                     "ink", "ink.menu", "highlight", "highlight.menu", "clear", "bulletList", "orderedList", "taskList",
                      "alignment", "indent", "blockquote", "table", "imageBlock", "link", "insert"] {
             let control = try XCTUnwrap(anchors.visible("editor.format." + item), item)
             XCTAssertEqual(control.bounds.intersection(control.visibleRect).width, control.bounds.width,
                            accuracy: 0.5, "宽笔记窗口应直接展示全部 5 组样式按钮：\(item)")
         }
         try capture(host, name: "note-toolbar-wide-light", top: 110)
+        try captureHover(anchors, name: "note-light")
+        window.appearance = NSAppearance(named: .darkAqua)
+        try await wait("主笔记的工具栏应随深色模式切换") {
+            editor.formatting.palette.first { $0.id == "blue" }?.ink == "#a3c8f4"
+        }
+        try capture(host, name: "note-toolbar-wide-dark", top: 110)
+        try captureHover(anchors, name: "note-dark")
+        window.appearance = NSAppearance(named: .aqua)
+        try await wait("主笔记应恢复浅色调色板") {
+            editor.formatting.palette.first { $0.id == "blue" }?.ink == "#2d6ba9"
+        }
         try await anchors.click("editor.format.insert")
         try await wait("插入菜单应显示 Mermaid 图表和三栏布局") {
             anchors.visible("editor.format.option.mermaid") != nil
@@ -271,6 +426,79 @@ final class TipTapTaskFormattingToolbarTests: XCTestCase {
         try await wait("返回正文应恢复原生样式栏") { !editor.commandState.value.source && anchors.visible(Self.toolbar) != nil }
     }
 
+    func testNarrowFloatingNoteSharesTaskColorsAndHighlightShortcutWhileOpen() async throws {
+        let fixture = try Fixture()
+        defer { fixture.close() }
+        let task = try await fixture.editor()
+        let preference = TipTapFormattingToolbarPreference.floatingNote
+        let previous = UserDefaults.standard.object(forKey: preference)
+        UserDefaults.standard.set(true, forKey: preference)
+        let floating = FloatingNoteWindowController.shared
+        let anchors = Anchors()
+        floating.attach(environment: fixture.environment)
+        floating.actionObservation = { [weak anchors] in anchors?.views[$0] = $1 }
+        let id = fixture.environment.notesWorkspace.create(title: "浮窗验收", document: NativeDocument(plainText: "浮窗正文"))
+        floating.open(noteID: id)
+        defer {
+            floating.close(noteID: id)
+            floating.actionObservation = nil
+            UserDefaults.standard.set(previous, forKey: preference)
+        }
+        try await wait("浮窗已加载原生样式栏") {
+            fixture.environment.floatingTipTapEditors[id]?.presentedNoteID == id && anchors.views["editor.format.ink"] != nil
+        }
+        let note = try XCTUnwrap(fixture.environment.floatingTipTapEditors[id])
+        let window = try XCTUnwrap(note.window)
+        window.setContentSize(FloatingEditorWindowController.minimumSize)
+        InspectorPanelTestSupport.settle(window)
+        let highlight = try XCTUnwrap(anchors.views["editor.format.highlight.menu"])
+        highlight.scrollToVisible(highlight.bounds.insetBy(dx: -22, dy: 0))
+        _ = try await note.evaluateJavaScript("""
+            (() => {
+              const e = document.querySelector('.note-body').editor;
+              const from = e.state.doc.firstChild.nodeSize + 1;
+              return e.commands.setTextSelection({from, to:from+4});
+            })()
+            """)
+        try await wait("窄窗横滚后应同时容纳两个完整的按钮") {
+            note.formatting.snapshot.inlineEditable &&
+                ["ink", "ink.menu", "highlight", "highlight.menu"].allSatisfy {
+                    guard let v = anchors.visible("editor.format." + $0) else { return false }
+                    return v.visibleRect.width >= v.bounds.width - 0.5
+                }
+        }
+        for dark in [false, true] {
+            window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            let style = dark ? "dark" : "light"
+            try await wait("窄浮窗应回传当前主题色") {
+                note.formatting.palette.first { $0.id == "blue" }?.ink == (dark ? "#a3c8f4" : "#2d6ba9")
+            }
+            try capture(try XCTUnwrap(window.contentView), name: "floating-" + style, top: 105)
+            try captureHover(anchors, name: "floating-" + style)
+        }
+        fixture.window.makeKeyAndOrderFront(nil)
+        try await selectFirstLine(task)
+        try await fixture.click("editor.format.ink.menu")
+        try await fixture.click("editor.format.palette.ink.tone.indigo")
+        try await fixture.click("editor.format.highlight.menu")
+        try await fixture.click("editor.format.palette.highlight.tone.green")
+        try await wait("任务详情应立即应用新颜色") {
+            task.formatting?.snapshot.ink?.tone == "indigo" && task.formatting?.snapshot.highlight?.tone == "green"
+        }
+
+        window.makeKeyAndOrderFront(nil)
+        try await anchors.click("editor.format.ink")
+        try await wait("已打开的浮窗应直接使用任务中选的字色") { note.formatting.snapshot.ink?.tone == "indigo" }
+        try TipTapCompactTestSupport.key("h", code: 4, modifiers: [.command, .option], in: window)
+        try await wait("浮窗快捷键应立即使用任务中选的高亮色") { note.formatting.snapshot.highlight?.tone == "green" }
+        try await anchors.click("editor.format.highlight")
+        try await wait("浮窗主按钮应取消相同高亮，保留字色") {
+            note.formatting.snapshot.highlight == nil && note.formatting.snapshot.ink?.tone == "indigo"
+        }
+        floating.close(noteID: id)
+        try await wait("浮窗应保存并关闭") { !floating.isOpen(id) }
+    }
+
     private func verifyPalette(_ panel: NSWindow, fixture: Fixture, axis: String) async throws {
         try await wait("应渲染 60 个色格和 11 个主题色") {
             fixture.anchors.views.filter { $0.key.hasPrefix("editor.format.palette.\(axis).hex.") && $0.value.window === panel }.count == 60
@@ -293,6 +521,29 @@ final class TipTapTaskFormattingToolbarTests: XCTestCase {
 
     private func wait(_ message: String, _ condition: () async throws -> Bool) async throws {
         try await TipTapCompactTestSupport.wait(message, until: condition)
+    }
+
+    private func captureHover(_ anchors: Anchors, name: String) throws {
+        guard ProcessInfo.processInfo.environment["WORKFOLLOW_TOOLBAR_CAPTURE_DIR"] != nil else { return }
+        let toolbar = try XCTUnwrap(anchors.visible(Self.toolbar))
+        let window = try XCTUnwrap(toolbar.window)
+        let host = try XCTUnwrap(window.contentView)
+        let origin = window.frame.origin
+        defer { window.setFrameOrigin(origin) }
+        for key in ["ink", "highlight.menu"] {
+            let view = try XCTUnwrap(anchors.visible("editor.format." + key))
+            let frame = view.convert(view.bounds, to: nil)
+            let pointer = NSEvent.mouseLocation
+            window.setFrameOrigin(NSPoint(x: pointer.x - frame.midX, y: pointer.y - frame.midY))
+            InspectorPanelTestSupport.settle(window, duration: 0.06)
+            let event = try XCTUnwrap(NSEvent.mouseEvent(with: .mouseMoved,
+                location: NSPoint(x: frame.midX, y: frame.midY), modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 0, clickCount: 0, pressure: 0))
+            window.sendEvent(event)
+            InspectorPanelTestSupport.settle(window)
+            try capture(host, name: name + "-hover-" + key, top: 110)
+        }
     }
 
     private func capture(_ view: NSView, name: String, top: CGFloat? = nil) throws {

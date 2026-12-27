@@ -56,6 +56,7 @@ enum PopupMetrics {
     /// 收到 176，保留约 24pt 右侧余量，且仍容得下「开始专注」行尾箭头。
     static let taskActionsWidth = priorityMenuWidth
     static let noteInfoWidth: CGFloat = 220
+    static let noteLinkedTasksWidth: CGFloat = 296
     static let noteReadingSettingsWidth: CGFloat = 276
     static let floatingNoteReadingSettingsWidth: CGFloat = 256
     static let editorReminderColorWidth: CGFloat = 268

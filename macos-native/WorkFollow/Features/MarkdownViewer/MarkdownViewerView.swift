@@ -115,12 +115,15 @@ struct MarkdownViewerRepresentable: NSViewRepresentable {
 
     final class Coordinator {
         var lastRetryNonce = 0
+        var ownsWebView = false
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeNSView(context: Context) -> MarkdownViewerWebView {
+        let owns = cachedWebView == nil
         let view = cachedWebView ?? MarkdownViewerWebView()
+        context.coordinator.ownsWebView = owns
         view.onIssue = onIssue
         view.onOpenFile = onOpenFile
         context.coordinator.lastRetryNonce = retryNonce
@@ -140,6 +143,15 @@ struct MarkdownViewerRepresentable: NSViewRepresentable {
             dark: colorScheme == .dark,
             showOutline: showOutline
         )
+    }
+
+    static func dismantleNSView(_ view: MarkdownViewerWebView, coordinator: Coordinator) {
+        if coordinator.ownsWebView {
+            view.teardown()
+        } else {
+            view.onIssue = nil
+            view.onOpenFile = nil
+        }
     }
 }
 
@@ -162,6 +174,7 @@ final class MarkdownViewerWebView: WKWebView, WKNavigationDelegate, WKUIDelegate
     private static let channel = "markdownViewer"
     private let entry = Bundle.main.url(forResource: "index", withExtension: "html", subdirectory: "MarkdownViewerRuntime")
     private var ready = false
+    private(set) var isTornDown = false
     private var runtimeID = UUID()
     private var desired: DesiredState?
     private var rendered: DesiredState?
@@ -209,12 +222,31 @@ final class MarkdownViewerWebView: WKWebView, WKNavigationDelegate, WKUIDelegate
     }
 
     func retry() {
+        guard !isTornDown else { return }
         if ready {
             rendered = nil
             scheduleRender()
         } else {
             startRuntime()
         }
+    }
+
+    func teardown() {
+        guard !isTornDown else { return }
+        isTornDown = true
+        ready = false
+        renderTask?.cancel()
+        renderTask = nil
+        desired = nil
+        rendered = nil
+        onIssue = nil
+        onOpenFile = nil
+        stopLoading()
+        configuration.userContentController.removeScriptMessageHandler(forName: Self.channel)
+        configuration.userContentController.removeAllUserScripts()
+        navigationDelegate = nil
+        uiDelegate = nil
+        loadHTMLString("", baseURL: nil)
     }
 
     private func startRuntime() {
@@ -360,6 +392,10 @@ final class MarkdownViewerWebView: WKWebView, WKNavigationDelegate, WKUIDelegate
 
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        if isTornDown, action.request.url?.absoluteString == "about:blank" {
+            decisionHandler(.allow)
+            return
+        }
         if action.request.url == entry && action.targetFrame?.isMainFrame == true {
             decisionHandler(.allow)
         } else {

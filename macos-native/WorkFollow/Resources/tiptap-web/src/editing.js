@@ -661,3 +661,137 @@ export function serializeClipboardText(slice, view, leafText) {
   return lines.join('\n');
 }
 
+export function listItemMarkerAttrs(node, validTones) {
+  if (!node || node.type.name !== 'listItem') return null;
+  const first = node.firstChild;
+  if (!first || !first.isTextblock || first.content.size === 0) return null;
+
+  let hasVisibleText = false;
+  let commonColorKey = null;
+  let commonColor = null;
+  let allBold = true;
+
+  for (let i = 0; i < first.childCount; i++) {
+    const child = first.child(i);
+    if (!child.isText || !/\S/.test(child.text)) continue;
+    hasVisibleText = true;
+
+    const styleMark = child.marks.find(mark => mark.type.name === 'textStyle');
+    const tone = styleMark?.attrs?.tone;
+    const rawColor = typeof styleMark?.attrs?.color === 'string' ? styleMark.attrs.color.trim() : '';
+    let key = '';
+    let value = null;
+    if (tone && (!validTones || Object.hasOwn(validTones, tone))) {
+      key = 'tone:' + tone;
+      value = { tone };
+    } else if (rawColor && (typeof CSS === 'undefined' || CSS.supports('color', rawColor))) {
+      key = 'color:' + rawColor.toLowerCase();
+      value = { color: rawColor };
+    }
+
+    if (commonColorKey === null) {
+      commonColorKey = key;
+      commonColor = value;
+    } else if (key !== commonColorKey) {
+      commonColorKey = '';
+      commonColor = null;
+    }
+
+    if (!child.marks.some(mark => mark.type.name === 'bold')) allBold = false;
+  }
+
+  if (!hasVisibleText) return null;
+  const attrs = {};
+  if (commonColor?.tone) attrs['data-marker-tone'] = commonColor.tone;
+  else if (commonColor?.color) {
+    attrs['data-marker-color'] = 'true';
+    attrs.style = '--marker-color:' + commonColor.color;
+  }
+  if (allBold) attrs['data-marker-bold'] = 'true';
+  return Object.keys(attrs).length ? attrs : null;
+}
+
+const VALID_TABLE_ALIGNS = new Set(['left', 'center', 'right', 'justify']);
+
+function extractCellAlign(cell) {
+  const direct = (cell.getAttribute?.('data-align') || cell.getAttribute?.('align') || '').trim().toLowerCase();
+  if (VALID_TABLE_ALIGNS.has(direct)) return direct;
+  const style = cell.getAttribute?.('style') || '';
+  const match = style.match(/(?:^|;)\s*text-align\s*:\s*(left|center|right|justify)\b/i);
+  if (match) return match[1].toLowerCase();
+  const child = cell.firstElementChild;
+  if (child) {
+    const childAlign = (child.getAttribute?.('data-align') || child.getAttribute?.('align') || '').trim().toLowerCase();
+    if (VALID_TABLE_ALIGNS.has(childAlign)) return childAlign;
+    const childStyle = child.getAttribute?.('style') || '';
+    const childMatch = childStyle.match(/(?:^|;)\s*text-align\s*:\s*(left|center|right|justify)\b/i);
+    if (childMatch) return childMatch[1].toLowerCase();
+  }
+  return '';
+}
+
+export function normalizePastedTableHTML(html, doc = typeof document !== 'undefined' ? document : null) {
+  if (!html || !/<table\b/i.test(html) || !doc) return html;
+  const root = doc.createElement('div');
+  root.innerHTML = html;
+  const tables = [...root.querySelectorAll('table')];
+  if (!tables.length) return html;
+  for (const table of tables) {
+    for (const col of [...table.querySelectorAll('colgroup, col')]) col.remove();
+    for (const attr of ['style', 'width', 'height', 'class', 'border', 'cellpadding', 'cellspacing', 'bgcolor']) {
+      table.removeAttribute(attr);
+    }
+    const rows = [...table.querySelectorAll('tr')];
+    const hasHeader = Boolean(table.querySelector('th'));
+    const promoteFirstRow = !hasHeader && rows.length >= 2;
+    rows.forEach((row, rowIndex) => {
+      for (const attr of ['style', 'height', 'class', 'bgcolor', 'valign']) row.removeAttribute(attr);
+      const cells = [...row.children].filter(el => el.tagName === 'TD' || el.tagName === 'TH');
+      for (const cell of cells) {
+        const align = extractCellAlign(cell);
+        const target = promoteFirstRow && rowIndex === 0 && cell.tagName === 'TD'
+          ? doc.createElement('th') : cell;
+        if (target !== cell) {
+          for (const keep of ['colspan', 'rowspan']) {
+            const val = cell.getAttribute(keep);
+            if (val && Number(val) > 1) target.setAttribute(keep, val);
+          }
+          while (cell.firstChild) target.append(cell.firstChild);
+          cell.replaceWith(target);
+        } else {
+          for (const attr of ['style', 'width', 'height', 'class', 'bgcolor', 'valign', 'align', 'nowrap']) {
+            target.removeAttribute(attr);
+          }
+        }
+        if (align) target.setAttribute('data-align', align);
+      }
+    });
+  }
+  return root.innerHTML;
+}
+
+export function tsvToMarkdownTable(text) {
+  if (!text || typeof text !== 'string' || !text.includes('\t')) return null;
+  const rawLines = text.replace(/\r\n?/g, '\n').split('\n');
+  while (rawLines.length && !rawLines[0].trim()) rawLines.shift();
+  while (rawLines.length && !rawLines[rawLines.length - 1].trim()) rawLines.pop();
+  if (rawLines.length < 2) return null;
+  // Require every line to look tabular (contain at least one tab) to avoid turning
+  // indented code or prose with an accidental tab into a table.
+  const rows = rawLines.map(line => line.split('\t'));
+  if (!rows.every(cells => cells.length >= 2)) return null;
+  const maxCols = rows.reduce((max, cells) => Math.max(max, cells.length), 0);
+  if (maxCols < 2 || maxCols > 20) return null;
+  const hasVisibleContent = rows.some(cells => cells.some(cell => cell.trim().length > 0));
+  if (!hasVisibleContent) return null;
+  const escapeCell = value => value.trim().replace(/\|/g, '\\|');
+  const formatRow = cells => {
+    const padded = [];
+    for (let i = 0; i < maxCols; i++) padded.push(escapeCell(cells[i] ?? ''));
+    return '| ' + padded.join(' | ') + ' |';
+  };
+  const header = formatRow(rows[0]);
+  const separator = '| ' + Array.from({ length: maxCols }, () => '---').join(' | ') + ' |';
+  const body = rows.slice(1).map(formatRow);
+  return [header, separator, ...body].join('\n');
+}

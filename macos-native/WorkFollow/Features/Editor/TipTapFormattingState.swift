@@ -98,20 +98,36 @@ final class TipTapFormattingState: ObservableObject {
 final class TipTapRecentFormattingColors: ObservableObject {
     static let shared = TipTapRecentFormattingColors()
     private static let key = "notes.editor.recentColors"
+    private let defaults: UserDefaults
     @Published private(set) var items: [[String: String]]
 
-    private init() {
-        items = UserDefaults.standard.array(forKey: Self.key) as? [[String: String]] ?? []
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        items = defaults.array(forKey: Self.key) as? [[String: String]] ?? []
+    }
+
+    func defaultColor(for axis: TipTapFormattingColorAxis) -> TipTapFormattingColor {
+        // The editor's adaptive yellow is named amber (姜黄).
+        colors(for: axis).first ?? .init(tone: axis == .ink ? "red" : "amber")
     }
 
     func remember(_ body: [String: Any]) {
-        // A WebView may have opened before a color was picked in another editor.
-        // Only the newly picked color should be promoted in the shared history.
-        guard let item = (body["items"] as? [[String: String]])?.first else { return }
-        let next = Array(([item] + items.filter { $0 != item }).prefix(8))
+        guard let item = (body["items"] as? [[String: String]])?.first,
+              let raw = item["axis"], let axis = TipTapFormattingColorAxis(rawValue: raw) else { return }
+        record(.init(tone: item["tone"], hex: item["hex"]), for: axis)
+    }
+
+    func record(_ choice: TipTapFormattingColor, for axis: TipTapFormattingColorAxis) {
+        var item = choice.payload
+        guard !item.isEmpty else { return }
+        item["axis"] = axis.rawValue
+        // Keep six per palette, so picking many ink colors never evicts the last highlight.
+        var next = [item] + items.filter { $0 != item }
+        let sameAxis = next.indices.filter { next[$0]["axis"] == axis.rawValue }
+        for index in sameAxis.dropFirst(6).reversed() { next.remove(at: index) }
         guard items != next else { return }
         items = next
-        UserDefaults.standard.set(next, forKey: Self.key)
+        defaults.set(next, forKey: Self.key)
     }
 
     func colors(for axis: TipTapFormattingColorAxis) -> [TipTapFormattingColor] {
@@ -151,8 +167,7 @@ enum TipTapFormattingAction {
         case .insert(let value): packet = ["action": "insert", "value": value]
         case .panel(let open): packet = ["action": "panel", "value": open]
         case .color(let axis, let choice):
-            packet = ["action": "color", "axis": axis.rawValue, "choice": choice.map { $0.payload as Any } ?? NSNull(),
-                      "recents": TipTapRecentFormattingColors.shared.items]
+            packet = ["action": "color", "axis": axis.rawValue, "choice": choice.map { $0.payload as Any } ?? NSNull()]
         }
         packet["token"] = token
         return packet

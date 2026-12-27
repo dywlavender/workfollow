@@ -10,7 +10,6 @@ struct TipTapCompactFormattingToolbarRow: View {
     var noteInserts = true
     var leadingPadding: CGFloat = 12
     let perform: (TipTapFormattingAction) -> Void
-    @ObservedObject private var recents = TipTapRecentFormattingColors.shared
     @State private var panel: Panel?
     @State private var overflow = TipTapToolbarOverflow.defaultValue
 
@@ -324,43 +323,9 @@ struct TipTapCompactFormattingToolbarRow: View {
     }
 
     private func colorButton(_ axis: TipTapFormattingColorAxis, panel colorPanel: Panel) -> some View {
-        let selected = state.color(for: axis)
-        let visible = binding(colorPanel)
-        let preview = selected ?? recents.colors(for: axis).first
-        let color = preview.flatMap { TipTapFormattingPaletteCard.color(for: $0, axis: axis, palette: formatting.palette) }
-        return Button { visible.wrappedValue.toggle() } label: {
-            VStack(spacing: 1) {
-                if axis == .ink {
-                    Text("A")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .frame(height: 14)
-                } else {
-                    Image(systemName: "highlighter")
-                        .font(.system(size: 12.5, weight: .regular))
-                        .frame(height: 14)
-                }
-                Capsule()
-                    .fill(color ?? (axis == .ink ? WFColors.secondaryText.opacity(0.6)
-                                    : Color(nsColor: NSColor(documentHex: DocumentColorPalette.defaultHighlight) ?? .yellow)))
-                    .frame(width: 13, height: 2.5)
-            }
-            .frame(width: 26, height: 26)
-            .modifier(TipTapToolbarControl(active: selected != nil || panel == colorPanel))
-        }
-        .buttonStyle(.plain)
-        .firstMouseAction { visible.wrappedValue.toggle() }
-        .disabled(!state.inlineEditable)
-        .accessibilityLabel(axis.title)
-        .accessibilityAddTraits(selected != nil ? .isSelected : [])
-        .hoverTip(tooltip(axis.title, for: axis.rawValue))
-        .workflowActionAnchor("editor.format." + axis.rawValue)
-        .background(AnchoredPropertyPanel(isPresented: visible, width: PopupMetrics.editorFormattingColorWidth,
-                                          placement: .dropdown, title: axis.title) {
-            TipTapFormattingPaletteCard(axis: axis, selected: selected, palette: formatting.palette) { choice in
-                visible.wrappedValue = false
-                perform(.color(axis, choice))
-            }
-        })
+        TipTapColorSplitButton(axis: axis, selected: state.color(for: axis), palette: formatting.palette,
+                               isPresented: binding(colorPanel), perform: perform)
+            .disabled(!state.inlineEditable)
     }
 
     private func menuOption(_ item: Item, selected: Bool = false, action: TipTapFormattingAction) -> some View {
@@ -419,7 +384,7 @@ struct TipTapCompactFormattingToolbarRow: View {
 
     private static let shortcuts = [
         "undo": "⌘Z", "redo": "⇧⌘Z", "bold": "⌘B", "italic": "⌘I", "underline": "⌘U",
-        "strike": "⇧⌘X", "code": "⌘E", "highlight": "⌥⌘H", "link": "⌥⌘K",
+        "strike": "⇧⌘X", "code": "⌘E", "link": "⌥⌘K",
         "bulletList": "⇧⌘8", "orderedList": "⇧⌘7", "taskList": "⇧⌘9",
     ]
 
@@ -471,6 +436,101 @@ struct TipTapCompactFormattingToolbarRow: View {
         Item("twoColumns", "两栏布局", "rectangle.split.2x1"),
         Item("threeColumns", "三栏布局", "rectangle.split.3x1"),
     ]
+}
+
+private struct TipTapColorSplitButton: View {
+    let axis: TipTapFormattingColorAxis
+    let selected: TipTapFormattingColor?
+    let palette: [TipTapFormattingThemeColor]
+    @Binding var isPresented: Bool
+    let perform: (TipTapFormattingAction) -> Void
+
+    @ObservedObject private var recents = TipTapRecentFormattingColors.shared
+    @Environment(\.isEnabled) private var enabled
+    @State private var hoveringMain = false
+    @State private var hoveringMenu = false
+
+    private var anchor: String { "editor.format." + axis.rawValue }
+    private var active: Bool { selected != nil || isPresented }
+    private var hovered: Bool { enabled && (hoveringMain || hoveringMenu) }
+
+    var body: some View {
+        let choice = recents.defaultColor(for: axis)
+        let name = TipTapFormattingPaletteCard.name(for: choice, axis: axis, palette: palette)
+        let color = TipTapFormattingPaletteCard.color(for: choice, axis: axis, palette: palette)
+        let verb = selected == choice ? "取消" : "应用"
+        let shortcut = axis == .highlight ? NoteFormattingShortcut.toggleHighlight.chords.first.map { "，" + $0.label } ?? "" : ""
+        HStack(spacing: 0) {
+            Button(action: applyDefault) {
+                VStack(spacing: 1) {
+                    Group {
+                        if axis == .ink {
+                            Text("A").font(.system(size: 12.5, weight: .medium))
+                        } else {
+                            Image(systemName: axis.symbol).font(.system(size: 12.5))
+                        }
+                    }
+                    .frame(height: 14)
+                    Capsule()
+                        .fill(color ?? (axis == .ink ? Color.red : Color.yellow))
+                        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.18), lineWidth: 0.5))
+                        .frame(width: 13, height: 2.5)
+                }
+                .frame(width: 24, height: 26)
+                .contentShape(Rectangle())
+            }
+            .background(hoveringMain && enabled ? WFColors.hover : .clear)
+            .onHover { hoveringMain = $0 }
+            .firstMouseAction(applyDefault)
+            .accessibilityLabel(axis.title)
+            .accessibilityValue(name)
+            .accessibilityHint("点击" + verb + name)
+            .accessibilityAddTraits(selected == choice ? .isSelected : [])
+            .hoverTip("\(axis.title)：\(name)（点击\(verb)\(shortcut)）")
+            .workflowActionAnchor(anchor)
+
+            Button { isPresented.toggle() } label: {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 7.5, weight: .semibold))
+                    .frame(width: 12, height: 26)
+                    .contentShape(Rectangle())
+            }
+            .background((hoveringMenu && enabled) || isPresented ? WFColors.hover : .clear)
+            .onHover { hoveringMenu = $0 }
+            .firstMouseAction { isPresented.toggle() }
+            .accessibilityLabel("选择" + axis.title)
+            .accessibilityAddTraits(isPresented ? .isSelected : [])
+            .hoverTip("选择" + axis.title)
+            .workflowActionAnchor(anchor + ".menu")
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(active ? WFColors.accent : hovered ? WFColors.text : WFColors.secondaryText)
+        .background(active ? WFColors.selection : hovered ? WFColors.hover : .clear)
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .overlay(alignment: .leading) {
+            if hovered || isPresented {
+                Rectangle().fill(WFColors.secondaryText.opacity(0.4))
+                    .frame(width: 0.5, height: 14).offset(x: 23.75)
+                    .allowsHitTesting(false)
+            }
+        }
+        .opacity(enabled ? 1 : 0.34)
+        .background(AnchoredPropertyPanel(isPresented: $isPresented, width: PopupMetrics.editorFormattingColorWidth,
+                                          placement: .dropdown, title: axis.title) {
+            TipTapFormattingPaletteCard(axis: axis, selected: selected, palette: palette) { choice in
+                if let choice { recents.record(choice, for: axis) }
+                isPresented = false
+                perform(.color(axis, choice))
+            }
+        })
+    }
+
+    private func applyDefault() {
+        guard enabled else { return }
+        isPresented = false
+        let choice = recents.defaultColor(for: axis)
+        perform(.color(axis, selected == choice ? nil : choice))
+    }
 }
 
 private struct TipTapToolbarOverflow: PreferenceKey {
