@@ -284,6 +284,8 @@ Windows 更新步骤：先执行 `deploy\\windows\\backup.bat` 和 `deploy\\wind
 
 `start` 脚本会在后端未运行时执行数据库迁移，因此代码更新包不应执行 `install` 脚本；后者用于首次安装完整包，并要求包内带有 Node.js 运行时和离线依赖。
 
+SQL 校验的仓库绑定、定时计划和扫描记录由迁移 `0041` 创建。更新包也包含 `0042` 和 `0043`，启动时会按顺序执行当前数据库尚未应用的迁移。
+
 Linux 备份：
 
 ```bash
@@ -391,13 +393,13 @@ default_tools_approval_mode = "writes"
 
 ## 十三、外部 HTTP 通知配置
 
-WorkFollow 可以将任务分配、取消分配、完成、每日待办汇总，以及团队知识投稿的待审核和审核结果发送到外部 HTTP 通知接口。接口由后端调用，默认使用 GET，并为每个用户单独发送：
+WorkFollow 可以将任务分配、取消分配、完成、每日待办汇总、团队知识投稿的审核通知和 SQL 校验日报发送到外部 HTTP 通知接口。后端通过 GET 为每位收件人单独发送。
 
 ```text
-GET {配置的URL}?userIds={系统用户名}&msg={消息内容}&url={浏览器跳转地址}
+GET {配置的URL}?userIds={工号或系统用户名}&msg={消息内容}&url={浏览器跳转地址}
 ```
 
-其中 `userIds` 必须使用 WorkFollow 中的系统用户名，不是用户昵称或内部 ID；`msg` 和 `url` 都会进行 URL 编码。`url` 是可直接打开的业务深链接：未登录时先进入登录页，登录完成后回到对应任务、投稿审核页或团队知识页。
+`userIds` 优先使用账号工号，未配置工号时使用系统用户名。`msg` 和 `url` 都会进行 URL 编码。未登录的收件人打开 `url` 后，登录即可回到对应页面。
 
 在项目根目录的 `.env` 中配置：
 
@@ -412,3 +414,9 @@ WORKFOLLOW_NOTIFICATION_DAILY_DIGEST_TIME=08:30
 ```
 
 `WORKFOLLOW_NOTIFICATION_TASK_EDIT_QUIET_SECONDS` 控制标题和正文协同投影通知的合并等待时间，默认 3 秒；截止时间、优先级、成员、完成等明确动作仍会立即通知。配置后重启 WorkFollow，后台发送器会自动处理待发送通知。任务或知识审核操作不会因为外部接口暂时不可用而失败，失败通知会自动重试。接口中台只需按现有 GET 规范读取 `userIds`、`msg`，并将 `url` 渲染为可点击链接即可。
+
+## 十四、接入 MyBatis SQL Validator
+
+在已运行的 Validator 中配置 Git 仓库、Oracle 数据源和 Mapper 路径路由。将 WorkFollow 根目录 `.env` 的 `WORKFOLLOW_SQL_VALIDATOR_URL` 设置为后端能访问的 Validator 地址。同机部署可填写 `http://127.0.0.1:8080`。
+
+启动 WorkFollow 后，系统管理员在左侧「SQL 校验」选择团队并绑定仓库。团队管理员可在「定时计划」指定分支、每日执行时间和收件人。点击「立即运行」即可验收日报归档和通知发送。日报在团队知识库的「SQL 校验日报」分类下，外部通知沿用上一节的配置。
